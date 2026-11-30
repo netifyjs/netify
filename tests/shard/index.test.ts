@@ -259,9 +259,9 @@ describe('ShardLink', (): void => {
     await second.drain()
 
     expect<number>(answer).toBe(2)
-    expect<string>(forged.message).toBe('Shard is down')
-    expect<string>(bare.message).toBe('Shard is down')
-    expect<number>(first.stats.refused).toBe(1)
+    expect<string>(forged.message).toBe('Secret does not match')
+    expect<string>(bare.message).toBe('Secret does not match')
+    expect<number>(first.stats.refused).toBe(0)
     expect<number>(first.stats.received).toBe(2)
     expect<number>(second.stats.handoffs).toBe(1)
     expect<number>(second.stats.claimed).toBe(1)

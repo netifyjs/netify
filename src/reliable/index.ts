@@ -16,6 +16,7 @@ export {
   isOurs,
   keySalt,
   readUint32,
+  refusalMessage,
   refusePacket,
   writeUint32,
 } from './handshake/index.ts'

@@ -49,7 +49,7 @@ describe('LinkCipher', (): void => {
             pending = pending.subarray(4 + size)
             const hello = frames.length === 1 ? frames[0] : undefined
             const dialled =
-              hello === undefined ? null : handshake.readHello(hello)
+              hello === undefined ? null : LinkHandshake.readHello(hello)
             if (dialled === null) continue
 
             const reply = handshake.challenge(dialled, answered)
@@ -75,7 +75,7 @@ describe('LinkCipher', (): void => {
     }
 
     const [hello, , sealed] = frames
-    const dialled = handshake.readHello(hello ?? new Uint8Array())
+    const dialled = LinkHandshake.readHello(hello ?? new Uint8Array())
     const opened =
       dialled === null || sealed === undefined
         ? null
@@ -89,5 +89,42 @@ describe('LinkCipher', (): void => {
     ).toContain('meet at the forest gate')
     await link.close()
     listener.stop(true)
+  })
+
+  test('turns away a dialler that speaks another version', async (): Promise<void> => {
+    const port = 30000 + Math.floor(Math.random() * 1000)
+    const link = await ShardLink.open({
+      id: 0,
+      peers: [{ hostname: '127.0.0.1', port }],
+    })
+    const reply = Promise.withResolvers<number[]>()
+    const old = Buffer.concat([
+      Uint8Array.of(0, 0, 0, 33, 1),
+      LinkHandshake.nonce(),
+    ])
+    const socket = await Bun.connect({
+      hostname: '127.0.0.1',
+      port,
+      socket: {
+        /**
+         * Keeps the answer
+         */
+        data: (_: unknown, bytes: Uint8Array): void => {
+          reply.resolve([...bytes])
+        },
+      },
+    })
+    socket.write(old)
+
+    expect<number[]>(await reply.promise).toEqual([
+      0,
+      0,
+      0,
+      2,
+      ...LinkHandshake.refusal('Link version does not match'),
+    ])
+    expect<number>(link.stats.refused).toBe(1)
+    socket.end()
+    await link.close()
   })
 })

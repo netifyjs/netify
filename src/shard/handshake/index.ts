@@ -31,6 +31,30 @@ export class LinkHandshake {
   private static readonly proofTag: number = 3
 
   /**
+   * First byte of a frame that turns the dialler away
+   */
+  private static readonly refusalTag: number = 4
+
+  /**
+   * First byte of an answer that asks for no proof
+   */
+  private static readonly welcomeTag: number = 5
+
+  /**
+   * Link protocol version sent in every hello
+   */
+  private static readonly version: number = 2
+
+  /**
+   * Why a dialler was turned away, by the byte that says so
+   */
+  private static readonly reasons: readonly string[] = [
+    'Link was refused',
+    'Link version does not match',
+    'Secret does not match',
+  ]
+
+  /**
    * What both shards were given
    */
   private readonly secret: Uint8Array
@@ -55,19 +79,58 @@ export class LinkHandshake {
    * The dialler's opening frame
    * @param dialled the dialler's nonce
    */
-  public hello(dialled: Uint8Array): Uint8Array {
-    return Buffer.concat([Uint8Array.of(LinkHandshake.helloTag), dialled])
+  public static hello(dialled: Uint8Array): Uint8Array {
+    return Buffer.concat([
+      Uint8Array.of(LinkHandshake.helloTag, LinkHandshake.version),
+      dialled,
+    ])
   }
 
   /**
-   * The dialler's nonce from its opening frame, or null
+   * The dialler's nonce from a hello in this version, or null
    * @param frame what the dialler sent
    */
-  public readHello(frame: Uint8Array): Uint8Array | null {
-    if (frame.length !== 1 + LinkHandshake.nonceSize) return null
+  public static readHello(frame: Uint8Array): Uint8Array | null {
+    if (frame.length !== 2 + LinkHandshake.nonceSize) return null
     if (frame[0] !== LinkHandshake.helloTag) return null
+    if (frame[1] !== LinkHandshake.version) return null
 
-    return frame.slice(1)
+    return frame.slice(2)
+  }
+
+  /**
+   * An answer that asks for no proof
+   */
+  public static welcome(): Uint8Array {
+    return Uint8Array.of(LinkHandshake.welcomeTag)
+  }
+
+  /**
+   * Whether a frame is the listener asking for no proof
+   * @param frame what the listener sent
+   */
+  public static isWelcome(frame: Uint8Array): boolean {
+    return frame.length === 1 && frame[0] === LinkHandshake.welcomeTag
+  }
+
+  /**
+   * A frame that turns the dialler away
+   * @param reason why it's turned away
+   */
+  public static refusal(reason: string): Uint8Array {
+    const code = Math.max(0, LinkHandshake.reasons.indexOf(reason))
+
+    return Uint8Array.of(LinkHandshake.refusalTag, code)
+  }
+
+  /**
+   * Why the listener turned the dialler away, or null
+   * @param frame what the listener sent
+   */
+  public static readRefusal(frame: Uint8Array): string | null {
+    if (frame.length !== 2 || frame[0] !== LinkHandshake.refusalTag) return null
+
+    return LinkHandshake.reasons[frame[1] ?? 0] ?? 'Link was refused'
   }
 
   /**

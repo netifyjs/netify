@@ -15,6 +15,8 @@ import {
   PeerConnected,
   PeerDisconnected,
   readUint32,
+  refusalMessage,
+  refusePacket,
   ReliableBootstrap,
   ReliableHandler,
   ReliableMessage,
@@ -378,6 +380,84 @@ describe('ReliableHandler', (): void => {
       handler.snapshot().handshakesRefused,
     ]).toEqual([1, 2])
   })
+
+  test('tells a client at once why it cannot come in', async (): Promise<void> => {
+    const [plain, , plainInbox] = await open({ role: 'server', maxPeers: 1 })
+    const [sealed] = await open({ role: 'server', encryption: true })
+    const replies: Uint8Array[] = []
+    const socket = await Bun.udpSocket({
+      hostname,
+      socket: {
+        data: (
+          from: {
+            send: (bytes: Uint8Array, port: number, host: string) => void
+          },
+          data: Uint8Array,
+          port: number,
+          host: string,
+        ): void => {
+          replies.push(data)
+          if (data[0] !== PacketKind.connect) return
+          from.send(refusePacket(readUint32(data, 6), 99), port, host)
+        },
+      },
+    })
+    const attempt = async (
+      port: number,
+      options: Partial<ReliableOptions> = {},
+    ): Promise<string> => {
+      const [, client] = await open({
+        ...options,
+        role: 'client',
+        server: { hostname, port },
+      })
+      const outcome = await client.connected.then(
+        (): string => 'connected',
+        (error: unknown): string => String(error),
+      )
+
+      return outcome
+    }
+
+    const first = await attempt(plain.localAddress.port)
+    const outcomes = [
+      await attempt(plain.localAddress.port),
+      await attempt(plain.localAddress.port, { encryption: true }),
+      await attempt(sealed.localAddress.port),
+      await attempt(socket.port),
+    ]
+    replies.length = 0
+    socket.send(
+      connectPacket(7, 0, null, new Uint8Array(32), terms),
+      sealed.localAddress.port,
+      hostname,
+    )
+    await until((): boolean => replies.length === 1)
+    const challenge = replies[0] ?? new Uint8Array(29)
+    socket.send(
+      connectPacket(
+        7,
+        readUint32(challenge, 9),
+        challenge.slice(13, 29),
+        new Uint8Array(32),
+        terms,
+      ),
+      sealed.localAddress.port,
+      hostname,
+    )
+    await until((): boolean => replies.length === 2)
+    socket.close()
+
+    expect<string>(first).toBe('connected')
+    expect<string[]>(outcomes).toEqual([
+      'Error: Server is full',
+      'Error: Encryption does not match',
+      'Error: Encryption does not match',
+      'Error: Connection was refused',
+    ])
+    expect<string[]>(plainInbox.errors).toEqual(['Encryption does not match'])
+    expect<string>(refusalMessage(replies[1]?.[9] ?? 0)).toBe('Key was refused')
+  })
 })
 
 describe('ReliableBootstrap', (): void => {
@@ -419,18 +499,22 @@ describe('ReliableBootstrap', (): void => {
       timeout: 150,
     })
 
-    const wrongKey = new ReliableBootstrap()
-      .options({
-        encryption: {
-          serverPublicKey: ReliableHandler.generateKeyPair().publicKey,
-        },
-        timeout: 200,
-      })
-      .connect({ hostname, port: server.channel.localAddress.port })
+    const wrongKey = await caught(
+      new ReliableBootstrap()
+        .options({
+          encryption: {
+            serverPublicKey: ReliableHandler.generateKeyPair().publicKey,
+          },
+        })
+        .connect({ hostname, port: server.channel.localAddress.port }),
+    )
 
     expect<string>((await caught(nobody.connected)).message).toBe(
       'Connection timed out',
     )
-    expect<string>((await caught(wrongKey)).message).toBe('Connection failed')
+    expect<string>(wrongKey.message).toBe('Connection failed')
+    expect<unknown>(wrongKey.cause).toEqual(
+      new Error('Server key does not match'),
+    )
   })
 })

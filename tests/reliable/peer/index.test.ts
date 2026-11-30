@@ -73,6 +73,131 @@ const transfer = (
   return delivered
 }
 
+/**
+ * A one way link with a fixed rate, a short queue and some random loss
+ */
+type Link = {
+  /**
+   * Bytes it carries per ms
+   */
+  readonly rate: number
+
+  /**
+   * Bytes it holds before dropping
+   */
+  readonly queue: number
+
+  /**
+   * Ms each packet takes once it's through
+   */
+  readonly delay: number
+
+  /**
+   * Share of packets lost at random
+   */
+  readonly loss: number
+
+  /**
+   * Ms in at which the rate doubles
+   */
+  readonly doublesAt: number
+}
+
+/**
+ * How a trip across a link went
+ */
+type Crossing = {
+  /**
+   * Messages that arrived
+   */
+  readonly delivered: number
+
+  /**
+   * Packets in the sender's first burst
+   */
+  readonly firstBurst: number
+
+  /**
+   * Messages the sender had to send again
+   */
+  readonly resends: number
+
+  /**
+   * Where the sender's flight limit ended up
+   */
+  readonly flightLimit: number
+
+  /**
+   * Where it was when the rate doubled
+   */
+  readonly earlierLimit: number
+}
+
+/**
+ * Sends 3000 messages across a link
+ * @param sender the peer sending
+ * @param receiver the peer they're for
+ * @param link what's in between
+ */
+const cross = (
+  sender: ReliablePeer,
+  receiver: ReliablePeer,
+  link: Link,
+): Crossing => {
+  const delivered: ReliableMessage[] = []
+  const forward: [number, Uint8Array][] = []
+  const back: [number, Uint8Array][] = []
+  let freeAt = 0
+  let seed = 1
+  let firstBurst = 0
+  let earlierLimit = 0
+  for (let index = 0; index < 3000; index++) {
+    sender.send(0, new Uint8Array(1100))
+  }
+
+  for (let now = 1000; delivered.length < 3000 && now < 61_000; now++) {
+    const acks: Uint8Array[] = []
+    while ((forward[0]?.[0] ?? Infinity) <= now) {
+      receiver.receive(
+        forward.shift()?.[1] ?? new Uint8Array(0),
+        now,
+        delivered,
+      )
+      receiver.pack(now, acks, true)
+    }
+
+    for (const ack of acks) back.push([now + link.delay, ack])
+    while ((back[0]?.[0] ?? Infinity) <= now) {
+      sender.receive(back.shift()?.[1] ?? new Uint8Array(0), now, [])
+    }
+
+    const packets: Uint8Array[] = []
+    const rate = now - 1000 < link.doublesAt ? link.rate : link.rate * 2
+    sender.pack(now, packets, false)
+    if (now === 1000) firstBurst = packets.length
+    if (now - 1000 === link.doublesAt) {
+      earlierLimit = sender.snapshot().flightLimit
+    }
+
+    for (const packet of packets) {
+      seed = (seed * 16_807) % 2_147_483_647
+      const waiting = Math.max(0, freeAt - now) * rate
+      if (seed / 2_147_483_647 < link.loss || waiting > link.queue) continue
+
+      freeAt = Math.max(freeAt, now) + packet.length / rate
+      forward.push([freeAt + link.delay, packet])
+    }
+  }
+
+  return {
+    delivered: delivered.length,
+    firstBurst,
+    resends: sender.stats.resends,
+    flightLimit: sender.snapshot().flightLimit,
+    earlierLimit,
+  }
+}
+
 describe('ReliablePeer', (): void => {
   test('never acks a turned away message and backs off on a dark path', (): void => {
     const sender = peerOf()
@@ -127,37 +252,71 @@ describe('ReliablePeer', (): void => {
     expect<number>(sent).toBeLessThan(10 * 20_000 * 1.2)
   })
 
-  test('paces fresh sends by what gets through', (): void => {
-    const sender = peerOf()
+  test('holds to what a bottleneck delivers through random loss', (): void => {
+    const narrow = cross(peerOf(), peerOf(), {
+      rate: 1000,
+      queue: 40_000,
+      delay: 10,
+      loss: 0,
+      doublesAt: Infinity,
+    })
+    const shallow = cross(peerOf(), peerOf(), {
+      rate: 1000,
+      queue: 6000,
+      delay: 25,
+      loss: 0,
+      doublesAt: Infinity,
+    })
+    const faster = cross(peerOf(), peerOf(), {
+      rate: 1000,
+      queue: 40_000,
+      delay: 25,
+      loss: 0,
+      doublesAt: 1500,
+    })
+    const lossy = cross(peerOf(), peerOf(), {
+      rate: 100_000,
+      queue: 4_000_000,
+      delay: 10,
+      loss: 0.05,
+      doublesAt: Infinity,
+    })
+
+    expect<number[]>([
+      narrow.delivered,
+      shallow.delivered,
+      faster.delivered,
+      lossy.delivered,
+    ]).toEqual([3000, 3000, 3000, 3000])
+    expect<number>(narrow.firstBurst).toBeLessThan(40)
+    expect<number>(narrow.resends).toBeLessThan(300)
+    expect<number>(narrow.flightLimit).toBeLessThan(60 * 1200)
+    expect<number>(shallow.resends).toBeLessThan(450)
+    expect<number>(faster.flightLimit).toBeGreaterThan(
+      faster.earlierLimit * 1.2,
+    )
+    expect<number>(lossy.flightLimit).toBeGreaterThan(300 * 1200)
+  })
+
+  test('acks packets that turn up far out of order', (): void => {
+    const sender = peerOf({ pacing: false })
     const receiver = peerOf()
-    const bursts: number[] = []
-    for (let index = 0; index < 2000; index++) {
+    const packets: Uint8Array[] = []
+    const acks: Uint8Array[] = []
+    for (let index = 0; index < 200; index++) {
       sender.send(0, new Uint8Array(1100))
     }
 
-    for (let now = 1000; now < 1040; now += 10) {
-      const packets: Uint8Array[] = []
-      const acks: Uint8Array[] = []
-      sender.pack(now, packets, false)
-      bursts.push(packets.length)
-
-      for (const packet of packets) {
-        if (now === 1020 && packet === packets[0]) continue
-        receiver.receive(packet, now, [])
-        receiver.pack(now, acks, true)
-      }
-
-      for (const ack of acks) sender.receive(ack, now + 1, [])
+    sender.pack(1000, packets, false)
+    for (const packet of packets.reverse()) {
+      receiver.receive(packet, 1001, [])
+      receiver.pack(1001, acks, true)
     }
 
-    const [first = 0, second = 0, third = 0, fourth = 0] = bursts
-    expect<number>(first).toBeLessThan(40)
-    expect<number>(second).toBeGreaterThan(first)
-    expect<number>(third).toBeGreaterThan(second)
-    expect<number>(fourth).toBeLessThan(third * 1.5)
-    expect<number>(sender.snapshot().flightLimit).toBeGreaterThanOrEqual(
-      64 * 1200,
-    )
+    for (const ack of acks) sender.receive(ack, 1002, [])
+
+    expect<number>(packets.length).toBe(200)
+    expect<number>(sender.snapshot().inFlight).toBe(0)
   })
 
   test('says what it made of each packet and keeps count', (): void => {

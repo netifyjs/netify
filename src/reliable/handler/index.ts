@@ -15,6 +15,7 @@ import {
   isOurs,
   keySalt,
   readUint32,
+  refusalMessage,
   refusePacket,
 } from '../handshake/index.ts'
 import type { LaneOptions } from '../lane/index.ts'
@@ -952,42 +953,12 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    if (!this.terms.matches(theirs)) {
+    const reason = this.barred(bytes, theirs, existing)
+    if (reason !== 0) {
       this.cookies.spend(cookie)
-      this.refuse(context, sender, salt, RefuseReason.lanes)
-      return context.fireExceptionCaught(new Error('Lanes do not match'))
-    }
-
-    const peer = this.welcome(bytes, sender, salt, theirs, existing)
-    if (peer === null || !this.cookies.spend(cookie)) {
-      this.handshakesRefused += 1
-      return
-    }
-
-    return this.admit(context, peer, existing, now)
-  }
-
-  /**
-   * The peer for a client that proved its address, or null
-   * @param bytes its connect packet
-   * @param sender who sent it
-   * @param salt the client's handshake number
-   * @param theirs the client's limits
-   * @param existing the old peer at that address, or undefined
-   */
-  private welcome(
-    bytes: Uint8Array,
-    sender: PacketAddress,
-    salt: number,
-    theirs: Terms,
-    existing: ReliablePeer | undefined,
-  ): ReliablePeer | null {
-    const settings = this.settings
-    const encryption = settings.encryption
-    const encrypted = ((bytes[ConnectField.flags] ?? 0) & encryptFlag) !== 0
-    if (encrypted !== (encryption !== null)) return null
-    if (existing === undefined && this.registry.size >= settings.maxPeers) {
-      return null
+      this.refuse(context, sender, salt, reason)
+      if (reason === RefuseReason.full) return
+      return context.fireExceptionCaught(new Error(refusalMessage(reason)))
     }
 
     const peer = this.createPeer(
@@ -996,21 +967,64 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       salt,
       this.terms.meet(theirs),
     )
-    if (encryption === null) return peer
+    const armed = this.arm(peer, bytes)
+    if (!this.cookies.spend(cookie) || !armed) {
+      this.refuse(
+        context,
+        sender,
+        salt,
+        armed ? RefuseReason.full : RefuseReason.key,
+      )
+      return
+    }
+
+    return this.admit(context, peer, existing, now)
+  }
+
+  /**
+   * Why a client that proved its address can't come in, or 0
+   * @param bytes its connect packet
+   * @param theirs the client's limits
+   * @param existing the old peer at that address, or undefined
+   */
+  private barred(
+    bytes: Uint8Array,
+    theirs: Terms,
+    existing: ReliablePeer | undefined,
+  ): number {
+    const settings = this.settings
+    const encrypted = ((bytes[ConnectField.flags] ?? 0) & encryptFlag) !== 0
+    if (!this.terms.matches(theirs)) return RefuseReason.lanes
+    if (encrypted !== (settings.encryption !== null)) {
+      return RefuseReason.encryption
+    }
+
+    const full = this.registry.size >= settings.maxPeers
+    return existing === undefined && full ? RefuseReason.full : 0
+  }
+
+  /**
+   * Gives a new peer its cipher, or false
+   * @param peer the new peer
+   * @param bytes the client's connect packet
+   */
+  private arm(peer: ReliablePeer, bytes: Uint8Array): boolean {
+    const encryption = this.settings.encryption
+    if (encryption === null) return true
 
     const key = bytes.subarray(ConnectField.key, ConnectField.key + keySize)
     try {
       peer.cipher = PacketCipher.derive(
         encryption.keyPair,
         key,
-        keySalt(salt, peer.session),
+        keySalt(peer.salt, peer.session),
         false,
       )
     } catch {
-      return null
+      return false
     }
 
-    return peer
+    return true
   }
 
   /**
@@ -1113,7 +1127,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     if (encryption !== null) {
       const key = bytes.subarray(acceptSize, acceptSize + keySize)
       const pinned = encryption.serverPublicKey
-      if (pinned !== null && !Buffer.from(pinned).equals(key)) return
+      if (pinned !== null && !Buffer.from(pinned).equals(key)) {
+        this.fail(old, 'Server key does not match')
+        return
+      }
+
       try {
         peer.cipher = PacketCipher.derive(
           encryption.keyPair,
@@ -1122,6 +1140,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
           true,
         )
       } catch {
+        this.fail(old, 'Server key does not match')
         return
       }
     }
@@ -1150,15 +1169,18 @@ export class ReliableHandler extends DuplexHandlerAdapter {
 
     if (readUint32(bytes, 5) !== peer.salt) return
 
+    this.fail(peer, refusalMessage(bytes[9] ?? 0))
+  }
+
+  /**
+   * Gives up on connecting, with the reason
+   * @param peer the client's peer for the server
+   * @param message why it can't connect
+   */
+  private fail(peer: ReliablePeer, message: string): void {
     peer.state = 'closed'
     this.registry.remove(peer)
-    this.connecting.reject(
-      new Error(
-        bytes[9] === RefuseReason.lanes
-          ? 'Lanes do not match'
-          : 'Protocol version does not match',
-      ),
-    )
+    this.connecting.reject(new Error(message))
   }
 
   /**

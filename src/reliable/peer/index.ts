@@ -207,7 +207,87 @@ const initialFlight = 32
 /**
  * Lowest flight limit in packets
  */
-const minFlight = 64
+const minFlight = 16
+
+/**
+ * A round losing more than one part in this many is congested
+ */
+const heavyLoss = 3
+
+/**
+ * Packets a round needs before it's judged
+ */
+const roundSample = 8
+
+/**
+ * Late packets remembered for an ack of their own
+ */
+const maxStrays = 64
+
+/**
+ * Round trip samples a round needs before its mean counts
+ */
+const rttSample = 16
+
+/**
+ * Startup growth over what the last round delivered
+ */
+const startGain = 1.5
+
+/**
+ * Growth in bytes per ms that shows more in flight paid off
+ */
+const goodWin = 1.1
+
+/**
+ * Most a startup round's trip may rise and still pay
+ */
+const startTrip = 1.2
+
+/**
+ * Most a probe's round trip may rise and still pay
+ */
+const probeTrip = 1.1
+
+/**
+ * Extra loss share a probe may show and still count as paying
+ */
+const lossSlack = 0.05
+
+/**
+ * How far the limit drops to try less
+ */
+const easeGain = 0.85
+
+/**
+ * Loss share a cruising path has to show before less in flight is tried
+ */
+const easeLoss = 0.005
+
+/**
+ * Share of the usual bytes per ms a round on less has to keep
+ */
+const easeKeep = 0.97
+
+/**
+ * Rounds between probes
+ */
+const probeGap = 8
+
+/**
+ * How far the limit reaches up to try more
+ */
+const probeGain = 1.25
+
+/**
+ * Rise over the calm round trip that counts as delay
+ */
+const delayRise = 1.5
+
+/**
+ * How long the calm round trip is remembered, in ms
+ */
+const calmSpan = 10_000
 
 /**
  * Turns strings into bytes
@@ -335,6 +415,11 @@ export class ReliablePeer {
   private receivedBits: number
 
   /**
+   * Late packets the usual ack can't cover
+   */
+  private readonly strays: number[]
+
+  /**
    * Whether we've had any data packet yet
    */
   private hasRemote: boolean
@@ -370,14 +455,179 @@ export class ReliablePeer {
   private flightLimit: number
 
   /**
-   * Slow start threshold
+   * Whether the flight limit held a send back this round
    */
-  private flightThreshold: number
+  private bound: boolean
 
   /**
-   * Time of the last loss cut
+   * Set once the path has shown how much it delivers
    */
-  private shrunkAt: number
+  private cruising: boolean
+
+  /**
+   * Flight limit while cruising, before any probe or drain
+   */
+  private flightBase: number
+
+  /**
+   * Bytes per ms a cruising round usually gets through, or 0
+   */
+  private usualGood: number
+
+  /**
+   * Mean round trip a cruising round usually sees, in ms
+   */
+  private usualTrip: number
+
+  /**
+   * Round trip sums by the round each packet went out in
+   */
+  private readonly roundTrips: Float64Array
+
+  /**
+   * How many round trips each of those sums holds
+   */
+  private readonly roundCounts: Float64Array
+
+  /**
+   * How long each of the last four rounds lasted, in ms
+   */
+  private readonly roundSpans: Float64Array
+
+  /**
+   * Flight limit at the end of each of the last four rounds
+   */
+  private readonly roundLimits: Float64Array
+
+  /**
+   * Startup rounds in a row that couldn't grow the limit
+   */
+  private stalledRounds: number
+
+  /**
+   * Whether the probe in probedAt is trying less in flight
+   */
+  private probingDown: boolean
+
+  /**
+   * Whether the next probe should try less in flight
+   */
+  private easeNext: boolean
+
+  /**
+   * Share of its bytes a cruising round usually loses
+   */
+  private usualShare: number
+
+  /**
+   * Bytes per ms the last startup round that paid got through
+   */
+  private pastGood: number
+
+  /**
+   * Mean round trip of that round, in ms
+   */
+  private pastTrip: number
+
+  /**
+   * Flight limit that round ended on
+   */
+  private pastLimit: number
+
+  /**
+   * Round the limit last began reaching up in
+   */
+  private probedAt: number
+
+  /**
+   * Round the limit stays low until
+   */
+  private drainUntil: number
+
+  /**
+   * Round the limit next reaches up for more
+   */
+  private probeAt: number
+
+  /**
+   * Round each sent slot went out in
+   */
+  private readonly sentRounds: Float64Array
+
+  /**
+   * Bytes each sent slot was written off for, 0 if it wasn't
+   */
+  private readonly lostBytes: Float64Array
+
+  /**
+   * Ticks about once a round trip
+   */
+  private round: number
+
+  /**
+   * When the current round began
+   */
+  private roundStartedAt: number
+
+  /**
+   * Bytes acked from each of the last four rounds
+   */
+  private readonly roundAcked: Float64Array
+
+  /**
+   * Bytes lost from each of the last four rounds
+   */
+  private readonly roundLost: Float64Array
+
+  /**
+   * First round that can still cut the flight limit
+   */
+  private judgeFrom: number
+
+  /**
+   * Judged rounds in a row with loss and a raised round trip
+   */
+  private slowRounds: number
+
+  /**
+   * Bytes acked since the round began
+   */
+  private roundLanded: number
+
+  /**
+   * Cap on the flight limit during startup
+   */
+  private reach: number
+
+  /**
+   * Round trip samples added up since the round began
+   */
+  private roundRtt: number
+
+  /**
+   * How many samples that is
+   */
+  private roundSamples: number
+
+  /**
+   * Mean round trip of the last busy round, or 0
+   */
+  private busyRtt: number
+
+  /**
+   * Lowest such mean seen lately
+   */
+  private calmRtt: number
+
+  /**
+   * Lowest such mean from the spell before
+   */
+  private calmRttOld: number
+
+  /**
+   * When calmRtt last moved to calmRttOld
+   */
+  private calmTurnedAt: number
 
   /**
    * Bytes left under the rate limit
@@ -489,6 +739,7 @@ export class ReliablePeer {
     this.receivedSequences = new Int32Array(ringSize).fill(-1)
     this.remoteSequence = 0
     this.receivedBits = 0
+    this.strays = []
     this.hasRemote = false
     this.ackPending = false
     this.unacked = 0
@@ -500,8 +751,41 @@ export class ReliablePeer {
     this.flightLimit = options.pacing
       ? initialFlight * options.mtu
       : Number.POSITIVE_INFINITY
-    this.flightThreshold = Number.POSITIVE_INFINITY
-    this.shrunkAt = Number.NEGATIVE_INFINITY
+    this.bound = false
+    this.cruising = false
+    this.flightBase = 0
+    this.usualGood = 0
+    this.usualTrip = 0
+    this.roundTrips = new Float64Array(4)
+    this.roundCounts = new Float64Array(4)
+    this.roundSpans = new Float64Array(4)
+    this.roundLimits = new Float64Array(4)
+    this.probingDown = false
+    this.easeNext = false
+    this.usualShare = 0
+    this.pastGood = 0
+    this.pastTrip = 0
+    this.pastLimit = 0
+    this.stalledRounds = 0
+    this.probedAt = -9
+    this.drainUntil = 0
+    this.probeAt = 0
+    this.sentRounds = new Float64Array(ringSize)
+    this.lostBytes = new Float64Array(ringSize)
+    this.round = 0
+    this.roundStartedAt = Number.NEGATIVE_INFINITY
+    this.roundAcked = new Float64Array(4)
+    this.roundLost = new Float64Array(4)
+    this.judgeFrom = 2
+    this.calmRtt = Number.POSITIVE_INFINITY
+    this.calmRttOld = Number.POSITIVE_INFINITY
+    this.calmTurnedAt = Number.NEGATIVE_INFINITY
+    this.slowRounds = 0
+    this.roundLanded = 0
+    this.reach = Number.POSITIVE_INFINITY
+    this.roundRtt = 0
+    this.roundSamples = 0
+    this.busyRtt = 0
     this.tokens = options.maxSendRate
     this.refilledAt = performance.now()
     this.smoothed = 0
@@ -771,7 +1055,50 @@ export class ReliablePeer {
     const distance = (this.remoteSequence - sequence) & 0xffff
     if (distance <= 32) {
       this.receivedBits = (this.receivedBits | (1 << (distance - 1))) >>> 0
+    } else if (this.strays.length < maxStrays) {
+      this.strays.push(sequence)
     }
+  }
+
+  /**
+   * Acks late packets the usual ack can't cover
+   * @param now current time in ms
+   * @param out gets each ack packet
+   */
+  private vouch(now: number, out: Uint8Array[]): void {
+    const strays = this.strays
+    const newest = this.remoteSequence
+    strays.sort(
+      (first: number, second: number): number =>
+        ((newest - first) & 0xffff) - ((newest - second) & 0xffff),
+    )
+
+    let covered = -1
+    for (const stray of strays) {
+      if (covered !== -1 && ((covered - stray) & 0xffff) <= 32) continue
+
+      this.cursor = dataHeaderSize
+      this.seal(now, out, stray, this.around(stray))
+      covered = stray
+    }
+
+    strays.length = 0
+  }
+
+  /**
+   * Which of the 32 packets before one arrived
+   * @param sequence the packet's sequence
+   */
+  private around(sequence: number): number {
+    let bits = 0
+    for (let distance = 1; distance <= 32; distance++) {
+      const older = (sequence - distance) & 0xffff
+      if (this.receivedSequences[older & ringMask] === older) {
+        bits |= 1 << (distance - 1)
+      }
+    }
+
+    return bits >>> 0
   }
 
   /**
@@ -806,19 +1133,304 @@ export class ReliablePeer {
   private lose(sequence: number, now: number): void {
     const slot = sequence & ringMask
     if (this.sentSequences[slot] !== sequence) return
-    this.sentSequences[slot] = -1
+    if (this.lostBytes[slot] !== 0) return
 
     const messages = this.sentMessages[slot]
-    this.sentMessages[slot] = null
-    if (messages === null || messages === undefined) return
-
-    for (const message of messages) {
-      if (!message.acked) message.lastSent = Number.NEGATIVE_INFINITY
+    let lost = 0
+    for (const message of messages ?? []) {
+      if (message.acked) continue
+      message.lastSent = Number.NEGATIVE_INFINITY
+      lost += message.payload.length + messageHeaderSize
     }
 
+    if (lost === 0) {
+      this.sentSequences[slot] = -1
+      this.sentMessages[slot] = null
+      return
+    }
+
+    this.lostBytes[slot] = lost
     this.nextResendAt = 0
     this.cut(now)
-    this.shrink(this.sentTimes[slot] ?? now, now)
+    this.blame(this.sentRounds[slot] ?? 0, lost)
+  }
+
+  /**
+   * Counts lost bytes against the round they went out in
+   * @param round the round
+   * @param bytes how many, negative to take them back
+   */
+  private blame(round: number, bytes: number): void {
+    if (this.round - round > 2) return
+
+    const slot = round & 3
+    this.roundLost[slot] = (this.roundLost[slot] ?? 0) + bytes
+  }
+
+  /**
+   * Counts an acked packet for its round
+   * @param slot the packet's sent slot
+   * @param landed bytes of it newly acked
+   * @param rtt how long its ack took in ms
+   * @param now current time in ms
+   */
+  private credit(slot: number, landed: number, rtt: number, now: number): void {
+    const round = this.sentRounds[slot] ?? 0
+    if (this.round - round > 2) return
+
+    const written = this.lostBytes[slot] ?? 0
+    const index = round & 3
+    this.roundLost[index] = (this.roundLost[index] ?? 0) - written
+    this.roundAcked[index] =
+      (this.roundAcked[index] ?? 0) + Math.max(landed, written)
+    this.roundTrips[index] = (this.roundTrips[index] ?? 0) + rtt
+    this.roundCounts[index] = (this.roundCounts[index] ?? 0) + 1
+    if (round !== this.round) return
+    if (now - this.roundStartedAt >= this.smoothed + 2 * this.variation) {
+      this.turn(now)
+    }
+  }
+
+  /**
+   * Starts a new round and judges the one from two back
+   * @param now current time in ms
+   */
+  private turn(now: number): void {
+    const ending = this.round & 3
+    const judged = this.round - 2
+    this.roundSpans[ending] = now - this.roundStartedAt
+    this.roundLimits[ending] = this.flightLimit
+    if (this.round > 0) {
+      this.reach = Math.max(
+        initialFlight * this.options.mtu,
+        startGain * this.roundLanded,
+      )
+    }
+
+    this.round += 1
+    this.roundStartedAt = now
+    this.roundLanded = 0
+    this.roundAcked[this.round & 3] = 0
+    this.roundLost[this.round & 3] = 0
+    this.roundTrips[this.round & 3] = 0
+    this.roundCounts[this.round & 3] = 0
+
+    this.gauge(now)
+    if (!this.options.pacing) return
+    if (judged >= this.judgeFrom) this.judge(judged)
+    if (!this.cruising && this.bound) this.sense()
+    if (this.cruising) this.steer()
+    this.bound = false
+  }
+
+  /**
+   * Ends startup once delivery stops the limit growing
+   */
+  private sense(): void {
+    this.stalledRounds =
+      this.reach <= this.flightLimit ? this.stalledRounds + 1 : 0
+    if (this.stalledRounds >= 2) this.settle(this.reach / startGain)
+  }
+
+  /**
+   * Leaves startup and holds the flight limit
+   * @param base bytes to hold in flight
+   */
+  private settle(base: number): void {
+    this.cruising = true
+    this.flightBase = Math.max(minFlight * this.options.mtu, base)
+    this.usualGood = 0
+    this.usualTrip = 0
+    this.usualShare = 0
+    this.drainUntil = this.round + 2
+    this.probeAt = this.drainUntil + 4
+    this.easeNext = true
+    this.judgeFrom = this.round
+  }
+
+  /**
+   * Sets the cruising flight limit for this round
+   */
+  private steer(): void {
+    if (this.round >= this.probeAt) {
+      this.probedAt = this.round
+      this.probeAt = this.round + probeGap
+      this.probingDown = this.easeNext
+    }
+
+    const floor = minFlight * this.options.mtu
+    const base = this.flightBase
+    if (this.round < this.drainUntil) {
+      this.flightLimit = Math.max(floor, base / 2)
+    } else if (this.round > this.probedAt + 1) {
+      this.flightLimit = base
+    } else if (this.probingDown) {
+      this.flightLimit = Math.max(floor, base * easeGain)
+    } else if (this.round > this.probedAt) {
+      this.flightLimit = base * probeGain
+    } else {
+      this.flightLimit = base
+    }
+  }
+
+  /**
+   * Checks whether more in flight got more through
+   * @param judged the round from two back
+   * @param good bytes per ms of it that arrived
+   * @param trip its mean round trip in ms
+   * @param share how much of it was lost, 0 to 1
+   */
+  private weigh(
+    judged: number,
+    good: number,
+    trip: number,
+    share: number,
+  ): void {
+    if (!this.cruising) {
+      this.climb(good, trip, this.roundLimits[judged & 3] ?? 0)
+      return
+    }
+
+    const since = judged - this.probedAt
+    if (judged < this.drainUntil + 2 || since === 0 || since === 2) return
+    if (since !== 1) {
+      const fresh = this.usualGood === 0
+      this.usualGood = fresh ? good : 0.75 * this.usualGood + 0.25 * good
+      this.usualTrip = fresh ? trip : 0.75 * this.usualTrip + 0.25 * trip
+      this.usualShare = fresh ? share : 0.75 * this.usualShare + 0.25 * share
+      return
+    }
+
+    if (this.usualGood === 0) return
+    if (this.probingDown) {
+      this.ease(good)
+      return
+    }
+
+    const paid =
+      good > this.usualGood * goodWin &&
+      trip < this.usualTrip * probeTrip &&
+      share < this.usualShare + lossSlack
+    this.easeNext = !paid
+    if (!paid) return
+
+    this.flightBase *= probeGain
+    this.probeAt = this.round
+  }
+
+  /**
+   * Keeps the lower limit if less in flight got as much through
+   * @param good bytes per ms of that round that arrived
+   */
+  private ease(good: number): void {
+    const floor = minFlight * this.options.mtu
+    const spare =
+      this.usualShare > easeLoss &&
+      good >= this.usualGood * easeKeep &&
+      this.flightBase > floor
+    this.easeNext = spare
+    if (!spare) return
+
+    this.flightBase = Math.max(floor, this.flightBase * easeGain)
+    this.probeAt = this.round + 2
+  }
+
+  /**
+   * Ends startup at the last limit that paid
+   * @param good bytes per ms of the judged round that arrived
+   * @param trip its mean round trip in ms
+   * @param limit the flight limit it ended on
+   */
+  private climb(good: number, trip: number, limit: number): void {
+    const first = this.pastGood === 0
+    if (!first && limit < this.pastLimit * goodWin) return
+
+    const paid =
+      first ||
+      (good > this.pastGood * goodWin && trip < this.pastTrip * startTrip)
+    if (!paid) {
+      this.settle(this.pastLimit)
+      return
+    }
+
+    this.pastGood = good
+    this.pastTrip = trip
+    this.pastLimit = limit
+  }
+
+  /**
+   * Folds the round's samples into busy and calm
+   * @param now current time in ms
+   */
+  private gauge(now: number): boolean {
+    const samples = this.roundSamples
+    const mean = this.roundRtt / samples
+    this.roundRtt = 0
+    this.roundSamples = 0
+    if (samples === 0) return false
+    if (samples < rttSample) {
+      if (this.busyRtt === 0) this.calmRtt = Math.min(this.calmRtt, mean)
+      return false
+    }
+
+    if (this.busyRtt === 0) this.calmRtt = mean
+    this.busyRtt = mean
+    if (now - this.calmTurnedAt > calmSpan) {
+      this.calmRttOld = this.calmRtt
+      this.calmRtt = mean
+      this.calmTurnedAt = now
+    } else if (mean < this.calmRtt) {
+      this.calmRtt = mean
+    }
+
+    return true
+  }
+
+  /**
+   * Whether the round trip is well above calm
+   */
+  private get delayed(): boolean {
+    return this.busyRtt > this.calm * delayRise
+  }
+
+  /**
+   * Round trip of the path with nothing queued
+   */
+  private get calm(): number {
+    return Math.min(this.calmRtt, this.calmRttOld)
+  }
+
+  /**
+   * Judges a finished round
+   * @param judged the round from two back
+   */
+  private judge(judged: number): void {
+    const index = judged & 3
+    const mtu = this.options.mtu
+    const acked = this.roundAcked[index] ?? 0
+    const lost = this.roundLost[index] ?? 0
+    const span = this.roundSpans[index] ?? 0
+    const count = this.roundCounts[index] ?? 0
+    const total = acked + lost
+    if (total < roundSample * mtu) return
+
+    if (span > 0 && count > 0) {
+      const trip = (this.roundTrips[index] ?? 0) / count
+      this.weigh(judged, acked / span, trip, lost / total)
+      if (judged < this.judgeFrom) return
+    }
+
+    const probed = judged - this.probedAt
+    const lossy = lost > 0 && (probed < 0 || probed > 2)
+    this.slowRounds = lossy && this.delayed ? this.slowRounds + 1 : 0
+    if (!lossy) return
+    if (lost * heavyLoss <= total && this.slowRounds < 2) return
+
+    const base = this.cruising ? this.flightBase : this.flightLimit
+    this.settle(base / 2)
+    this.drainUntil = this.round
+    this.flightLimit = this.flightBase
+    this.slowRounds = 0
   }
 
   /**
@@ -829,22 +1441,8 @@ export class ReliablePeer {
 
     this.flightLimit = Math.min(
       this.flightLimit,
-      initialFlight * this.options.mtu,
+      Math.max(initialFlight * this.options.mtu, this.flightBase),
     )
-  }
-
-  /**
-   * Halves the flight limit on loss
-   * @param sentAt send time of the lost packet
-   * @param now current time in ms
-   */
-  private shrink(sentAt: number, now: number): void {
-    if (sentAt <= this.shrunkAt) return
-
-    const floor = minFlight * this.options.mtu
-    this.flightThreshold = Math.max(floor, this.flightLimit / 2)
-    this.flightLimit = this.flightThreshold
-    this.shrunkAt = now
   }
 
   /**
@@ -853,13 +1451,18 @@ export class ReliablePeer {
    */
   private land(size: number): void {
     const limit = this.flightLimit
-    if (this.flightBytes * 2 >= limit) {
-      this.flightLimit =
-        limit < this.flightThreshold
-          ? limit + size
-          : limit + (this.options.mtu * size) / limit
+    if (this.cruising) {
+      if (this.round === this.probedAt && !this.probingDown) {
+        this.flightLimit = Math.min(
+          this.flightBase * probeGain,
+          limit + size * (probeGain - 1),
+        )
+      }
+    } else if (this.flightBytes * 2 >= limit) {
+      this.flightLimit = Math.max(limit, Math.min(limit + size, this.reach))
     }
 
+    this.roundLanded += size
     this.flightBytes -= size
   }
 
@@ -873,7 +1476,8 @@ export class ReliablePeer {
     if (this.sentSequences[slot] !== sequence) return
     this.sentSequences[slot] = -1
 
-    this.sample(now - (this.sentTimes[slot] ?? now))
+    const rtt = now - (this.sentTimes[slot] ?? now)
+    this.sample(rtt)
     const messages = this.sentMessages[slot]
     if (messages === null || messages === undefined) return
     this.sentMessages[slot] = null
@@ -886,6 +1490,7 @@ export class ReliablePeer {
       }
     }
 
+    this.credit(slot, landed, rtt, now)
     this.land(landed)
 
     if (this.options.congestion) {
@@ -922,6 +1527,9 @@ export class ReliablePeer {
       this.smoothed = rtt
       this.variation = rtt / 2
     }
+
+    this.roundRtt += rtt
+    this.roundSamples += 1
 
     this.timeout = Math.min(
       maxTimeout,
@@ -1009,6 +1617,8 @@ export class ReliablePeer {
       this.cursor = dataHeaderSize
       this.seal(now, out)
     }
+
+    if (this.strays.length > 0) this.vouch(now, out)
   }
 
   /**
@@ -1058,7 +1668,7 @@ export class ReliablePeer {
 
         if (Number.isFinite(message.lastSent)) {
           expired = true
-          this.shrink(message.lastSent, now)
+          this.blame(this.round - 2, message.payload.length + messageHeaderSize)
         }
 
         this.append(message, true, now, out)
@@ -1108,7 +1718,11 @@ export class ReliablePeer {
     for (const message of queue) {
       if (limited && this.tokens <= 0) break
       if (lane.reliable) {
-        if (this.flightBytes >= this.flightLimit) break
+        if (this.flightBytes >= this.flightLimit) {
+          this.bound = true
+          break
+        }
+
         if (!lane.hasRoom(limit)) break
         lane.launch(message)
         this.flightBytes += message.payload.length + messageHeaderSize
@@ -1181,7 +1795,12 @@ export class ReliablePeer {
    * @param now current time in ms
    * @param out gets the packet
    */
-  private seal(now: number, out: Uint8Array[]): void {
+  private seal(
+    now: number,
+    out: Uint8Array[],
+    ack: number = this.remoteSequence,
+    bits: number = this.receivedBits,
+  ): void {
     if (this.cursor === 0) return
 
     const scratch = this.scratch
@@ -1194,12 +1813,12 @@ export class ReliablePeer {
     scratch[4] = session & 0xff
     scratch[5] = sequence >>> 8
     scratch[6] = sequence & 0xff
-    scratch[7] = this.remoteSequence >>> 8
-    scratch[8] = this.remoteSequence & 0xff
-    scratch[9] = this.receivedBits >>> 24
-    scratch[10] = (this.receivedBits >>> 16) & 0xff
-    scratch[11] = (this.receivedBits >>> 8) & 0xff
-    scratch[12] = this.receivedBits & 0xff
+    scratch[7] = ack >>> 8
+    scratch[8] = ack & 0xff
+    scratch[9] = bits >>> 24
+    scratch[10] = (bits >>> 16) & 0xff
+    scratch[11] = (bits >>> 8) & 0xff
+    scratch[12] = bits & 0xff
     const cipher = this.cipher
     const packet =
       cipher === null
@@ -1211,6 +1830,8 @@ export class ReliablePeer {
     const slot = sequence & ringMask
     this.sentSequences[slot] = sequence
     this.sentTimes[slot] = now
+    this.sentRounds[slot] = this.round
+    this.lostBytes[slot] = 0
     if (this.carried.length === 0) {
       this.sentMessages[slot] = null
     } else {

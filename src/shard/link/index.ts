@@ -320,7 +320,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
     this.cipher = null
     this.dialled = null
     this.answered = null
-    this.trusted = handshake === null
+    this.trusted = false
     this.timer = null
   }
 
@@ -331,7 +331,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   public override channelActive(context: HandlerContext): Promise<void> {
     if (!this.trusted) {
       this.timer = setTimeout((): void => {
-        this.refuse(context)
+        this.refuse(context, 'Link was refused')
       }, this.timeout)
       this.timer.unref()
     }
@@ -363,7 +363,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
 
     const opened = this.cipher === null ? bytes : this.cipher.open(bytes)
     if (opened === null) {
-      this.refuse(context)
+      this.refuse(context, 'Link was refused')
       return
     }
 
@@ -378,12 +378,18 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
    */
   private greet(context: HandlerContext, bytes: Uint8Array): void {
     const handshake = this.handshake
-    if (handshake === null) return
 
     if (this.dialled === null || this.answered === null) {
-      const dialled = handshake.readHello(bytes)
+      const dialled = LinkHandshake.readHello(bytes)
       if (dialled === null) {
-        this.refuse(context)
+        this.refuse(context, 'Link version does not match')
+        return
+      }
+
+      if (handshake === null) {
+        context.writeAndFlushSync(LinkHandshake.welcome())
+        this.trusted = true
+        this.settle()
         return
       }
 
@@ -393,8 +399,8 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
       return
     }
 
-    if (!handshake.accepts(bytes, this.dialled, this.answered)) {
-      this.refuse(context)
+    if (handshake?.accepts(bytes, this.dialled, this.answered) !== true) {
+      this.refuse(context, 'Secret does not match')
       return
     }
 
@@ -407,12 +413,14 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   }
 
   /**
-   * Drops a failed dialler
+   * Tells a dialler why it's turned away and hangs up
    * @param context the connection
+   * @param reason what the dialler is told
    */
-  private refuse(context: HandlerContext): void {
+  private refuse(context: HandlerContext, reason: string): void {
     this.settle()
     this.refused()
+    context.writeAndFlushSync(LinkHandshake.refusal(reason))
     void context.close()
   }
 
@@ -433,46 +441,54 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
  */
 class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
   /**
-   * Signs and checks proofs
+   * Signs and checks proofs, or null
    */
-  private readonly handshake: LinkHandshake
+  private readonly handshake: LinkHandshake | null
 
   /**
-   * Whether frames get sealed
+   * Whether frames are sealed after the handshake
    */
   private readonly sealed: boolean
 
   /**
-   * Gets the frame cipher
+   * Called with the frame cipher once the other shard is trusted
    */
   private readonly ready: (cipher: LinkCipher | null) => void
 
   /**
-   * Nonce this side picked
+   * Called with the reason if the other shard can't be used
+   */
+  private readonly failed: (reason: string) => void
+
+  /**
+   * Our nonce
    */
   private readonly dialled: Uint8Array
 
   /**
-   * Whether the other shard is trusted
+   * Set once the other shard has proved itself
    */
   private trusted: boolean
 
   /**
    * Picks a nonce
-   * @param handshake signs and checks proofs
-   * @param sealed whether to seal frames
-   * @param ready gets the frame cipher
+   * @param handshake signs and checks proofs, or null
+   * @param sealed whether frames are sealed after the handshake
+   * @param ready called with the frame cipher once the other shard is trusted
+   * @param failed called with the reason if it can't be used
    */
   public constructor(
-    handshake: LinkHandshake,
+    handshake: LinkHandshake | null,
     sealed: boolean,
     ready: (cipher: LinkCipher | null) => void,
+    failed: (reason: string) => void,
   ) {
     super()
 
     this.handshake = handshake
     this.sealed = sealed
     this.ready = ready
+    this.failed = failed
     this.dialled = LinkHandshake.nonce()
     this.trusted = false
   }
@@ -481,31 +497,53 @@ class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
    * The frame that opens the handshake
    */
   public get hello(): Uint8Array {
-    return this.handshake.hello(this.dialled)
+    return LinkHandshake.hello(this.dialled)
   }
 
   /**
-   * Answers the listener with a proof
+   * Checks the listener's answer and sends our proof
    * @param context the connection
    * @param frame the listener's answer
    */
   public override channelRead(context: HandlerContext, frame: ByteBuf): void {
+    const bytes = frame.toUint8Array()
+    const refusal = LinkHandshake.readRefusal(bytes)
+    if (refusal !== null) {
+      this.failed(refusal)
+      return
+    }
+
     if (this.trusted) return
 
-    const answered = this.handshake.readChallenge(
-      frame.toUint8Array(),
-      this.dialled,
-    )
-    if (answered === null) {
-      void context.close()
+    const cipher = this.answer(context, bytes)
+    if (cipher === undefined) {
+      this.failed('Secret does not match')
       return
     }
 
     this.trusted = true
-    context.writeAndFlushSync(this.handshake.proof(this.dialled, answered))
-    this.ready(
-      this.sealed ? this.handshake.cipher(this.dialled, answered) : null,
-    )
+    this.ready(cipher)
+  }
+
+  /**
+   * Proves this shard if asked, giving the frame cipher or null
+   * @param context the connection
+   * @param bytes the listener's answer
+   */
+  private answer(
+    context: HandlerContext,
+    bytes: Uint8Array,
+  ): LinkCipher | null | undefined {
+    const handshake = this.handshake
+    const welcomed = LinkHandshake.isWelcome(bytes)
+    if (handshake === null) return welcomed ? null : undefined
+    if (welcomed) return undefined
+
+    const answered = handshake.readChallenge(bytes, this.dialled)
+    if (answered === null) return undefined
+
+    context.writeAndFlushSync(handshake.proof(this.dialled, answered))
+    return this.sealed ? handshake.cipher(this.dialled, answered) : null
   }
 }
 
@@ -1184,11 +1222,6 @@ export class ShardLink {
     void channel.closed.then((): void => {
       if (this.connections.get(shard) === peer) this.lose(shard, peer)
     })
-    if (this.handshake === null) {
-      this.trust(peer, channel, null)
-      return
-    }
-
     const timer = setTimeout((): void => {
       void channel.close()
     }, this.timeout)
@@ -1200,6 +1233,11 @@ export class ShardLink {
       (cipher: LinkCipher | null): void => {
         clearTimeout(timer)
         this.trust(peer, channel, cipher)
+      },
+      (reason: string): void => {
+        clearTimeout(timer)
+        this.lose(shard, peer, reason)
+        void channel.close()
       },
     )
     channel.pipeline.addLast<ShardDialler>('handshake', dialler)
@@ -1237,14 +1275,15 @@ export class ShardLink {
    * Forgets a connection that failed and fails requests waiting on it
    * @param shard the shard
    * @param peer the failed connection
+   * @param reason what waiting requests are told
    */
-  private lose(shard: number, peer: Peer): void {
+  private lose(shard: number, peer: Peer, reason = 'Shard is down'): void {
     if (this.connections.get(shard) === peer) this.connections.delete(shard)
     if (peer.channel !== null) this.tally.drops += 1
     peer.queue = []
 
     for (const [id, waiting] of this.waiting) {
-      if (waiting.shard === shard) this.settle(id, null, 'Shard is down')
+      if (waiting.shard === shard) this.settle(id, null, reason)
     }
   }
 
