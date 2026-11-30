@@ -1,0 +1,52 @@
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .tool-versions
+
+      - name: Read the version
+        id: version
+        run: |
+          version="$(bun -e 'console.log((await Bun.file("package.json").json()).version)')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if curl -sf "https://registry.npmjs.org/@netifyjs/netify/${version}" > /dev/null; then
+            echo "Version ${version} is already on npm"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.version.outputs.new == 'true'
+        run: bun install --frozen-lockfile
+
+      - if: steps.version.outputs.new == 'true'
+        run: bun run check
+
+      - if: steps.version.outputs.new == 'true'
+        run: bun publish --tag latest
+        env:
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - if: steps.version.outputs.new == 'true'
+        run: >-
+          gh release create "v${{ steps.version.outputs.version }}"
+          --target "${GITHUB_SHA}"
+          --title "v${{ steps.version.outputs.version }}"
+          --generate-notes
+          ${{ contains(steps.version.outputs.version, '-') && '--prerelease' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}

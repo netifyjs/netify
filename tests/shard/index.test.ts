@@ -1,0 +1,296 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+
+import { Cluster } from '../../src/cluster/index.ts'
+import { ShardLink, ShardMap } from '../../src/shard/index.ts'
+import { caught } from '../fixtures/rejection/index.ts'
+
+const port = 24000 + Math.floor(Math.random() * 1000)
+
+let cluster: Cluster | null = null
+
+/**
+ * Sends one command to a shard and reads its answer, or null
+ * @param shard which one to ask
+ * @param line command for the fixture
+ */
+const ask = async (shard: number, line: string): Promise<string | null> => {
+  const answer = Promise.withResolvers<string | null>()
+
+  try {
+    const socket = await Bun.connect({
+      hostname: '127.0.0.1',
+      port: port + shard,
+      socket: {
+        /**
+         * First line back is the answer
+         */
+        data: (client, bytes: Uint8Array): void => {
+          answer.resolve(new TextDecoder().decode(bytes).trim())
+          client.end()
+        },
+      },
+    })
+    socket.write(line)
+  } catch {
+    answer.resolve(null)
+  }
+
+  return answer.promise
+}
+
+/**
+ * Polls for the shard
+ * @param shard which one to ask
+ * @param line command for the fixture
+ */
+const askReady = async (
+  shard: number,
+  line: string,
+): Promise<string | null> => {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const answer = await ask(shard, line)
+    if (answer !== null) return answer
+    await Bun.sleep(20)
+  }
+
+  return null
+}
+
+beforeAll(async (): Promise<void> => {
+  cluster = new Cluster({
+    script: `${import.meta.dir}/../fixtures/shard/index.ts`,
+    workers: 3,
+    env: { PORT: String(port) },
+  }).start()
+
+  await Promise.all([0, 1, 2].map((shard: number) => askReady(shard, 'heard')))
+})
+
+afterAll(async (): Promise<void> => {
+  await cluster?.stop()
+})
+
+describe('ShardMap', (): void => {
+  test('maps keys to shards and ports', (): void => {
+    const map = new ShardMap({ count: 4, port: 7000 })
+
+    expect<number>(map.shardOf(6)).toBe(2)
+    expect<number>(map.shardOf(-1)).toBe(3)
+    expect<number>(map.shardOf('forest')).toBe(map.shardOf('forest'))
+    expect<number>(map.portFor(5)).toBe(7001)
+    expect<() => number>(() => map.portOf(4)).toThrow('Shard is invalid')
+    expect<() => ShardMap>(() => new ShardMap({ count: 0 })).toThrow(
+      'Shard count is invalid',
+    )
+  })
+})
+
+describe('ShardLink', (): void => {
+  test('talks to peers over TCP', async (): Promise<void> => {
+    const base = 25000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+      { hostname: '127.0.0.1', port: base + 2 },
+    ]
+    const first = await ShardLink.open({ id: 0, peers })
+    const second = await ShardLink.open({ id: 1, peers })
+    second.handle('add', (data: unknown): number => Number(data) + 1)
+    first.handle('double', (data: unknown): number => Number(data) * 2)
+
+    const answers = await Promise.all(
+      Array.from({ length: 100 }, (_: unknown, index: number) =>
+        first.request<number>(1, 'add', index),
+      ),
+    )
+    const own = await first.request<number>(0, 'double', 21)
+    const missing = await caught(first.request<number>(2, 'add', 1))
+    const send = (): void => {
+      first.send(3, 'add', 1)
+    }
+
+    expect<number | undefined>(answers[99]).toBe(100)
+    expect<number>(own).toBe(42)
+    expect<string>(missing.message).toBe('Shard is down')
+    expect<() => void>(send).toThrow('Shard is invalid')
+    await first.close()
+    await second.close()
+  })
+
+  test('fails waiting requests once a shard goes away', async (): Promise<void> => {
+    const base = 26000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const first = await ShardLink.open({ id: 0, peers, timeout: 5000 })
+    const second = await ShardLink.open({ id: 1, peers })
+    const never = Promise.withResolvers<never>()
+    second.handle('slow', (): Promise<never> => never.promise)
+    await first.request<number>(1, 'missing', null).catch((): null => null)
+
+    const started = performance.now()
+    const waiting = caught(first.request<number>(1, 'slow', null))
+    await second.close()
+    const error = await waiting
+
+    expect<string>(error.message).toBe('Shard is down')
+    expect<number>(performance.now() - started).toBeLessThan(1000)
+    await first.close()
+  })
+
+  test('requests and broadcasts to other shards and passes errors back', async (): Promise<void> => {
+    expect<string | null>(await ask(0, 'request 2')).toBe('shard 2 for 0 hi')
+    expect<string | null>(await ask(1, 'fail 0')).toBe('error Nope')
+    expect<string | null>(await ask(1, 'missing 0')).toBe(
+      'error Topic has no handler',
+    )
+
+    expect<string | null>(await ask(1, 'broadcast')).toBe('sent')
+    await Bun.sleep(100)
+
+    expect<string | null>(await ask(0, 'heard')).toBe('hello from 1')
+    expect<string | null>(await ask(2, 'heard')).toBe('hello from 1')
+    expect<string | null>(await ask(1, 'heard')).toBe('nothing')
+  }, 15000)
+
+  test('hands a player over once', async (): Promise<void> => {
+    const token = (await ask(0, 'handoff 1')) ?? ''
+
+    expect<string | null>(await ask(1, `claim ${token}`)).toBe(
+      '{"name":"ana","level":7}',
+    )
+    expect<string | null>(await ask(1, `claim ${token}`)).toBe('null')
+  }, 15000)
+
+  test('lets exactly one of claim and recall win', async (): Promise<void> => {
+    const base = 27000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+      { hostname: '127.0.0.1', port: base + 2 },
+    ]
+    const old = await ShardLink.open({ id: 0, peers })
+    const fresh = await ShardLink.open({ id: 1, peers })
+    const orphaned = await ShardLink.open({ id: 2, peers })
+    const player = { name: 'ana', level: 7 }
+    const sent = { name: 'ana', level: 7 }
+
+    const claimed = old.handoff(1, player)
+    const waiting = old.handoff(1, player)
+    const orphan = orphaned.handoff(1, player)
+    const drained = old.drain()
+    player.level = 8
+
+    expect<typeof player | null>(await orphaned.claim(claimed)).toBeNull()
+    await orphaned.close()
+    expect<typeof player | null>(await fresh.claim(claimed)).toEqual(sent)
+    expect<typeof player | null>(await fresh.claim(claimed)).toBeNull()
+    expect<typeof player | null>(await old.recall(claimed)).toBeNull()
+    expect<typeof player | null>(await old.recall(waiting)).toEqual(sent)
+    expect<typeof player | null>(await fresh.claim(waiting)).toBeNull()
+    expect<string>((await caught(fresh.claim(orphan))).message).toBe(
+      'Shard is down',
+    )
+    expect<() => string>(() => old.handoff(1, Symbol('ana'))).toThrow(
+      'State is invalid',
+    )
+    await drained
+    await old.close()
+    await fresh.close()
+  })
+
+  test('takes a player back once the shard that took them is replaced', async (): Promise<void> => {
+    const base = 28000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const old = await ShardLink.open({ id: 0, peers, timeout: 1000 })
+    const taker = await ShardLink.open({ id: 1, peers })
+    const player = { name: 'ana', level: 7 }
+
+    const kept = old.handoff(1, player)
+    const lost = old.handoff(1, player)
+    const stuck = old.handoff(1, player)
+    await taker.claim<typeof player>(kept)
+    for (const token of [lost, stuck]) {
+      old.deliver({
+        kind: 'request',
+        from: 1,
+        to: 0,
+        topic: ShardLink.claimTopic,
+        id: 0,
+        data: { token, instance: 'dead' },
+        error: null,
+      })
+    }
+
+    expect<typeof player | null>(await old.recall(kept)).toBeNull()
+    expect<typeof player | null>(await old.recall(lost)).toEqual(player)
+    expect<typeof player | null>(await old.recall(lost)).toBeNull()
+    await taker.close()
+    expect<string>((await caught(old.recall(stuck))).message).toBe(
+      'Shard is down',
+    )
+    await old.close()
+  })
+
+  test('only talks to shards that hold the secret', async (): Promise<void> => {
+    const base = 29000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+      { hostname: '127.0.0.1', port: base + 2 },
+      { hostname: '127.0.0.1', port: base + 3 },
+    ]
+    const options = { peers, timeout: 500, secret: 'forest' }
+    const first = await ShardLink.open({ ...options, id: 0 })
+    const second = await ShardLink.open({ ...options, id: 1 })
+    const wrong = await ShardLink.open({ ...options, id: 2, secret: 'desert' })
+    const open = await ShardLink.open({ peers, timeout: 500, id: 3 })
+    first.handle('add', (data: unknown): number => Number(data) + 1)
+
+    const answer = await second.request<number>(0, 'add', 1)
+    const forged = await caught(wrong.request<number>(0, 'add', 1))
+    const bare = await caught(open.request<number>(0, 'add', 1))
+    const token = second.handoff(0, { name: 'ana' })
+    await first.claim<object>(token)
+    await second.drain()
+
+    expect<number>(answer).toBe(2)
+    expect<string>(forged.message).toBe('Shard is down')
+    expect<string>(bare.message).toBe('Shard is down')
+    expect<number>(first.stats.refused).toBe(1)
+    expect<number>(first.stats.received).toBe(2)
+    expect<number>(second.stats.handoffs).toBe(1)
+    expect<number>(second.stats.claimed).toBe(1)
+    expect<number>(second.stats.departing).toBe(0)
+    expect<() => Promise<ShardLink>>(() =>
+      ShardLink.open({ secret: '' }),
+    ).toThrow('Secret is empty')
+    const remote = [{ hostname: '10.0.0.1', port: base + 4 }]
+    const refused = await caught(ShardLink.open({ id: 0, peers: remote }))
+    const allowed = await ShardLink.open({
+      id: 0,
+      peers: [{ hostname: '0.0.0.0', port: base + 4 }],
+      insecure: true,
+    })
+
+    expect<string>(refused.message).toBe('Secret is missing')
+    await allowed.close()
+    await Promise.all(
+      [first, second, wrong, open].map((link: ShardLink): Promise<void> =>
+        link.close(),
+      ),
+    )
+  })
+
+  test('keeps working after a rolling reload', async (): Promise<void> => {
+    await cluster?.reload('stop-first')
+
+    expect<string | null>(await askReady(0, 'request 2')).toBe(
+      'shard 2 for 0 hi',
+    )
+  }, 30000)
+})

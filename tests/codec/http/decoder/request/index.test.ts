@@ -1,0 +1,162 @@
+import { describe, expect, test } from 'bun:test'
+
+import {
+  HttpContent,
+  HttpMethod,
+  HttpRequest,
+  HttpRequestDecoder,
+  LastHttpContent,
+} from '../../../../../src/codec/http/index.ts'
+import { Harness } from '../../../../fixtures/harness/index.ts'
+
+/**
+ * Every body chunk the harness got, joined up
+ * @param harness harness that did the decoding
+ */
+const bodyOf = (harness: Harness): string =>
+  harness.recorder.messages
+    .filter(
+      (message: unknown): message is HttpContent =>
+        message instanceof HttpContent,
+    )
+    .map((message: HttpContent): string => message.content.toString())
+    .join('')
+
+describe('HttpRequestDecoder', (): void => {
+  test('decodes pipelined requests', async (): Promise<void> => {
+    const raw = new TextEncoder().encode(
+      'POST /one?q=1 HTTP/1.1\r\nHost: example\r\nContent-Length: 11\r\n\r\nhello worldGET /two HTTP/1.1\r\n\r\n',
+    )
+    const whole = new Harness(new HttpRequestDecoder())
+    const split = new Harness(new HttpRequestDecoder())
+
+    await whole.feed(raw)
+    await split.feed(...[...raw].map((byte: number): number[] => [byte]))
+
+    for (const harness of [whole, split]) {
+      const requests = harness.recorder.messages.filter(
+        (message: unknown): message is HttpRequest =>
+          message instanceof HttpRequest,
+      )
+      const last = harness.recorder.messages.at(-1)
+      expect<string[]>(
+        requests.map((request: HttpRequest): string => request.uri),
+      ).toEqual(['/one?q=1', '/two'])
+      expect<HttpMethod | undefined>(requests[0]?.method).toBe(HttpMethod.POST)
+      expect<string | null | undefined>(requests[0]?.headers.get('host')).toBe(
+        'example',
+      )
+      expect<string>(bodyOf(harness)).toBe('hello world')
+      expect<boolean>(last instanceof LastHttpContent).toBe(true)
+    }
+  })
+
+  test('decodes a chunked body with trailers', async (): Promise<void> => {
+    const harness = new Harness(new HttpRequestDecoder())
+
+    await harness.feed(
+      'POST /c HTTP/1.1\r\nContent-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\n5\r',
+      '\nhello\r\n6;ext=1\r\n wor',
+      'ld\r\n0\r\nChecksum: abc\r',
+      '\n\r\n',
+    )
+
+    const request = harness.recorder.messages[0]
+    const last = harness.recorder.messages.at(-1)
+    if (!(request instanceof HttpRequest)) throw new Error('Not a request')
+    if (!(last instanceof LastHttpContent)) throw new Error('Not last')
+    expect<string>(bodyOf(harness)).toBe('hello world')
+    expect<boolean>(request.headers.has('content-length')).toBe(false)
+    expect<boolean>(request.isKeepAlive()).toBe(false)
+    expect<string | null>(last.trailers.get('checksum')).toBe('abc')
+  })
+
+  test('enforces size limits', async (): Promise<void> => {
+    const line = new Harness(
+      new HttpRequestDecoder({
+        /**
+         * Short enough to trip on a normal request line
+         */
+        maxInitialLineLength: 16,
+      }),
+    )
+    const header = new Harness(
+      new HttpRequestDecoder({
+        /**
+         * Tiny header budget
+         */
+        maxHeaderSize: 32,
+      }),
+    )
+    const chunk = new Harness(
+      new HttpRequestDecoder({
+        /**
+         * Smaller than the chunk we send
+         */
+        maxChunkSize: 4,
+      }),
+    )
+
+    await line.feed('GET /aaaaaaaaaaaaaaaaaaaa', 'aaaa HTTP/1.1\r\n\r\n')
+    await header.feed(
+      'GET / HTTP/1.1\r\nX-A: 0123456789\r\n',
+      'X-B: 0123456789\r\nX-C: 0123456789\r\n\r\n',
+    )
+    await chunk.feed(
+      'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n',
+    )
+
+    expect<string[]>(line.errors()).toEqual(['Line is too long'])
+    expect<unknown[]>(line.recorder.messages).toEqual([])
+    expect<string[]>(header.errors()).toEqual(['Header is too large'])
+    expect<string[]>(chunk.errors()).toEqual([])
+    expect<string[]>(
+      chunk.recorder.messages
+        .filter(
+          (message: unknown): message is HttpContent =>
+            message instanceof HttpContent,
+        )
+        .map((message: HttpContent): string => message.content.toString()),
+    ).toEqual(['hell', 'o', ''])
+  })
+
+  test('refuses malformed, ambiguous and cut off requests', async (): Promise<void> => {
+    const malformed = new Harness(new HttpRequestDecoder())
+    const cut = new Harness(new HttpRequestDecoder())
+
+    await malformed.feed('NOT A REQUEST\r\n\r\n', 'GET / HTTP/1.1\r\n\r\n')
+    await cut.feed('POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc')
+    await cut.channel.handleClose()
+
+    expect<string[]>(malformed.errors()).toEqual(['Request line is invalid'])
+    expect<unknown[]>(malformed.recorder.messages).toEqual([])
+    expect<string[]>(cut.errors()).toEqual(['Message is incomplete'])
+
+    const cases: [string, string][] = [
+      ['Transfer-Encoding: \vchunked', 'Transfer encoding is invalid'],
+      ['Transfer-Encoding:\r\n chunked', 'Header is invalid'],
+      ['Transfer-Encoding: chunked, gzip', 'Transfer encoding is unsupported'],
+      ['Content-Length:', 'Content length is invalid'],
+      ['Content-Length: \f3', 'Content length is invalid'],
+      ['Content-Length: 3\r\nContent-Length: 4', 'Content length is invalid'],
+    ]
+    const old = new Harness(new HttpRequestDecoder())
+    const target = new Harness(new HttpRequestDecoder())
+
+    for (const [header, message] of cases) {
+      const harness = new Harness(new HttpRequestDecoder())
+      await harness.feed(
+        `POST / HTTP/1.1\r\n${header}\r\n\r\n0\r\n\r\nGET /hidden HTTP/1.1\r\n\r\n`,
+      )
+
+      expect<string[]>(harness.errors()).toEqual([message])
+      expect<unknown[]>(harness.recorder.messages).toEqual([])
+    }
+
+    await old.feed('POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n')
+    await target.feed('GET /a\0b HTTP/1.1\r\n\r\n')
+
+    expect<string[]>(old.errors()).toEqual(['Transfer encoding is unsupported'])
+    expect<string[]>(target.errors()).toEqual(['Request line is invalid'])
+  })
+})

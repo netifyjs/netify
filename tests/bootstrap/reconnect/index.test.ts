@@ -1,0 +1,162 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+
+import {
+  Bootstrap,
+  ReconnectingClient,
+  ServerBootstrap,
+} from '../../../src/bootstrap/index.ts'
+import type { Channel, ServerChannel } from '../../../src/channel/index.ts'
+import { MemoryLogger } from '../../fixtures/logger/index.ts'
+import { caught } from '../../fixtures/rejection/index.ts'
+
+const hostname = '127.0.0.1'
+const servers: ServerChannel[] = []
+const clients: ReconnectingClient[] = []
+
+/**
+ * Server that accepts anything and gets cleaned up afterwards
+ */
+const listen = async (): Promise<ServerChannel> => {
+  const server = await new ServerBootstrap()
+    .childOptions({ logger: new MemoryLogger() })
+    .childHandler((): void => {
+      return
+    })
+    .bind({ hostname, port: 0 })
+
+  servers.push(server)
+  return server
+}
+
+/**
+ * Bare client bootstrap with a quiet logger
+ */
+const createBootstrap = (): Bootstrap =>
+  new Bootstrap().options({ logger: new MemoryLogger() }).handler((): void => {
+    return
+  })
+
+/**
+ * Grabs a port then closes it so nothing's listening there
+ */
+const freePort = async (): Promise<number> => {
+  const server = await listen()
+  const port = server.port
+
+  await server.close()
+  return port
+}
+
+afterEach(async (): Promise<void> => {
+  await Promise.allSettled(
+    clients
+      .splice(0)
+      .map((client: ReconnectingClient): Promise<void> => client.stop()),
+  )
+  await Promise.allSettled(
+    servers
+      .splice(0)
+      .map((server: ServerChannel): Promise<void> => server.close()),
+  )
+})
+
+describe('ReconnectingClient', (): void => {
+  test('reconnects until stopped and drops a stale connect after a restart', async (): Promise<void> => {
+    const server = await listen()
+    const events: string[] = []
+    const client = new ReconnectingClient(
+      createBootstrap(),
+      { hostname, port: server.port },
+      { initialDelay: 5, jitter: 0 },
+      {
+        /**
+         * Notes each connect
+         */
+        onConnect: (): void => {
+          events.push('connect')
+        },
+        /**
+         * Notes each drop
+         */
+        onDisconnect: (): void => {
+          events.push('disconnect')
+        },
+      },
+    )
+    clients.push(client)
+
+    const first = await client.start()
+    while (server.channels.length === 0) await Bun.sleep(1)
+    await Promise.all(
+      server.channels.map((child: Channel): Promise<void> => child.close()),
+    )
+    await first.closed
+    const second = await client.waitForChannel()
+    await client.stop()
+    await Bun.sleep(30)
+
+    expect<boolean>(second !== first).toBe(true)
+    expect<boolean>(second.isActive).toBe(false)
+    expect<Channel | null>(client.channel).toBeNull()
+    expect<string[]>(events).toEqual(['connect', 'disconnect', 'connect'])
+    expect<string>((await caught(client.waitForChannel())).message).toBe(
+      'Client is stopped',
+    )
+
+    const other = await listen()
+    const connected: Channel[] = []
+    const restarting = new ReconnectingClient(
+      new Bootstrap()
+        .options({ logger: new MemoryLogger() })
+        .handler((): Promise<void> => Bun.sleep(30)),
+      { hostname, port: other.port },
+      {},
+      {
+        /**
+         * Keeps every channel the client took on
+         * @param channel the new connection
+         */
+        onConnect: (channel: Channel): void => {
+          connected.push(channel)
+        },
+      },
+    )
+    clients.push(restarting)
+
+    void caught(restarting.start())
+    await Bun.sleep(5)
+    await restarting.stop()
+    const current = await restarting.start()
+    await Bun.sleep(100)
+
+    expect<Channel[]>(connected).toEqual([current])
+    expect<number>(other.channels.length).toBe(1)
+  })
+
+  test('backs off and gives up', async (): Promise<void> => {
+    const port = await freePort()
+    const delays: number[] = []
+    const client = new ReconnectingClient(
+      createBootstrap(),
+      { hostname, port },
+      { initialDelay: 2, factor: 2, jitter: 0, maxAttempts: 3 },
+      {
+        /**
+         * Keeps the backoff delays to check later
+         */
+        onRetry: (attempt: number, delay: number): void => {
+          delays.push(delay)
+        },
+      },
+    )
+    clients.push(client)
+
+    const error = await caught(client.start())
+    const again = await caught(client.start())
+
+    expect<string>(error.message).toBe('Reconnect gave up')
+    expect<string>(again.message).toBe('Reconnect gave up')
+    expect<number[]>(delays).toEqual([2, 4, 8, 2, 4, 8])
+    expect<boolean>(client.isRunning).toBe(false)
+  })
+})

@@ -1,0 +1,67 @@
+{
+  "name": "@netifyjs/netify",
+  "description": "A Netty-inspired networking framework for Bun, for TCP, UDP, reliable UDP and WebSocket game servers",
+  "version": "1.0.0-alpha.7",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc --noEmit",
+    "lint": "bun --bun eslint .",
+    "format": "bun --bun prettier --write .",
+    "check": "bun run typecheck && bun run lint && bun --bun prettier --check . && bun test"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "author": "Sxip",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://netifyjs.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/netifyjs/netify.git"
+  },
+  "bugs": {
+    "url": "https://github.com/netifyjs/netify/issues"
+  },
+  "keywords": [
+    "bun",
+    "netty",
+    "networking",
+    "tcp",
+    "udp",
+    "reliable-udp",
+    "websocket",
+    "http",
+    "socket",
+    "server",
+    "game-server",
+    "multiplayer",
+    "mmo",
+    "pipeline",
+    "codec",
+    "cluster",
+    "sharding"
+  ],
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/bun": "^1.4.5",
+    "eslint": "^10.15.0",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-import-x": "^4.18.1",
+    "jiti": "^2.7.0",
+    "msgpackr": "^2.1.4",
+    "prettier": "^3.10.1",
+    "protobufjs": "^8.8.1",
+    "typescript": "^6",
+    "typescript-eslint": "^8.74.0"
+  }
+}

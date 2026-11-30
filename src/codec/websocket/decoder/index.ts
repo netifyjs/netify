@@ -1,0 +1,523 @@
+import { isUtf8 } from 'node:buffer'
+
+import { ByteBuf } from '../../../buffer/index.ts'
+import type { HandlerContext } from '../../../channel/context/index.ts'
+import { ByteToMessageDecoder } from '../../decoder/index.ts'
+import { CorruptedFrameError } from '../error/index.ts'
+import type { WebSocketFrame } from '../frame/base/index.ts'
+import { BinaryWebSocketFrame } from '../frame/binary/index.ts'
+import { CloseWebSocketFrame } from '../frame/close/index.ts'
+import { ContinuationWebSocketFrame } from '../frame/continuation/index.ts'
+import { WebSocketOpcode } from '../frame/opcode/index.ts'
+import { PingWebSocketFrame } from '../frame/ping/index.ts'
+import { PongWebSocketFrame } from '../frame/pong/index.ts'
+import { TextWebSocketFrame } from '../frame/text/index.ts'
+import { WebSocketCloseStatus } from '../status/index.ts'
+
+/**
+ * Settings for WebSocketFrameDecoder
+ */
+export type WebSocketDecoderOptions = {
+  /**
+   * True on servers, since clients have to mask every frame
+   */
+  readonly expectMaskedFrames: boolean
+
+  /**
+   * Payloads over this many bytes close with 1009, 64 KiB by default
+   */
+  readonly maxFramePayloadLength?: number
+
+  /**
+   * Unmask and slice frames in the read buffer, off by default
+   */
+  readonly inPlace?: boolean
+}
+
+/**
+ * Fields packed into the first two header bytes
+ */
+type FrameHead = {
+  /**
+   * The FIN bit
+   */
+  finalFragment: boolean
+
+  /**
+   * RSV1 to RSV3, which have to be zero without extensions
+   */
+  reserved: number
+
+  /**
+   * Low four bits of the first byte
+   */
+  opcode: number
+
+  /**
+   * The MASK bit
+   */
+  masked: boolean
+
+  /**
+   * Payload length, or 126 and 127 to point at a longer field
+   */
+  shortLength: number
+}
+
+/**
+ * Reads RFC 6455 frames off the wire and unmasks them
+ * @class
+ */
+export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> {
+  /**
+   * 64 KiB
+   */
+  public static readonly defaultMaxFramePayloadLength: number = 65536
+
+  /**
+   * Throws on bad UTF-8, used for close reasons
+   */
+  private static readonly utf8: TextDecoder = new TextDecoder('utf-8', {
+    /**
+     * Throw rather than swap in replacement characters
+     */
+    fatal: true,
+  })
+
+  /**
+   * Opcodes we accept, anything else is a protocol error
+   */
+  private static readonly opcodes: Set<number> = new Set<number>(
+    Object.values(WebSocketOpcode),
+  )
+
+  /**
+   * Masked frames are refused when this is off, unmasked ones when it's on
+   */
+  private readonly expectMaskedFrames: boolean
+
+  /**
+   * Payload cap in bytes
+   */
+  private readonly maxFramePayloadLength: number
+
+  /**
+   * Whether frames are slices of the read buffer
+   */
+  private readonly inPlace: boolean
+
+  /**
+   * Set between the first fragment and the final one
+   */
+  private fragmented: boolean
+
+  /**
+   * Once set, every later byte is thrown away
+   */
+  private failed: boolean
+
+  /**
+   * Peer sent a close
+   */
+  private closed: boolean
+
+  /**
+   * Reading a text message
+   */
+  private textual: boolean
+
+  /**
+   * UTF-8 checker for fragmented text
+   */
+  private stream: TextDecoder | null
+
+  /**
+   * Header of the frame being read, reused so no frame allocates one
+   */
+  private readonly head: FrameHead
+
+  /**
+   * Sets up a decoder for one side of the connection
+   * @param options masking rule and payload cap of at least 125
+   */
+  public constructor(options: WebSocketDecoderOptions) {
+    super()
+
+    const limit =
+      options.maxFramePayloadLength ??
+      WebSocketFrameDecoder.defaultMaxFramePayloadLength
+    if (!Number.isSafeInteger(limit) || limit < 125) {
+      throw new RangeError('Frame limit is invalid')
+    }
+
+    this.expectMaskedFrames = options.expectMaskedFrames
+    this.maxFramePayloadLength = limit
+    this.inPlace = options.inPlace ?? false
+    this.fragmented = false
+    this.failed = false
+    this.closed = false
+    this.textual = false
+    this.stream = null
+    this.head = {
+      finalFragment: false,
+      reserved: 0,
+      opcode: 0,
+      masked: false,
+      shortLength: 0,
+    }
+  }
+
+  /**
+   * Reads one frame, giving up on the stream after any protocol error
+   * @param context unused here
+   * @param input bytes gathered so far
+   * @param out where finished frames go
+   */
+  protected decode(
+    context: HandlerContext,
+    input: ByteBuf,
+    out: WebSocketFrame[],
+  ): void {
+    if (this.failed || this.closed) {
+      input.skipBytes(input.readableBytes)
+      return
+    }
+
+    try {
+      const frame = this.readFrame(input)
+      if (frame !== null) out.push(frame)
+    } catch (error) {
+      this.failed = true
+      input.skipBytes(input.readableBytes)
+      throw error
+    }
+  }
+
+  /**
+   * Waits for the whole frame before reading anything, or returns null
+   * @param input bytes gathered so far
+   */
+  private readFrame(input: ByteBuf): WebSocketFrame | null {
+    if (!input.isReadable(2)) return null
+
+    const start = input.readerIndex
+    const head = this.readHead(input.getUint8(start), input.getUint8(start + 1))
+    const reason = this.refusal(head)
+    if (reason !== null) {
+      throw new CorruptedFrameError(
+        reason,
+        WebSocketCloseStatus.PROTOCOL_ERROR.code,
+      )
+    }
+
+    const extended =
+      head.shortLength === 126 ? 2 : head.shortLength === 127 ? 8 : 0
+    const headerLength = 2 + extended + (head.masked ? 4 : 0)
+    if (!input.isReadable(headerLength)) return null
+    const length = this.payloadLength(input, start + 2, head.shortLength)
+    if (!input.isReadable(headerLength + length)) return null
+
+    input.skipBytes(2 + extended)
+    if (this.inPlace) return this.sliceFrame(head, input, length)
+    if (!head.masked) {
+      const bytes = input.readBytes(length)
+      return this.createFrame(head, ByteBuf.wrap(bytes), bytes)
+    }
+
+    const payload = WebSocketFrameDecoder.unmask(
+      input.array,
+      input.arrayOffset + input.readerIndex,
+      length,
+    )
+    input.skipBytes(4 + length)
+    return this.createFrame(head, ByteBuf.wrap(payload), payload)
+  }
+
+  /**
+   * Frames a slice of the input
+   * @param head unpacked header bits
+   * @param input sitting at the mask key or payload
+   * @param length payload bytes
+   */
+  private sliceFrame(
+    head: FrameHead,
+    input: ByteBuf,
+    length: number,
+  ): WebSocketFrame {
+    if (head.masked) {
+      WebSocketFrameDecoder.unmaskInPlace(
+        input.array,
+        input.arrayOffset + input.readerIndex,
+        length,
+      )
+      input.skipBytes(4)
+    }
+
+    return this.createFrame(head, input.readSlice(length), null)
+  }
+
+  /**
+   * Unmasks a payload without copying it
+   * @param bytes the input's backing bytes
+   * @param keyAt where the masking key starts
+   * @param length payload bytes after the key
+   */
+  private static unmaskInPlace(
+    bytes: Uint8Array,
+    keyAt: number,
+    length: number,
+  ): void {
+    const first = bytes[keyAt] ?? 0
+    const second = bytes[keyAt + 1] ?? 0
+    const third = bytes[keyAt + 2] ?? 0
+    const fourth = bytes[keyAt + 3] ?? 0
+    const start = keyAt + 4
+    const whole = length - (length & 3)
+
+    let index = 0
+    for (; index < whole; index += 4) {
+      const at = start + index
+      bytes[at] = (bytes[at] ?? 0) ^ first
+      bytes[at + 1] = (bytes[at + 1] ?? 0) ^ second
+      bytes[at + 2] = (bytes[at + 2] ?? 0) ^ third
+      bytes[at + 3] = (bytes[at + 3] ?? 0) ^ fourth
+    }
+
+    for (; index < length; index++) {
+      const byte = index & 3
+      const part =
+        byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+      bytes[start + index] = (bytes[start + index] ?? 0) ^ part
+    }
+  }
+
+  /**
+   * Copies a masked payload out of the input and unmasks it in the same pass
+   * @param bytes the input's backing bytes
+   * @param keyAt where the masking key starts
+   * @param length payload bytes after the key
+   */
+  private static unmask(
+    bytes: Uint8Array,
+    keyAt: number,
+    length: number,
+  ): Uint8Array {
+    const first = bytes[keyAt] ?? 0
+    const second = bytes[keyAt + 1] ?? 0
+    const third = bytes[keyAt + 2] ?? 0
+    const fourth = bytes[keyAt + 3] ?? 0
+    const start = keyAt + 4
+    const payload = new Uint8Array(length)
+    const whole = length - (length & 3)
+
+    let index = 0
+    for (; index < whole; index += 4) {
+      payload[index] = (bytes[start + index] ?? 0) ^ first
+      payload[index + 1] = (bytes[start + index + 1] ?? 0) ^ second
+      payload[index + 2] = (bytes[start + index + 2] ?? 0) ^ third
+      payload[index + 3] = (bytes[start + index + 3] ?? 0) ^ fourth
+    }
+
+    for (; index < length; index++) {
+      const byte = index & 3
+      const part =
+        byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+      payload[index] = (bytes[start + index] ?? 0) ^ part
+    }
+
+    return payload
+  }
+
+  /**
+   * Unpacks the FIN, RSV, opcode, MASK and length bits
+   * @param first FIN, RSV and opcode
+   * @param second MASK and the short length
+   */
+  private readHead(first: number, second: number): FrameHead {
+    const head = this.head
+    head.finalFragment = (first & 0x80) !== 0
+    head.reserved = first & 0x70
+    head.opcode = first & 0x0f
+    head.masked = (second & 0x80) !== 0
+    head.shortLength = second & 0x7f
+
+    return head
+  }
+
+  /**
+   * Opcodes from 0x8 up are control frames
+   * @param opcode four bit opcode
+   */
+  private static isControl(opcode: number): boolean {
+    return opcode >= 0x8
+  }
+
+  /**
+   * Catches reserved bits, wrong masking, bad opcodes and fragments out of order
+   * @param head unpacked header bits
+   */
+  private refusal(head: FrameHead): string | null {
+    const control = WebSocketFrameDecoder.isControl(head.opcode)
+
+    if (head.reserved !== 0) return 'Reserved bits are set'
+    if (head.masked && !this.expectMaskedFrames) return 'Frame is masked'
+    if (!head.masked && this.expectMaskedFrames) return 'Frame is not masked'
+    if (!WebSocketFrameDecoder.opcodes.has(head.opcode)) {
+      return 'Opcode is unknown'
+    }
+
+    if (control && !head.finalFragment) return 'Control frame is fragmented'
+    if (control && head.shortLength > 125) return 'Control frame is too large'
+    if (head.opcode === WebSocketOpcode.CONTINUATION && !this.fragmented) {
+      return 'Continuation is unexpected'
+    }
+
+    if (!control && head.opcode !== 0 && this.fragmented) {
+      return 'Fragment is missing'
+    }
+
+    return null
+  }
+
+  /**
+   * Reads the 16 or 64 bit length when there is one, closing with 1009 if it's too big
+   * @param input buffer to peek into
+   * @param index where the extended length starts
+   * @param shortLength 126 or 127 means read further
+   */
+  private payloadLength(
+    input: ByteBuf,
+    index: number,
+    shortLength: number,
+  ): number {
+    const length =
+      shortLength === 126
+        ? input.getUint16(index)
+        : shortLength === 127
+          ? input.getUint64(index)
+          : shortLength
+
+    if (length > this.maxFramePayloadLength) {
+      throw new CorruptedFrameError(
+        'Frame is too large',
+        WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+      )
+    }
+
+    return Number(length)
+  }
+
+  /**
+   * Wraps the payload in the right frame class and updates the fragment state
+   * @param head unpacked header bits
+   * @param content payload, already unmasked
+   * @param bytes the same payload as an array, or null
+   */
+  private createFrame(
+    head: FrameHead,
+    content: ByteBuf,
+    bytes: Uint8Array | null,
+  ): WebSocketFrame {
+    const final = head.finalFragment
+
+    if (!WebSocketFrameDecoder.isControl(head.opcode)) this.fragmented = !final
+    switch (head.opcode) {
+      case WebSocketOpcode.TEXT:
+        this.checkText(bytes ?? content.toUint8Array(), final)
+        this.textual = !final
+        return new TextWebSocketFrame(content, final)
+      case WebSocketOpcode.BINARY:
+        return new BinaryWebSocketFrame(content, final)
+      case WebSocketOpcode.CONTINUATION:
+        if (this.textual) {
+          this.checkText(bytes ?? content.toUint8Array(), final)
+          this.textual = !final
+        }
+
+        return new ContinuationWebSocketFrame(content, final)
+      case WebSocketOpcode.PING:
+        return new PingWebSocketFrame(content)
+      case WebSocketOpcode.PONG:
+        return new PongWebSocketFrame(content)
+      default:
+        return this.createClose(bytes ?? content.toUint8Array())
+    }
+  }
+
+  /**
+   * Rejects bad UTF-8
+   * @param payload text bytes, already unmasked
+   * @param final whether the message ends here
+   */
+  private checkText(payload: Uint8Array, final: boolean): void {
+    if (final && !this.textual) {
+      if (isUtf8(payload)) return
+
+      throw new CorruptedFrameError(
+        'Text is invalid',
+        WebSocketCloseStatus.INVALID_PAYLOAD.code,
+      )
+    }
+
+    this.stream ??= new TextDecoder('utf-8', {
+      /**
+       * Throw on bad bytes
+       */
+      fatal: true,
+    })
+    try {
+      this.stream.decode(payload, {
+        /**
+         * Hold a split character
+         */
+        stream: !final,
+      })
+    } catch (cause) {
+      throw new CorruptedFrameError(
+        'Text is invalid',
+        WebSocketCloseStatus.INVALID_PAYLOAD.code,
+        { cause },
+      )
+    }
+  }
+
+  /**
+   * Reads the peer's close
+   * @param payload raw close payload
+   */
+  private createClose(payload: Uint8Array): CloseWebSocketFrame {
+    const frame = WebSocketFrameDecoder.parseClose(payload)
+
+    this.closed = true
+    return frame
+  }
+
+  /**
+   * Parses the close code and UTF-8 reason, an empty payload meaning no code
+   * @param payload raw close payload
+   */
+  private static parseClose(payload: Uint8Array): CloseWebSocketFrame {
+    if (payload.length === 0) return new CloseWebSocketFrame()
+
+    const status = ((payload[0] ?? 0) << 8) | (payload[1] ?? 0)
+    if (payload.length === 1 || !WebSocketCloseStatus.isValid(status)) {
+      throw new CorruptedFrameError(
+        'Close status is invalid',
+        WebSocketCloseStatus.PROTOCOL_ERROR.code,
+      )
+    }
+
+    let reason: string
+    try {
+      reason = WebSocketFrameDecoder.utf8.decode(payload.subarray(2))
+    } catch (cause) {
+      throw new CorruptedFrameError(
+        'Close reason is invalid',
+        WebSocketCloseStatus.INVALID_PAYLOAD.code,
+        { cause },
+      )
+    }
+
+    return new CloseWebSocketFrame(status, reason)
+  }
+}

@@ -1,0 +1,1450 @@
+import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
+import type { HandlerContext } from '../../channel/context/index.ts'
+import { pending, resolved } from '../../channel/resolved/index.ts'
+import {
+  DatagramPacket,
+  type PacketAddress,
+} from '../../datagram/packet/index.ts'
+import { type KeyPair, PacketCipher } from '../cipher/index.ts'
+import { CookieJar } from '../cookie/index.ts'
+import {
+  acceptPacket,
+  challengePacket,
+  connectPacket,
+  disconnectPacket,
+  isOurs,
+  keySalt,
+  readUint32,
+  refusePacket,
+} from '../handshake/index.ts'
+import type { LaneOptions } from '../lane/index.ts'
+import {
+  type DisconnectReason,
+  PeerConnected,
+  PeerDisconnected,
+  ReliableMessage,
+} from '../message/index.ts'
+import {
+  ConnectField,
+  PacketKind,
+  RefuseReason,
+  acceptSize,
+  acceptTerms,
+  challengeSize,
+  connectSize,
+  cookieSize,
+  dataHeaderSize,
+  encryptFlag,
+  keySize,
+  messageHeaderSize,
+  protocolVersion,
+  refuseSize,
+} from '../packet/index.ts'
+import { Receipt, ReliablePeer } from '../peer/index.ts'
+import { PeerRegistry } from '../registry/index.ts'
+import { Terms } from '../terms/index.ts'
+
+/**
+ * Which end of the handshake this is
+ */
+export type ReliableRole = 'server' | 'client'
+
+/**
+ * Fake network trouble for tests
+ */
+export type SimulateOptions = {
+  /**
+   * Share of packets dropped, 0 to 1
+   */
+  readonly loss?: number
+
+  /**
+   * Delay added to every packet in ms
+   */
+  readonly latency?: number
+
+  /**
+   * Most random delay in ms
+   */
+  readonly jitter?: number
+
+  /**
+   * Share of packets sent twice, 0 to 1
+   */
+  readonly duplicate?: number
+}
+
+/**
+ * Keys for an encrypted session
+ */
+export type EncryptionOptions = {
+  /**
+   * The server's fixed keys, or a fresh pair
+   */
+  readonly keyPair?: KeyPair
+
+  /**
+   * The key a client expects the server to have, stops anyone sitting in the middle
+   */
+  readonly serverPublicKey?: Uint8Array
+}
+
+/**
+ * Settings for ReliableHandler
+ */
+export type ReliableOptions = {
+  /**
+   * Server waits for peers, client connects to one
+   */
+  readonly role: ReliableRole
+
+  /**
+   * Where the client connects to, clients only
+   */
+  readonly server?: PacketAddress
+
+  /**
+   * Lane settings, the same on both ends, reliable ordered then unreliable by default
+   */
+  readonly lanes?: readonly LaneOptions[]
+
+  /**
+   * Biggest packet sent
+   */
+  readonly mtu?: number
+
+  /**
+   * Drop a peer after this many ms of silence, 10 seconds by default
+   */
+  readonly timeout?: number
+
+  /**
+   * Send an empty packet after this many ms without sending, 1 second by default
+   */
+  readonly keepalive?: number
+
+  /**
+   * How often resends, acks and timeouts are checked, 10 ms by default
+   */
+  readonly tick?: number
+
+  /**
+   * Longest a lone ack waits for company in ms, 1 by default
+   */
+  readonly ackDelay?: number
+
+  /**
+   * Peers allowed at once, 4096 by default
+   */
+  readonly maxPeers?: number
+
+  /**
+   * Biggest message after joining fragments, 256 KiB by default
+   */
+  readonly maxMessageSize?: number
+
+  /**
+   * Bytes queued per lane before send throws, 4 MiB by default
+   */
+  readonly maxQueuedBytes?: number
+
+  /**
+   * Sends of one message before giving up on the peer, 64 by default
+   */
+  readonly maxResends?: number
+
+  /**
+   * Reliable messages in flight per lane, 1024 by default
+   */
+  readonly window?: number
+
+  /**
+   * Halve the window on loss and grow it back on acks, off by default
+   */
+  readonly congestion?: boolean
+
+  /**
+   * Bytes per second sent to each peer, no limit by default
+   */
+  readonly maxSendRate?: number
+
+  /**
+   * Paces new sends to the path's delivery rate
+   */
+  readonly pacing?: boolean
+
+  /**
+   * Encrypt data packets, both ends have to agree, off by default
+   */
+  readonly encryption?: boolean | EncryptionOptions
+
+  /**
+   * Fake loss and lag, off by default
+   */
+  readonly simulate?: SimulateOptions
+}
+
+/**
+ * Running totals for one handler
+ */
+export type HandlerSnapshot = {
+  /**
+   * Peers connected right now
+   */
+  readonly peers: number
+
+  /**
+   * Connects turned away
+   */
+  readonly handshakesRefused: number
+
+  /**
+   * Malformed packets dropped
+   */
+  readonly malformed: number
+
+  /**
+   * Replayed sealed packets dropped
+   */
+  readonly replayed: number
+
+  /**
+   * Duplicates and strays dropped
+   */
+  readonly stale: number
+}
+
+/**
+ * Encryption settings with keys filled in
+ */
+type Encryption = {
+  /**
+   * Our keys
+   */
+  readonly keyPair: KeyPair
+
+  /**
+   * Expected server key, or null
+   */
+  readonly serverPublicKey: Uint8Array | null
+}
+
+/**
+ * Settings with every default filled in
+ */
+type Settings = {
+  /**
+   * Same as ReliableOptions.role
+   */
+  readonly role: ReliableRole
+
+  /**
+   * Same as ReliableOptions.server, or null
+   */
+  readonly server: PacketAddress | null
+
+  /**
+   * Same as ReliableOptions.lanes
+   */
+  readonly lanes: readonly LaneOptions[]
+
+  /**
+   * Same as ReliableOptions.mtu
+   */
+  readonly mtu: number
+
+  /**
+   * Same as ReliableOptions.timeout
+   */
+  readonly timeout: number
+
+  /**
+   * Same as ReliableOptions.keepalive
+   */
+  readonly keepalive: number
+
+  /**
+   * Same as ReliableOptions.tick
+   */
+  readonly tick: number
+
+  /**
+   * Same as ReliableOptions.ackDelay
+   */
+  readonly ackDelay: number
+
+  /**
+   * Same as ReliableOptions.maxPeers
+   */
+  readonly maxPeers: number
+
+  /**
+   * Same as ReliableOptions.maxMessageSize
+   */
+  readonly maxMessageSize: number
+
+  /**
+   * Same as ReliableOptions.maxQueuedBytes
+   */
+  readonly maxQueuedBytes: number
+
+  /**
+   * Same as ReliableOptions.maxResends
+   */
+  readonly maxResends: number
+
+  /**
+   * Same as ReliableOptions.window
+   */
+  readonly window: number
+
+  /**
+   * Same as ReliableOptions.congestion
+   */
+  readonly congestion: boolean
+
+  /**
+   * Same as ReliableOptions.maxSendRate, 0 for none
+   */
+  readonly maxSendRate: number
+
+  /**
+   * Same as ReliableOptions.pacing
+   */
+  readonly pacing: boolean
+
+  /**
+   * Same as ReliableOptions.encryption, or null
+   */
+  readonly encryption: Encryption | null
+
+  /**
+   * Same as ReliableOptions.simulate, or null
+   */
+  readonly simulate: Required<SimulateOptions> | null
+}
+
+/**
+ * Reliable UDP on a DatagramChannel, turns packets into ReliableMessages and back
+ * @class
+ */
+export class ReliableHandler extends DuplexHandlerAdapter {
+  /**
+   * Reliable ordered on lane 0, unreliable on lane 1
+   */
+  public static readonly defaultLanes: readonly LaneOptions[] = [
+    { delivery: 'reliable-ordered' },
+    { delivery: 'unreliable' },
+  ]
+
+  /**
+   * How often a client repeats its connect packet
+   */
+  public static readonly connectInterval = 100
+
+  /**
+   * Settings with defaults filled in
+   */
+  private readonly settings: Settings
+
+  /**
+   * Limits offered in the handshake
+   */
+  private readonly terms: Terms
+
+  /**
+   * Connects turned away so far
+   */
+  private handshakesRefused: number
+
+  /**
+   * Malformed packets so far
+   */
+  private malformed: number
+
+  /**
+   * Replays dropped so far
+   */
+  private replayed: number
+
+  /**
+   * Duplicates and strays so far
+   */
+  private stale: number
+
+  /**
+   * Peers by address
+   */
+  private readonly registry: PeerRegistry
+
+  /**
+   * Peers with something new to send
+   */
+  private readonly dirty: Set<ReliablePeer>
+
+  /**
+   * Peers owed a lone ack
+   */
+  private readonly acking: Set<ReliablePeer>
+
+  /**
+   * Finished packets waiting to be written
+   */
+  private readonly outbox: Uint8Array[]
+
+  /**
+   * Hands out and checks connect cookies
+   */
+  private readonly cookies: CookieJar
+
+  /**
+   * Pipeline slot, or null
+   */
+  private context: HandlerContext | null
+
+  /**
+   * Tick timer, or null
+   */
+  private timer: Timer | null
+
+  /**
+   * Delayed ack timer, or null
+   */
+  private ackTimer: Timer | null
+
+  /**
+   * Whether a flush is already on its way
+   */
+  private scheduled: boolean
+
+  /**
+   * The client's peer for the server, or null
+   */
+  private server: ReliablePeer | null
+
+  /**
+   * Cookie from the server, or null
+   */
+  private cookie: Uint8Array | null
+
+  /**
+   * When that cookie was issued
+   */
+  private cookieTime: number
+
+  /**
+   * When the client started connecting
+   */
+  private connectStartedAt: number
+
+  /**
+   * When the client last sent a connect packet
+   */
+  private lastConnectAt: number
+
+  /**
+   * Settles on connect or give up
+   */
+  private readonly connecting: PromiseWithResolvers<ReliablePeer>
+
+  /**
+   * Bound copy for peers
+   */
+  private readonly wake: (peer: ReliablePeer) => void
+
+  /**
+   * Checks the settings and fills in defaults
+   * @param options role, lanes and limits
+   */
+  public constructor(options: ReliableOptions) {
+    super()
+
+    const settings = ReliableHandler.resolve(options)
+    const reason = ReliableHandler.refusal(settings)
+    if (reason !== null) throw new RangeError(reason)
+
+    this.settings = settings
+    this.terms = Terms.of(
+      settings.lanes,
+      settings.window,
+      settings.mtu,
+      settings.maxMessageSize,
+    )
+    this.handshakesRefused = 0
+    this.malformed = 0
+    this.replayed = 0
+    this.stale = 0
+    this.registry = new PeerRegistry()
+    this.dirty = new Set<ReliablePeer>()
+    this.acking = new Set<ReliablePeer>()
+    this.outbox = []
+    this.cookies = new CookieJar()
+    this.context = null
+    this.timer = null
+    this.ackTimer = null
+    this.scheduled = false
+    this.server = null
+    this.cookie = null
+    this.cookieTime = 0
+    this.connectStartedAt = 0
+    this.lastConnectAt = 0
+    this.connecting = Promise.withResolvers<ReliablePeer>()
+    void this.connecting.promise.catch((): undefined => undefined)
+    this.wake = (peer: ReliablePeer): void => {
+      this.schedule(peer)
+    }
+  }
+
+  /**
+   * Makes keys for a server with a fixed identity
+   */
+  public static generateKeyPair(): KeyPair {
+    return PacketCipher.generateKeyPair()
+  }
+
+  /**
+   * Resolves with the server's peer
+   */
+  public get connected(): Promise<ReliablePeer> {
+    return this.connecting.promise
+  }
+
+  /**
+   * Every known peer
+   */
+  public get peers(): ReadonlySet<ReliablePeer> {
+    return this.registry.peers
+  }
+
+  /**
+   * Totals so far
+   */
+  public snapshot(): HandlerSnapshot {
+    const snapshot: HandlerSnapshot = {
+      peers: this.registry.size,
+      handshakesRefused: this.handshakesRefused,
+      malformed: this.malformed,
+      replayed: this.replayed,
+      stale: this.stale,
+    }
+
+    return snapshot
+  }
+
+  /**
+   * Public key, or null
+   */
+  public get publicKey(): Uint8Array | null {
+    return this.settings.encryption?.keyPair.publicKey ?? null
+  }
+
+  /**
+   * Fills in a default for everything left out
+   * @param options handler settings
+   */
+  private static resolve(options: ReliableOptions): Settings {
+    const simulate = options.simulate
+
+    return {
+      role: options.role,
+      server: options.server ?? null,
+      lanes: options.lanes ?? ReliableHandler.defaultLanes,
+      mtu: options.mtu ?? 1200,
+      timeout: options.timeout ?? 10_000,
+      keepalive: options.keepalive ?? 1000,
+      tick: options.tick ?? 10,
+      ackDelay: options.ackDelay ?? 1,
+      maxPeers: options.maxPeers ?? 4096,
+      maxMessageSize: options.maxMessageSize ?? 256 * 1024,
+      maxQueuedBytes: options.maxQueuedBytes ?? 4 * 1024 * 1024,
+      maxResends: options.maxResends ?? 64,
+      window: options.window ?? 1024,
+      congestion: options.congestion ?? false,
+      maxSendRate: options.maxSendRate ?? 0,
+      pacing: options.pacing ?? true,
+      encryption: ReliableHandler.resolveEncryption(options.encryption),
+      simulate:
+        simulate === undefined
+          ? null
+          : {
+              loss: simulate.loss ?? 0,
+              latency: simulate.latency ?? 0,
+              jitter: simulate.jitter ?? 0,
+              duplicate: simulate.duplicate ?? 0,
+            },
+    }
+  }
+
+  /**
+   * Keys for encryption, or null
+   * @param encryption encryption settings
+   */
+  private static resolveEncryption(
+    encryption: boolean | EncryptionOptions | undefined,
+  ): Encryption | null {
+    if (encryption === undefined || encryption === false) return null
+    if (encryption === true) {
+      return { keyPair: PacketCipher.generateKeyPair(), serverPublicKey: null }
+    }
+
+    return {
+      keyPair: encryption.keyPair ?? PacketCipher.generateKeyPair(),
+      serverPublicKey: encryption.serverPublicKey ?? null,
+    }
+  }
+
+  /**
+   * Why the settings won't work, or null
+   * @param settings settings with defaults filled in
+   */
+  private static refusal(settings: Settings): string | null {
+    if (settings.role === 'client' && settings.server === null) {
+      return 'Server is not set'
+    }
+
+    if (settings.mtu < 256 || settings.mtu > 65_507)
+      return 'MTU is out of range'
+    if (settings.lanes.length < 1 || settings.lanes.length > 127) {
+      return 'Lane count is out of range'
+    }
+
+    if (settings.window < 1 || settings.window > 16_384) {
+      return 'Window is out of range'
+    }
+
+    const payload =
+      ReliableHandler.peerMtu(settings) - dataHeaderSize - messageHeaderSize
+    const fragments = Math.ceil(settings.maxMessageSize / payload)
+    if (fragments > 255 || fragments > settings.window) {
+      return 'Message size needs too many fragments'
+    }
+
+    if (settings.tick <= 0 || settings.timeout <= 0 || settings.ackDelay < 0) {
+      return 'Timer is out of range'
+    }
+
+    if (settings.maxSendRate < 0) return 'Send rate is negative'
+    return null
+  }
+
+  /**
+   * Packet size peers build to, leaving room for the cipher
+   * @param settings settings with defaults filled in
+   */
+  private static peerMtu(settings: Settings): number {
+    return settings.encryption === null
+      ? settings.mtu
+      : settings.mtu - PacketCipher.overhead
+  }
+
+  /**
+   * Starts ticking if the channel is already up
+   * @param context pipeline slot to reply from
+   */
+  public handlerAdded(context: HandlerContext): void {
+    this.context = context
+    if (context.channel.isActive) this.start(context)
+  }
+
+  /**
+   * Stops ticking
+   */
+  public handlerRemoved(): void {
+    this.stop()
+  }
+
+  /**
+   * Starts ticking and, on a client, connecting
+   * @param context pipeline slot to reply from
+   */
+  public override channelActive(context: HandlerContext): Promise<void> {
+    this.context = context
+    this.start(context)
+    return context.fireChannelActive()
+  }
+
+  /**
+   * Stops ticking and forgets every peer
+   * @param context pipeline slot to reply from
+   */
+  public override channelInactive(context: HandlerContext): Promise<void> {
+    this.stop()
+    return context.fireChannelInactive()
+  }
+
+  /**
+   * Sorts incoming packets by kind
+   * @param context pipeline slot to reply from
+   * @param message usually a DatagramPacket
+   */
+  public override channelRead(
+    context: HandlerContext,
+    message: unknown,
+  ): void | Promise<void> {
+    if (!(message instanceof DatagramPacket) || message.sender === null) {
+      return context.fireChannelRead(message)
+    }
+
+    const bytes = message.content.toUint8Array()
+    const now = performance.now()
+    switch ((bytes[0] ?? 0) & 0x7f) {
+      case PacketKind.data:
+        return this.data(context, bytes, message.sender, now)
+      case PacketKind.connect:
+        return this.connect(context, bytes, message.sender, now)
+      case PacketKind.challenge:
+        this.challenge(context, bytes, now)
+        return
+      case PacketKind.accept:
+        return this.accept(context, bytes, now)
+      case PacketKind.disconnect:
+        return this.hangup(context, bytes, message.sender)
+      case PacketKind.refuse:
+        this.refused(bytes)
+        return
+    }
+
+    this.malformed += 1
+    return resolved
+  }
+
+  /**
+   * Sends ReliableMessages through their peer and passes anything else on
+   * @param context pipeline slot to reply from
+   * @param message usually a ReliableMessage
+   */
+  public override write(
+    context: HandlerContext,
+    message: unknown,
+  ): Promise<void> {
+    if (!(message instanceof ReliableMessage)) return context.write(message)
+
+    try {
+      message.peer.send(message.lane, message.content)
+    } catch (cause) {
+      return Promise.reject(new Error('Send failed', { cause }))
+    }
+
+    return resolved
+  }
+
+  /**
+   * Says goodbye to every peer before the channel closes
+   * @param context pipeline slot to reply from
+   */
+  public override async close(context: HandlerContext): Promise<void> {
+    const now = performance.now()
+
+    for (const peer of this.registry.peers) {
+      if (peer.state !== 'connected') continue
+      this.send(context, peer, now, true)
+      this.sendDisconnect(context, peer)
+    }
+
+    await context.flush()
+
+    this.stop()
+    await context.close()
+  }
+
+  /**
+   * Starts the tick timer, and the handshake on a client
+   * @param context pipeline slot to reply from
+   */
+  private start(context: HandlerContext): void {
+    if (this.timer !== null) return
+
+    this.timer = setInterval((): void => {
+      void context.channel.execute((): Promise<void> => this.update(context))
+    }, this.settings.tick)
+    this.timer.unref()
+
+    const server = this.settings.server
+    if (this.settings.role !== 'client' || server === null) return
+    const peer = this.createPeer(
+      server,
+      0,
+      ReliableHandler.random(),
+      this.terms,
+    )
+    this.server = peer
+    this.registry.add(peer)
+    this.connectStartedAt = performance.now()
+    this.sendConnect(context, peer, this.connectStartedAt)
+  }
+
+  /**
+   * Stops ticking and forgets every peer
+   */
+  private stop(): void {
+    if (this.timer !== null) clearInterval(this.timer)
+    if (this.ackTimer !== null) clearTimeout(this.ackTimer)
+    this.timer = null
+    this.ackTimer = null
+
+    for (const peer of this.registry.peers) peer.state = 'closed'
+    this.registry.clear()
+    this.dirty.clear()
+    this.acking.clear()
+    this.connecting.reject(new Error('Channel is closed'))
+  }
+
+  /**
+   * Builds a peer wired up to this handler
+   * @param address where it lives
+   * @param session session id, or 0
+   * @param salt the client's handshake number
+   * @param terms limits both ends agreed on
+   */
+  private createPeer(
+    address: PacketAddress,
+    session: number,
+    salt: number,
+    terms: Terms,
+  ): ReliablePeer {
+    const settings = this.settings
+    const mtu =
+      settings.encryption === null
+        ? terms.mtu
+        : terms.mtu - PacketCipher.overhead
+    const payload = mtu - dataHeaderSize - messageHeaderSize
+
+    return new ReliablePeer(
+      {
+        address,
+        session,
+        salt,
+        lanes: settings.lanes,
+        mtu,
+        window: terms.window,
+        keepalive: settings.keepalive,
+        maxMessageSize: Math.min(
+          terms.maxMessageSize,
+          payload * Math.min(255, terms.window),
+        ),
+        maxQueuedBytes: settings.maxQueuedBytes,
+        maxResends: settings.maxResends,
+        congestion: settings.congestion,
+        maxSendRate: settings.maxSendRate,
+        pacing: settings.pacing,
+      },
+      this.wake,
+    )
+  }
+
+  /**
+   * Hands a data packet to its peer and passes on what comes out
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param sender who sent it
+   * @param now current time in ms
+   */
+  private data(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    now: number,
+  ): void | Promise<void> {
+    if (bytes.length < dataHeaderSize) {
+      this.malformed += 1
+      return
+    }
+
+    const peer = this.server ?? this.registry.find(sender)
+    if (peer?.state !== 'connected' || peer.session !== readUint32(bytes, 1)) {
+      this.stale += 1
+      return
+    }
+
+    const messages: ReliableMessage[] = []
+    const receipt = peer.receive(bytes, now, messages)
+    if (receipt !== Receipt.taken) this.count(receipt)
+    if (peer.hasWork) this.schedule(peer)
+    else if (peer.owesAck) this.delayAck(context, peer)
+
+    return ReliableHandler.deliver(context, messages, 0)
+  }
+
+  /**
+   * Counts a packet the peer refused
+   * @param receipt what the peer made of it
+   */
+  private count(receipt: number): void {
+    if (receipt === Receipt.stale) this.stale += 1
+    else if (receipt === Receipt.replayed) this.replayed += 1
+    else if (receipt === Receipt.malformed) this.malformed += 1
+  }
+
+  /**
+   * Passes messages on in order
+   * @param context pipeline slot to reply from
+   * @param messages what came out of the packet
+   * @param from where to carry on from
+   */
+  private static deliver(
+    context: HandlerContext,
+    messages: readonly ReliableMessage[],
+    from: number,
+  ): void | Promise<void> {
+    for (let index = from; index < messages.length; index++) {
+      const waiting = pending(context.fireChannelRead(messages[index]))
+      if (waiting !== null) {
+        return waiting.then((): void | Promise<void> =>
+          ReliableHandler.deliver(context, messages, index + 1),
+        )
+      }
+    }
+  }
+
+  /**
+   * A client asking to connect
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param sender who sent it
+   * @param now current time in ms
+   */
+  private connect(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    now: number,
+  ): void | Promise<void> {
+    if (this.settings.role !== 'server' || !isOurs(bytes)) {
+      this.malformed += 1
+      return
+    }
+
+    if (
+      bytes.length < connectSize ||
+      bytes[ConnectField.version] !== protocolVersion
+    ) {
+      const salt = readUint32(bytes, bytes.length < connectSize ? 5 : 6)
+      this.refuse(context, sender, salt, RefuseReason.version)
+      return
+    }
+
+    const salt = readUint32(bytes, ConnectField.salt)
+    const existing = this.registry.find(sender)
+    if (existing?.salt === salt) {
+      this.sendAccept(context, existing)
+      return
+    }
+
+    const time = readUint32(bytes, ConnectField.time)
+    const cookie = bytes.subarray(
+      ConnectField.cookie,
+      ConnectField.cookie + cookieSize,
+    )
+    if (!this.cookies.verify(sender, salt, time, cookie)) {
+      const issued = CookieJar.now()
+      this.emit(
+        context,
+        challengePacket(salt, issued, this.cookies.issue(sender, salt, issued)),
+        sender,
+      )
+      void context.flush()
+      return
+    }
+
+    const theirs = Terms.read(bytes, ConnectField.terms)
+    if (theirs.refusal() !== null) {
+      this.malformed += 1
+      return
+    }
+
+    if (!this.terms.matches(theirs)) {
+      this.cookies.spend(cookie)
+      this.refuse(context, sender, salt, RefuseReason.lanes)
+      return context.fireExceptionCaught(new Error('Lanes do not match'))
+    }
+
+    const peer = this.welcome(bytes, sender, salt, theirs, existing)
+    if (peer === null || !this.cookies.spend(cookie)) {
+      this.handshakesRefused += 1
+      return
+    }
+
+    return this.admit(context, peer, existing, now)
+  }
+
+  /**
+   * The peer for a client that proved its address, or null
+   * @param bytes its connect packet
+   * @param sender who sent it
+   * @param salt the client's handshake number
+   * @param theirs the client's limits
+   * @param existing the old peer at that address, or undefined
+   */
+  private welcome(
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    salt: number,
+    theirs: Terms,
+    existing: ReliablePeer | undefined,
+  ): ReliablePeer | null {
+    const settings = this.settings
+    const encryption = settings.encryption
+    const encrypted = ((bytes[ConnectField.flags] ?? 0) & encryptFlag) !== 0
+    if (encrypted !== (encryption !== null)) return null
+    if (existing === undefined && this.registry.size >= settings.maxPeers) {
+      return null
+    }
+
+    const peer = this.createPeer(
+      sender,
+      ReliableHandler.random(),
+      salt,
+      this.terms.meet(theirs),
+    )
+    if (encryption === null) return peer
+
+    const key = bytes.subarray(ConnectField.key, ConnectField.key + keySize)
+    try {
+      peer.cipher = PacketCipher.derive(
+        encryption.keyPair,
+        key,
+        keySalt(salt, peer.session),
+        false,
+      )
+    } catch {
+      return null
+    }
+
+    return peer
+  }
+
+  /**
+   * Refuses a client
+   * @param context pipeline slot to reply from
+   * @param sender who to tell
+   * @param salt the client's handshake number
+   * @param reason one of RefuseReason
+   */
+  private refuse(
+    context: HandlerContext,
+    sender: PacketAddress,
+    salt: number,
+    reason: number,
+  ): void {
+    this.handshakesRefused += 1
+    this.emit(context, refusePacket(salt, reason), sender)
+    void context.flush()
+  }
+
+  /**
+   * Lets a checked client in, replacing an old session from the same address
+   * @param context pipeline slot to reply from
+   * @param peer the new peer
+   * @param existing the old peer at that address, or undefined
+   * @param now current time in ms
+   */
+  private admit(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    existing: ReliablePeer | undefined,
+    now: number,
+  ): Promise<void> {
+    peer.state = 'connected'
+    peer.lastReceivedAt = now
+    const replaced =
+      existing === undefined ? resolved : this.drop(context, existing, 'closed')
+    this.registry.add(peer)
+    this.sendAccept(context, peer)
+
+    return replaced.then((): Promise<void> =>
+      context.fireUserEventTriggered(new PeerConnected(peer)),
+    )
+  }
+
+  /**
+   * Server wants the cookie back
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param now current time in ms
+   */
+  private challenge(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    now: number,
+  ): void {
+    const peer = this.server
+    if (peer?.state !== 'connecting' || bytes.length < challengeSize) return
+    if (!isOurs(bytes) || readUint32(bytes, 5) !== peer.salt) {
+      return
+    }
+
+    this.cookieTime = readUint32(bytes, 9)
+    this.cookie = bytes.slice(13, 13 + cookieSize)
+    this.sendConnect(context, peer, now)
+  }
+
+  /**
+   * Server accepted this client
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param now current time in ms
+   */
+  private accept(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    now: number,
+  ): void | Promise<void> {
+    const old = this.server
+    const encryption = this.settings.encryption
+    const size = acceptSize + (encryption === null ? 0 : keySize)
+    if (old?.state !== 'connecting') return
+    if (bytes.length < size || !isOurs(bytes)) {
+      this.malformed += 1
+      return
+    }
+
+    const theirs = Terms.read(bytes, acceptTerms)
+    if (readUint32(bytes, 5) !== old.salt || theirs.refusal() !== null) {
+      this.malformed += 1
+      return
+    }
+
+    const peer = this.createPeer(
+      old.address,
+      readUint32(bytes, 9),
+      old.salt,
+      this.terms.meet(theirs),
+    )
+    if (encryption !== null) {
+      const key = bytes.subarray(acceptSize, acceptSize + keySize)
+      const pinned = encryption.serverPublicKey
+      if (pinned !== null && !Buffer.from(pinned).equals(key)) return
+      try {
+        peer.cipher = PacketCipher.derive(
+          encryption.keyPair,
+          key,
+          keySalt(peer.salt, peer.session),
+          true,
+        )
+      } catch {
+        return
+      }
+    }
+
+    old.state = 'closed'
+    peer.state = 'connected'
+    peer.lastReceivedAt = now
+    this.server = peer
+    this.registry.add(peer)
+    this.connecting.resolve(peer)
+    this.schedule(peer)
+    return context.fireUserEventTriggered(new PeerConnected(peer))
+  }
+
+  /**
+   * Server refused this client
+   * @param bytes the packet
+   */
+  private refused(bytes: Uint8Array): void {
+    const peer = this.server
+    if (peer?.state !== 'connecting') return
+    if (bytes.length < refuseSize || !isOurs(bytes)) {
+      this.malformed += 1
+      return
+    }
+
+    if (readUint32(bytes, 5) !== peer.salt) return
+
+    peer.state = 'closed'
+    this.registry.remove(peer)
+    this.connecting.reject(
+      new Error(
+        bytes[9] === RefuseReason.lanes
+          ? 'Lanes do not match'
+          : 'Protocol version does not match',
+      ),
+    )
+  }
+
+  /**
+   * A peer hanging up
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param sender who sent it
+   */
+  private hangup(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    sender: PacketAddress,
+  ): void | Promise<void> {
+    const peer = this.server ?? this.registry.find(sender)
+    if (
+      bytes.length < dataHeaderSize ||
+      peer?.state !== 'connected' ||
+      peer.session !== readUint32(bytes, 1)
+    ) {
+      this.stale += 1
+      return
+    }
+
+    if (peer.cipher !== null && peer.cipher.open(bytes) === null) {
+      this.replayed += 1
+      return
+    }
+
+    return this.drop(context, peer, 'closed')
+  }
+
+  /**
+   * Forgets a peer and tells the pipeline
+   * @param context pipeline slot to reply from
+   * @param peer the peer to drop
+   * @param reason why
+   */
+  private drop(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    reason: DisconnectReason,
+  ): Promise<void> {
+    const wasConnecting = peer.state === 'connecting'
+    peer.state = 'closed'
+    this.registry.remove(peer)
+    this.dirty.delete(peer)
+    this.acking.delete(peer)
+    if (wasConnecting) {
+      this.connecting.reject(new Error('Connection timed out'))
+      return resolved
+    }
+
+    return context.fireUserEventTriggered(new PeerDisconnected(peer, reason))
+  }
+
+  /**
+   * Notes a peer as having something to send and flushes on the next microtask
+   * @param peer the peer
+   */
+  private schedule(peer: ReliablePeer): void {
+    this.dirty.add(peer)
+    if (this.scheduled) return
+    this.scheduled = true
+
+    queueMicrotask((): void => {
+      const context = this.context
+      if (context === null) return
+      void context.channel.execute((): void => {
+        this.flushDirty(context)
+      })
+    })
+  }
+
+  /**
+   * Holds a lone ack back briefly in case something can ride along with it
+   * @param context pipeline slot to reply from
+   * @param peer the peer owed an ack
+   */
+  private delayAck(context: HandlerContext, peer: ReliablePeer): void {
+    this.acking.add(peer)
+    if (this.ackTimer !== null) return
+
+    this.ackTimer = setTimeout((): void => {
+      this.ackTimer = null
+      void context.channel.execute((): void => {
+        this.flushAcks(context)
+      })
+    }, this.settings.ackDelay)
+  }
+
+  /**
+   * Sends the acks that waited
+   * @param context pipeline slot to reply from
+   */
+  private flushAcks(context: HandlerContext): void {
+    const now = performance.now()
+
+    for (const peer of this.acking) {
+      if (peer.state === 'connected' && peer.owesAck) {
+        this.send(context, peer, now, true)
+      }
+    }
+
+    this.acking.clear()
+    void context.flush()
+  }
+
+  /**
+   * Sends whatever the dirty peers have queued
+   * @param context pipeline slot to reply from
+   */
+  private flushDirty(context: HandlerContext): void {
+    this.scheduled = false
+    const now = performance.now()
+
+    for (const peer of this.dirty) {
+      this.send(context, peer, now, false)
+      if (peer.owesAck) this.delayAck(context, peer)
+    }
+
+    this.dirty.clear()
+    void context.flush()
+  }
+
+  /**
+   * One tick, handles timeouts, resends, acks and keep-alives for every peer
+   * @param context pipeline slot to reply from
+   */
+  private async update(context: HandlerContext): Promise<void> {
+    const now = performance.now()
+    const settings = this.settings
+    const server = this.server
+    if (server?.state === 'connecting') {
+      if (now - this.connectStartedAt > settings.timeout) {
+        await this.drop(context, server, 'timeout')
+        return
+      }
+
+      if (now - this.lastConnectAt >= ReliableHandler.connectInterval) {
+        this.sendConnect(context, server, now)
+      }
+    }
+
+    const gone: [ReliablePeer, DisconnectReason][] = []
+    for (const peer of this.registry.peers) {
+      if (peer.state !== 'connected') continue
+      if (now - peer.lastReceivedAt > settings.timeout) {
+        gone.push([peer, 'timeout'])
+      } else if (peer.failed || peer.closing) {
+        this.send(context, peer, now, true)
+        this.sendDisconnect(context, peer)
+        gone.push([peer, peer.failed ? 'resends' : 'local'])
+      } else if (peer.isDue(now)) {
+        this.send(context, peer, now, true)
+      }
+    }
+
+    void context.flush()
+
+    for (const [peer, reason] of gone) await this.drop(context, peer, reason)
+  }
+
+  /**
+   * Packs a peer's packets and writes them
+   * @param context pipeline slot to reply from
+   * @param peer the peer
+   * @param now current time in ms
+   * @param force send a lone ack if one is owed
+   */
+  private send(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    now: number,
+    force: boolean,
+  ): void {
+    const outbox = this.outbox
+    peer.pack(now, outbox, force)
+
+    for (const bytes of outbox) this.emit(context, bytes, peer.address)
+
+    outbox.length = 0
+  }
+
+  /**
+   * Writes one packet, through the simulator if it's on
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param address where it goes
+   */
+  private emit(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    address: PacketAddress,
+  ): void {
+    const simulate = this.settings.simulate
+    if (simulate === null) {
+      context.writeSync(new DatagramPacket(bytes, address))
+      return
+    }
+
+    if (Math.random() < simulate.loss) return
+
+    const copies = Math.random() < simulate.duplicate ? 2 : 1
+    for (let copy = 0; copy < copies; copy++) {
+      const delay = simulate.latency + Math.random() * simulate.jitter
+      if (delay <= 0) {
+        context.writeSync(new DatagramPacket(bytes, address))
+        continue
+      }
+
+      setTimeout((): void => {
+        void context.channel.execute((): void => {
+          if (context.channel.isActive) {
+            context.writeAndFlushSync(new DatagramPacket(bytes, address))
+          }
+        })
+      }, delay)
+    }
+  }
+
+  /**
+   * Sends the padded connect packet
+   * @param context pipeline slot to reply from
+   * @param peer the client's peer for the server
+   * @param now current time in ms
+   */
+  private sendConnect(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    now: number,
+  ): void {
+    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+
+    this.lastConnectAt = now
+    this.emit(
+      context,
+      connectPacket(
+        peer.salt,
+        this.cookieTime,
+        this.cookie,
+        publicKey,
+        this.terms,
+      ),
+      peer.address,
+    )
+    void context.flush()
+  }
+
+  /**
+   * Sends the server's accept packet
+   * @param context pipeline slot to reply from
+   * @param peer the new peer
+   */
+  private sendAccept(context: HandlerContext, peer: ReliablePeer): void {
+    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+
+    this.emit(
+      context,
+      acceptPacket(peer.salt, peer.session, publicKey, this.terms),
+      peer.address,
+    )
+    void context.flush()
+  }
+
+  /**
+   * Sends a hang up
+   * @param context pipeline slot to reply from
+   * @param peer the peer
+   */
+  private sendDisconnect(context: HandlerContext, peer: ReliablePeer): void {
+    const bytes = disconnectPacket(peer.session)
+
+    context.writeSync(
+      new DatagramPacket(
+        peer.cipher === null ? bytes : peer.cipher.seal(bytes),
+        peer.address,
+      ),
+    )
+  }
+
+  /**
+   * A random non-zero 32 bit number
+   */
+  private static random(): number {
+    const value = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0
+
+    return value === 0 ? 1 : value
+  }
+}

@@ -1,0 +1,719 @@
+import { protect, resolved } from '../resolved/index.ts'
+import type { Transport } from '../transport/index.ts'
+import type { PacketAddress } from '../../datagram/packet/index.ts'
+
+/**
+ * Writes made between two flushes share one promise, which saves an allocation each
+ */
+type Batch = {
+  /**
+   * Resolves once every write in the batch has gone out
+   */
+  readonly result: PromiseWithResolvers<undefined>
+
+  /**
+   * Counts down as writes finish, resolves the batch at zero
+   */
+  remaining: number
+}
+
+/**
+ * One write sitting in the queue
+ */
+type Entry = {
+  /**
+   * Shrinks from the front when the socket only takes part of it
+   */
+  bytes: Uint8Array
+
+  /**
+   * UDP target, null for streams and connected sockets
+   */
+  readonly recipient: PacketAddress | null
+
+  /**
+   * Who to tell when these bytes are written
+   */
+  readonly batch: Batch
+}
+
+/**
+ * Backpressure limits and the hooks the buffer reports through
+ */
+export type OutboundOptions = {
+  /**
+   * Queued bytes at which the channel stops being writable
+   */
+  readonly highWaterMark: number
+
+  /**
+   * Queued bytes the buffer has to drop below before it's writable again
+   */
+  readonly lowWaterMark: number
+
+  /**
+   * Called on each flip with the new state
+   */
+  readonly onWritabilityChanged: (writable: boolean) => void
+
+  /**
+   * Only way to hear about a refused sync write, since there's no promise to reject
+   */
+  readonly onSyncRefused?: (error: Error) => void
+
+  /**
+   * Hard cap on queued bytes, writes past it fail
+   */
+  readonly maxPendingBytes: number
+}
+
+/**
+ * Holds outgoing bytes until the socket has room, with water marks for backpressure
+ * @class
+ */
+export class OutboundBuffer {
+  /**
+   * Dummy batch for sync writes, never settles and nobody awaits it
+   */
+  private static readonly voided: Batch = {
+    result: Promise.withResolvers<undefined>(),
+    remaining: 0,
+  }
+
+  /**
+   * Cap on how much we copy together for a single socket write
+   */
+  private static readonly gatherLimit: number = 256 * 1024
+
+  /**
+   * Starting size of the staging buffer
+   */
+  public static readonly stagingSize = 64 * 1024
+
+  /**
+   * Biggest write that goes through staging
+   */
+  public static readonly stagingLimit = 4096
+
+  /**
+   * Most packets handed to one batched send
+   */
+  private static readonly batchLimit = 1024
+
+  /**
+   * Shared across all buffers, safe because gather and write happen in one go
+   */
+  private static readonly scratch: Uint8Array = new Uint8Array(
+    OutboundBuffer.gatherLimit,
+  )
+
+  /**
+   * Socket we hand bytes to
+   */
+  private readonly transport: Transport
+
+  /**
+   * Water marks and callbacks
+   */
+  private readonly options: OutboundOptions
+
+  /**
+   * Written but not flushed yet, so nothing's been sent
+   */
+  private unflushed: Entry[]
+
+  /**
+   * Flushed and waiting for the socket to take them
+   */
+  private flushed: Entry[]
+
+  /**
+   * Total bytes across both queues, checked against the water marks
+   */
+  private size: number
+
+  /**
+   * Bytes the socket has taken so far
+   */
+  private written: number
+
+  /**
+   * Last state we reported through onWritabilityChanged
+   */
+  private writable: boolean
+
+  /**
+   * Small sync writes copied straight in, so they need no entry or array of their own
+   */
+  private staging: Uint8Array
+
+  /**
+   * Where the open staged run starts
+   */
+  private stagedFrom: number
+
+  /**
+   * Bytes of staging in use
+   */
+  private stagedTo: number
+
+  /**
+   * Bytes queued by reference, or null
+   */
+  private lent: Uint8Array | null
+
+  /**
+   * Where the lent run starts
+   */
+  private lentFrom: number
+
+  /**
+   * Where the lent run ends
+   */
+  private lentTo: number
+
+  /**
+   * Open batch for stream writes, cleared on flush
+   */
+  private batch: Batch | null
+
+  /**
+   * Set by fail, after which writes are refused
+   */
+  private closed: boolean
+
+  /**
+   * Stops drain from re-entering itself through socket callbacks
+   */
+  private draining: boolean
+
+  /**
+   * The staging buffer, valid until the next reserve
+   */
+  public get stagingBuffer(): Uint8Array {
+    return this.staging
+  }
+
+  /**
+   * Makes room for a small sync write in staging, returns where to write it or -1 to take the normal path
+   * @param size bytes about to be written
+   */
+  public reserve(size: number): number {
+    if (this.closed || this.transport.datagram) return -1
+    if (size > OutboundBuffer.stagingLimit) return -1
+    if (this.size + size > this.options.maxPendingBytes) return -1
+    if (this.lent !== null) this.seal()
+
+    if (
+      this.stagedFrom === this.stagedTo &&
+      this.flushed.length === 0 &&
+      this.unflushed.length === 0
+    ) {
+      this.stagedFrom = 0
+      this.stagedTo = 0
+    }
+    if (this.stagedTo + size > this.staging.length) {
+      this.seal()
+      const busy = this.flushed.length > 0 || this.unflushed.length > 0
+      if (busy) this.staging = new Uint8Array(this.staging.length)
+      this.stagedFrom = 0
+      this.stagedTo = 0
+    }
+
+    const offset = this.stagedTo
+    this.stagedTo += size
+    this.size += size
+    return offset
+  }
+
+  /**
+   * Queues bytes without copying them
+   * @param source buffer the bytes live in
+   * @param start where they begin
+   * @param size how many
+   */
+  public borrow(source: Uint8Array, start: number, size: number): boolean {
+    if (this.closed || this.transport.datagram) return false
+    if (this.size + size > this.options.maxPendingBytes) return false
+
+    if (this.lent === source && this.lentTo === start) {
+      this.lentTo = start + size
+    } else {
+      this.seal()
+      this.lent = source
+      this.lentFrom = start
+      this.lentTo = start + size
+    }
+
+    this.size += size
+    this.commit()
+    return true
+  }
+
+  /**
+   * Rechecks writability for a filled reservation
+   */
+  public commit(): void {
+    if (this.writable && this.size > this.options.highWaterMark) {
+      this.writable = false
+      this.options.onWritabilityChanged(false)
+    }
+  }
+
+  /**
+   * Turns the open staged run into one entry, so later writes queue behind it
+   */
+  private seal(): void {
+    if (this.stagedTo !== this.stagedFrom) {
+      this.unflushed.push({
+        bytes: this.staging.subarray(this.stagedFrom, this.stagedTo),
+        recipient: null,
+        batch: OutboundBuffer.voided,
+      })
+      this.stagedFrom = this.stagedTo
+    }
+
+    const lent = this.lent
+    if (lent === null) return
+
+    this.unflushed.push({
+      bytes: lent.subarray(this.lentFrom, this.lentTo),
+      recipient: null,
+      batch: OutboundBuffer.voided,
+    })
+    this.lent = null
+  }
+
+  /**
+   * Starts empty and writable
+   * @param transport where bytes end up
+   * @param options water marks and callbacks
+   */
+  public constructor(transport: Transport, options: OutboundOptions) {
+    this.transport = transport
+    this.options = options
+    this.unflushed = []
+    this.flushed = []
+    this.size = 0
+    this.written = 0
+    this.writable = true
+    this.staging = new Uint8Array(OutboundBuffer.stagingSize)
+    this.stagedFrom = 0
+    this.stagedTo = 0
+    this.lent = null
+    this.lentFrom = 0
+    this.lentTo = 0
+    this.batch = null
+    this.closed = false
+    this.draining = false
+  }
+
+  /**
+   * False while too much is queued to write
+   */
+  public get isWritable(): boolean {
+    return this.writable
+  }
+
+  /**
+   * Bytes the socket has taken since the channel opened
+   */
+  public get writtenBytes(): number {
+    return this.written
+  }
+
+  /**
+   * Bytes queued and not yet taken by the socket
+   */
+  public get pendingBytes(): number {
+    return this.size
+  }
+
+  /**
+   * Holds the bytes until the next flush, the promise settles once they're sent
+   * @param bytes what to send
+   * @param recipient UDP target, or null
+   * @param discard skip the promise for a sync write
+   */
+  public add(
+    bytes: Uint8Array,
+    recipient: PacketAddress | null = null,
+    discard = false,
+  ): Promise<void> {
+    this.seal()
+    if (this.closed) {
+      return discard ? resolved : Promise.reject(new Error('Channel is closed'))
+    }
+
+    if (this.size + bytes.length > this.options.maxPendingBytes) {
+      const error = new Error('Write queue is full')
+      if (!discard) return Promise.reject(error)
+      this.options.onSyncRefused?.(error)
+      return resolved
+    }
+
+    if (discard) {
+      this.unflushed.push({ bytes, recipient, batch: OutboundBuffer.voided })
+      this.resize(bytes.length)
+      return resolved
+    }
+
+    const batch = this.join()
+    batch.remaining += 1
+    this.unflushed.push({ bytes, recipient, batch })
+    this.resize(bytes.length)
+    return batch.result.promise
+  }
+
+  /**
+   * Hands everything queued so far to the socket
+   */
+  public flush(): Promise<void> {
+    if (this.flushLent()) return resolved
+    if (this.flushStaged()) return resolved
+
+    this.seal()
+    if (this.flushed.length === 0) {
+      const empty = this.flushed
+      this.flushed = this.unflushed
+      this.unflushed = empty
+    } else {
+      for (const entry of this.unflushed) this.flushed.push(entry)
+      this.unflushed.length = 0
+    }
+
+    this.batch = null
+
+    const last = this.lastWaited()
+    this.drain()
+    if (last === null || last.remaining === 0) return resolved
+    return last.result.promise
+  }
+
+  /**
+   * Sends the lent run straight from its source
+   */
+  private flushLent(): boolean {
+    const lent = this.lent
+    const transport = this.transport
+    if (lent === null || this.closed || this.draining) return false
+    if (this.stagedTo !== this.stagedFrom) return false
+    if (this.unflushed.length > 0 || this.flushed.length > 0) return false
+    if (transport.writeRange === undefined) return false
+
+    const from = this.lentFrom
+    const size = this.lentTo - from
+    let written: number
+    try {
+      written = transport.writeRange(lent, from, size)
+    } catch {
+      return false
+    }
+
+    if (written < 0) {
+      this.fail(new Error('Channel is closed'))
+      return true
+    }
+
+    this.written += written
+    this.batch = null
+    this.resize(-written)
+    if (written === size) {
+      this.lent = null
+      return true
+    }
+
+    this.lentFrom = from + written
+    return false
+  }
+
+  /**
+   * Writes the staged run straight from staging when nothing else is queued, true if it all went
+   */
+  private flushStaged(): boolean {
+    const from = this.stagedFrom
+    const size = this.stagedTo - from
+    const transport = this.transport
+    if (size === 0 || this.closed || this.draining) return false
+    if (this.unflushed.length > 0 || this.flushed.length > 0) return false
+    if (transport.writeRange === undefined) return false
+
+    let written: number
+    try {
+      written = transport.writeRange(this.staging, from, size)
+    } catch {
+      return false
+    }
+
+    if (written < 0) {
+      this.fail(new Error('Channel is closed'))
+      return true
+    }
+
+    this.stagedFrom = from + written
+    this.written += written
+    this.batch = null
+    this.resize(-written)
+    return written === size
+  }
+
+  /**
+   * Called again whenever the socket says it has room
+   */
+  public drain(): void {
+    if (this.draining || this.closed) return
+    this.draining = true
+
+    try {
+      this.write()
+    } finally {
+      this.draining = false
+    }
+  }
+
+  /**
+   * Closes the buffer for good and rejects anything still waiting
+   * @param error what every pending write gets rejected with
+   */
+  public fail(error: Error): void {
+    if (this.closed) return
+    this.closed = true
+    this.stagedFrom = this.stagedTo
+    this.lent = null
+
+    const batches = new Set<Batch>()
+    for (const entry of this.flushed) batches.add(entry.batch)
+    for (const entry of this.unflushed) batches.add(entry.batch)
+    batches.delete(OutboundBuffer.voided)
+    this.flushed.length = 0
+    this.unflushed = []
+    this.batch = null
+    this.size = 0
+    for (const batch of batches) batch.result.reject(error)
+  }
+
+  /**
+   * Keeps going until the queue's empty or the socket pushes back
+   */
+  private write(): void {
+    if (this.transport.datagram && this.transport.writeBatch !== undefined) {
+      this.writeDatagrams()
+      return
+    }
+
+    while (this.flushed.length > 0 && !this.closed) {
+      const gathered = this.transport.datagram ? 0 : this.gather()
+      const progressed =
+        gathered === 0 ? this.writeOne() : this.writeMany(gathered)
+      if (!progressed) return
+    }
+  }
+
+  /**
+   * Sends flushed packets in batches, one system call each
+   */
+  private writeDatagrams(): void {
+    while (this.flushed.length > 0 && !this.closed) {
+      const flushed = this.flushed
+      const count = Math.min(flushed.length, OutboundBuffer.batchLimit)
+      const packets =
+        count === flushed.length ? flushed : flushed.slice(0, count)
+
+      let sent: number
+      try {
+        sent = this.transport.writeBatch?.(packets) ?? -1
+      } catch {
+        if (!this.writeOne()) return
+        continue
+      }
+
+      if (sent < 0) {
+        this.fail(new Error('Channel is closed'))
+        return
+      }
+
+      let bytes = 0
+      for (let index = 0; index < sent; index++) {
+        const entry = flushed[index]
+        if (entry === undefined) break
+        bytes += entry.bytes.length
+        OutboundBuffer.settle(entry)
+      }
+
+      this.resize(-bytes)
+      this.written += bytes
+      if (sent === flushed.length) flushed.length = 0
+      else flushed.splice(0, sent)
+      if (sent < count) return
+    }
+  }
+
+  /**
+   * Used for datagrams and big entries, true if it all went and we can keep going
+   */
+  private writeOne(): boolean {
+    const entry = this.flushed[0]
+    if (entry === undefined) return false
+
+    const written = this.attempt(entry)
+    if (written === null) return true
+    if (written < 0) {
+      this.fail(new Error('Channel is closed'))
+      return false
+    }
+
+    const complete = written >= entry.bytes.length
+    this.consume(written)
+    return complete
+  }
+
+  /**
+   * One syscall for lots of small writes, true if the socket took all of it
+   * @param size bytes gathered
+   */
+  private writeMany(size: number): boolean {
+    const transport = this.transport
+    const scratch = OutboundBuffer.scratch
+
+    let written: number
+    try {
+      written =
+        transport.writeRange === undefined
+          ? transport.write(scratch.subarray(0, size), null)
+          : transport.writeRange(scratch, 0, size)
+    } catch (cause) {
+      this.fail(new Error('Write was refused', { cause }))
+      return false
+    }
+
+    if (written < 0) {
+      this.fail(new Error('Channel is closed'))
+      return false
+    }
+
+    this.consume(written)
+    return written >= size
+  }
+
+  /**
+   * Packs entries into the scratch buffer, or 0
+   */
+  private gather(): number {
+    const first = this.flushed[0]
+    const second = this.flushed[1]
+    if (first === undefined || second === undefined) return 0
+    if (first.bytes.length + second.bytes.length > OutboundBuffer.gatherLimit) {
+      return 0
+    }
+
+    let size = 0
+    for (const entry of this.flushed) {
+      if (size + entry.bytes.length > OutboundBuffer.gatherLimit) break
+      OutboundBuffer.scratch.set(entry.bytes, size)
+      size += entry.bytes.length
+    }
+
+    return size
+  }
+
+  /**
+   * Drops fully written entries and trims a partly written one
+   * @param written how many bytes the socket took
+   */
+  private consume(written: number): void {
+    let remaining = written
+    let done = 0
+
+    for (const entry of this.flushed) {
+      if (remaining < entry.bytes.length) {
+        if (remaining > 0) entry.bytes = entry.bytes.subarray(remaining)
+        break
+      }
+
+      remaining -= entry.bytes.length
+      done += 1
+    }
+
+    this.resize(-written)
+    this.written += written
+    for (let index = 0; index < done; index++) {
+      const entry = this.flushed[index]
+      if (entry !== undefined) OutboundBuffer.settle(entry)
+    }
+
+    if (done === this.flushed.length) this.flushed.length = 0
+    else this.flushed.splice(0, done)
+  }
+
+  /**
+   * Null if the transport threw, in which case only that entry is dropped
+   * @param entry the head of the flushed queue
+   */
+  private attempt(entry: Entry): number | null {
+    try {
+      return this.transport.write(entry.bytes, entry.recipient)
+    } catch (cause) {
+      this.flushed.shift()
+      this.resize(-entry.bytes.length)
+      const error = new Error('Write was refused', { cause })
+      if (entry.batch === OutboundBuffer.voided)
+        this.options.onSyncRefused?.(error)
+      else entry.batch.result.reject(error)
+      return null
+    }
+  }
+
+  /**
+   * Batches settle in order, so the last real one tells us when the flush is done
+   */
+  private lastWaited(): Batch | null {
+    for (let index = this.flushed.length - 1; index >= 0; index--) {
+      const batch = this.flushed[index]?.batch
+      if (batch !== undefined && batch !== OutboundBuffer.voided) return batch
+    }
+
+    return null
+  }
+
+  /**
+   * Reuses the open batch on streams, datagrams get a fresh one every time
+   */
+  private join(): Batch {
+    if (this.batch !== null) return this.batch
+
+    const batch: Batch = {
+      result: Promise.withResolvers<undefined>(),
+      remaining: 0,
+    }
+    void protect(batch.result.promise)
+    if (!this.transport.datagram) this.batch = batch
+    return batch
+  }
+
+  /**
+   * Ticks the batch down and resolves it on the last write, void ones are skipped
+   * @param entry one that's fully written
+   */
+  private static settle(entry: Entry): void {
+    if (entry.batch === OutboundBuffer.voided) return
+    entry.batch.remaining -= 1
+
+    if (entry.batch.remaining === 0) entry.batch.result.resolve(undefined)
+  }
+
+  /**
+   * Updates the byte count and reports if we crossed a water mark
+   * @param delta bytes added, negative when written
+   */
+  private resize(delta: number): void {
+    this.size += delta
+
+    if (this.writable && this.size > this.options.highWaterMark) {
+      this.writable = false
+      this.options.onWritabilityChanged(false)
+    } else if (!this.writable && this.size < this.options.lowWaterMark) {
+      this.writable = true
+      this.options.onWritabilityChanged(true)
+    }
+  }
+}

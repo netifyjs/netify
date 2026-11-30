@@ -1,0 +1,655 @@
+import { isNewer } from '../packet/index.ts'
+
+/**
+ * How messages on a lane get delivered
+ */
+export type Delivery =
+  | 'reliable-ordered'
+  | 'reliable-unordered'
+  | 'unreliable-sequenced'
+  | 'unreliable'
+
+/**
+ * Settings for one lane
+ */
+export type LaneOptions = {
+  /**
+   * Delivery guarantee for everything sent on this lane
+   */
+  readonly delivery: Delivery
+}
+
+/**
+ * A message, or one fragment of one, on its way out
+ */
+export type Outgoing = {
+  /**
+   * Which lane it's on
+   */
+  readonly lane: number
+
+  /**
+   * Its id on that lane
+   */
+  readonly id: number
+
+  /**
+   * Fragment position
+   */
+  readonly index: number
+
+  /**
+   * Fragments in the whole message
+   */
+  readonly count: number
+
+  /**
+   * The bytes
+   */
+  readonly payload: Uint8Array
+
+  /**
+   * When it last went out, minus infinity before the first send
+   */
+  lastSent: number
+
+  /**
+   * How many times it's been sent
+   */
+  sends: number
+
+  /**
+   * Whether a packet carrying it was acked
+   */
+  acked: boolean
+}
+
+/**
+ * Gets each finished message
+ */
+export type Deliver = (content: Uint8Array) => void
+
+/**
+ * Caps on what a lane holds
+ */
+export type LaneLimits = {
+  /**
+   * Ids that can be in flight or held at once
+   */
+  readonly window: number
+
+  /**
+   * Biggest message after joining fragments
+   */
+  readonly maxMessageSize: number
+
+  /**
+   * Most bytes of unfinished messages
+   */
+  readonly maxHeldBytes: number
+}
+
+/**
+ * A fragment waiting on the rest
+ */
+type Piece = {
+  /**
+   * Position in its message
+   */
+  readonly index: number
+
+  /**
+   * Fragments in the whole message
+   */
+  readonly count: number
+
+  /**
+   * The bytes
+   */
+  readonly payload: Uint8Array
+}
+
+/**
+ * A partly arrived unordered message
+ */
+type Group = {
+  /**
+   * Fragments in the whole message
+   */
+  readonly count: number
+
+  /**
+   * Payloads by fragment position
+   */
+  readonly pieces: (Uint8Array | undefined)[]
+
+  /**
+   * How many have arrived
+   */
+  received: number
+
+  /**
+   * Bytes arrived so far
+   */
+  bytes: number
+}
+
+/**
+ * One lane's send queue and receive state for one peer
+ * @class
+ */
+export class Lane {
+  /**
+   * Delivery guarantee
+   */
+  public readonly delivery: Delivery
+
+  /**
+   * True for the two reliable modes
+   */
+  public readonly reliable: boolean
+
+  /**
+   * Waiting to go out
+   */
+  public readonly queue: Outgoing[]
+
+  /**
+   * Unacked messages in a ring by id
+   */
+  private readonly inFlight: (Outgoing | undefined)[]
+
+  /**
+   * Masks an id down to its inFlight slot
+   */
+  private readonly mask: number
+
+  /**
+   * Slots of inFlight in use
+   */
+  private flightCount: number
+
+  /**
+   * Bytes sitting in queue and inFlight
+   */
+  public queuedBytes: number
+
+  /**
+   * Next id to hand out
+   */
+  private nextId: number
+
+  /**
+   * Ordered lanes, id we're waiting to deliver next
+   */
+  private nextDeliver: number
+
+  /**
+   * Ordered lanes, early arrivals in a ring by id
+   */
+  private readonly held: (Piece | undefined)[]
+
+  /**
+   * Ordered lanes, held run from nextDeliver
+   */
+  private ready: number
+
+  /**
+   * Unordered lanes, arrivals from floor on
+   */
+  private readonly seen: Uint8Array
+
+  /**
+   * Unordered lanes, oldest id that hasn't arrived
+   */
+  private floor: number
+
+  /**
+   * Unordered lanes, unfinished messages by first id
+   */
+  private readonly groups: Map<number, Group>
+
+  /**
+   * Unordered lanes, bytes sitting in groups
+   */
+  private heldBytes: number
+
+  /**
+   * Sequenced lanes, newest id delivered
+   */
+  private latest: number
+
+  /**
+   * Sequenced lanes, whether anything has arrived yet
+   */
+  private started: boolean
+
+  /**
+   * Furthest ahead an id may be before it's treated as junk
+   */
+  private readonly window: number
+
+  /**
+   * Biggest message after joining fragments
+   */
+  private readonly maxMessageSize: number
+
+  /**
+   * Most bytes groups may hold
+   */
+  private readonly maxHeldBytes: number
+
+  /**
+   * Oldest id still waiting for an ack
+   */
+  private oldest: number
+
+  /**
+   * First id of the message oldest belongs to
+   */
+  private origin: number
+
+  /**
+   * Next id to go in flight
+   */
+  private launched: number
+
+  /**
+   * Fresh state for one lane
+   * @param options delivery mode
+   * @param limits window and memory caps
+   */
+  public constructor(options: LaneOptions, limits: LaneLimits) {
+    this.delivery = options.delivery
+    this.reliable =
+      options.delivery === 'reliable-ordered' ||
+      options.delivery === 'reliable-unordered'
+    this.queue = []
+    this.mask = Lane.ringSize(this.reliable ? limits.window : 1) - 1
+    this.flightCount = 0
+    this.inFlight = new Array<Outgoing | undefined>(this.mask + 1).fill(
+      undefined,
+    )
+    this.queuedBytes = 0
+    this.nextId = 0
+    this.nextDeliver = 0
+    this.held = new Array<Piece | undefined>(
+      options.delivery === 'reliable-ordered' ? this.mask + 1 : 0,
+    ).fill(undefined)
+    this.ready = 0
+    this.seen = new Uint8Array(
+      options.delivery === 'reliable-unordered' ? 65536 : 0,
+    )
+    this.floor = 0
+    this.groups = new Map<number, Group>()
+    this.heldBytes = 0
+    this.latest = 0
+    this.started = false
+    this.window = limits.window
+    this.maxMessageSize = limits.maxMessageSize
+    this.maxHeldBytes = limits.maxHeldBytes
+    this.oldest = 0
+    this.origin = 0
+    this.launched = 0
+  }
+
+  /**
+   * Smallest power of two that holds a window
+   * @param window ids that can be in flight at once
+   */
+  private static ringSize(window: number): number {
+    let size = 1
+    while (size < window) size *= 2
+
+    return size
+  }
+
+  /**
+   * Messages still waiting on an ack
+   */
+  public get flights(): number {
+    return this.flightCount
+  }
+
+  /**
+   * Id of the oldest message still waiting for an ack
+   */
+  public get flightStart(): number {
+    return this.oldest
+  }
+
+  /**
+   * Id one past the newest message in flight
+   */
+  public get flightEnd(): number {
+    return this.launched
+  }
+
+  /**
+   * Message in flight under an id, or undefined
+   * @param id lane id
+   */
+  public flying(id: number): Outgoing | undefined {
+    return this.inFlight[id & this.mask]
+  }
+
+  /**
+   * Whether another message fits in the send window
+   * @param limit congestion window, can be smaller than ours
+   */
+  public hasRoom(limit: number): boolean {
+    const launched = this.launched
+
+    return (
+      ((launched - this.oldest) & 0xffff) < limit &&
+      ((launched - this.origin) & 0xffff) < this.window
+    )
+  }
+
+  /**
+   * Moves a queued message into flight
+   * @param message the next one in the queue
+   */
+  public launch(message: Outgoing): void {
+    if (this.oldest === this.launched) {
+      this.oldest = message.id
+      this.origin = (message.id - message.index) & 0xffff
+    }
+
+    this.inFlight[message.id & this.mask] = message
+    this.flightCount += 1
+    this.launched = (message.id + 1) & 0xffff
+  }
+
+  /**
+   * Queues a message, already cut into fragments if it needed it
+   * @param lane this lane's number
+   * @param pieces the message, one piece unless it was fragmented
+   */
+  public enqueue(lane: number, pieces: readonly Uint8Array[]): void {
+    const count = pieces.length
+
+    for (let index = 0; index < count; index++) {
+      const payload = pieces[index] ?? new Uint8Array(0)
+      this.queue.push({
+        lane,
+        id: this.nextId,
+        index: count === 1 ? 0 : index,
+        count,
+        payload,
+        lastSent: Number.NEGATIVE_INFINITY,
+        sends: 0,
+        acked: false,
+      })
+      this.nextId = (this.nextId + 1) & 0xffff
+      this.queuedBytes += payload.length
+    }
+  }
+
+  /**
+   * Drops an acked message, false for a repeat
+   * @param message the acked message
+   */
+  public acknowledge(message: Outgoing): boolean {
+    if (message.acked) return false
+    message.acked = true
+
+    this.inFlight[message.id & this.mask] = undefined
+    this.flightCount -= 1
+    this.queuedBytes -= message.payload.length
+    if (message.id !== this.oldest) return true
+
+    let head: Outgoing | undefined
+    while (this.oldest !== this.launched && head === undefined) {
+      this.oldest = (this.oldest + 1) & 0xffff
+      head = this.inFlight[this.oldest & this.mask]
+    }
+
+    this.origin = (this.oldest - (head?.index ?? 0)) & 0xffff
+    return true
+  }
+
+  /**
+   * Takes an arrival, false if refused
+   * @param id its id on this lane
+   * @param index fragment position
+   * @param count fragments in the whole message
+   * @param payload the bytes, a view into the packet
+   * @param deliver gets each message that's ready
+   */
+  public receive(
+    id: number,
+    index: number,
+    count: number,
+    payload: Uint8Array,
+    deliver: Deliver,
+  ): boolean {
+    switch (this.delivery) {
+      case 'unreliable':
+        deliver(payload)
+        return true
+      case 'unreliable-sequenced':
+        this.sequenced(id, payload, deliver)
+        return true
+      case 'reliable-unordered':
+        return this.unordered(id, index, count, payload, deliver)
+      case 'reliable-ordered':
+        return this.ordered(id, index, count, payload, deliver)
+    }
+  }
+
+  /**
+   * Keeps only the newest, older arrivals are dropped
+   * @param id its id
+   * @param payload the bytes
+   * @param deliver gets it if it's the newest
+   */
+  private sequenced(id: number, payload: Uint8Array, deliver: Deliver): void {
+    if (this.started && !isNewer(id, this.latest)) return
+
+    this.started = true
+    this.latest = id
+    deliver(payload)
+  }
+
+  /**
+   * Delivers each message once, as soon as it's whole
+   * @param id its id
+   * @param index fragment position
+   * @param count fragments in the whole message
+   * @param payload the bytes
+   * @param deliver gets the whole message
+   */
+  private unordered(
+    id: number,
+    index: number,
+    count: number,
+    payload: Uint8Array,
+    deliver: Deliver,
+  ): boolean {
+    const ahead = (id - this.floor) & 0xffff
+    if (ahead >= 0x8000 || this.seen[id] === 1) return true
+    if (ahead >= this.window) return false
+
+    if (count === 1) {
+      this.mark(id)
+      deliver(payload)
+      return true
+    }
+
+    const base = (id - index) & 0xffff
+    const group = this.groups.get(base) ?? Lane.group(count)
+    if (!this.fits(group, index, count, payload.length)) return false
+
+    this.mark(id)
+    group.pieces[index] = payload.slice()
+    group.received += 1
+    group.bytes += payload.length
+    this.heldBytes += payload.length
+    if (group.received < count) {
+      this.groups.set(base, group)
+      return true
+    }
+
+    this.groups.delete(base)
+    this.heldBytes -= group.bytes
+    deliver(Lane.concat(group))
+    return true
+  }
+
+  /**
+   * An empty group
+   * @param count fragments in the whole message
+   */
+  private static group(count: number): Group {
+    return {
+      count,
+      pieces: new Array<Uint8Array | undefined>(count),
+      received: 0,
+      bytes: 0,
+    }
+  }
+
+  /**
+   * Whether a fragment fits its group
+   * @param group the message it claims to be part of
+   * @param index fragment position
+   * @param count fragments it says the message has
+   * @param size bytes it carries
+   */
+  private fits(
+    group: Group,
+    index: number,
+    count: number,
+    size: number,
+  ): boolean {
+    if (group.count !== count || group.pieces[index] !== undefined) return false
+    if (group.bytes + size > this.maxMessageSize) return false
+
+    return this.heldBytes + size <= this.maxHeldBytes
+  }
+
+  /**
+   * Marks an id arrived and moves floor up
+   * @param id its id
+   */
+  private mark(id: number): void {
+    const seen = this.seen
+    seen[id] = 1
+
+    let floor = this.floor
+    while (seen[floor] === 1) {
+      seen[floor] = 0
+      floor = (floor + 1) & 0xffff
+    }
+
+    this.floor = floor
+  }
+
+  /**
+   * Delivers arrivals in order
+   * @param id its id
+   * @param index fragment position
+   * @param count fragments in the whole message
+   * @param payload the bytes
+   * @param deliver gets each message in order
+   */
+  private ordered(
+    id: number,
+    index: number,
+    count: number,
+    payload: Uint8Array,
+    deliver: Deliver,
+  ): boolean {
+    const ahead = (id - this.nextDeliver) & 0xffff
+    if (ahead >= 0x8000) return true
+    if (ahead >= this.window) return false
+    if (this.held[id & this.mask] !== undefined) return true
+
+    if (ahead === 0 && count === 1) {
+      deliver(payload)
+      this.nextDeliver = (this.nextDeliver + 1) & 0xffff
+    } else {
+      this.held[id & this.mask] = { index, count, payload: payload.slice() }
+      if (ahead !== this.ready) return true
+    }
+
+    this.release(deliver)
+    return true
+  }
+
+  /**
+   * Delivers whatever's ready, in order
+   * @param deliver gets each message in order
+   */
+  private release(deliver: Deliver): void {
+    const held = this.held
+    const mask = this.mask
+    let ready = this.ready
+    while (
+      ready <= mask &&
+      held[(this.nextDeliver + ready) & mask] !== undefined
+    ) {
+      ready += 1
+    }
+
+    while (ready > 0) {
+      const first = this.nextDeliver
+      const head = held[first & mask]
+      if (head === undefined || head.count > ready) break
+
+      this.nextDeliver = (first + head.count) & 0xffff
+      ready -= head.count
+      if (head.count === 1) {
+        held[first & mask] = undefined
+        deliver(head.payload)
+        continue
+      }
+
+      const pieces: Piece[] = []
+      for (let offset = 0; offset < head.count; offset++) {
+        const piece = held[(first + offset) & mask]
+        held[(first + offset) & mask] = undefined
+        if (piece !== undefined) pieces.push(piece)
+      }
+
+      deliver(Lane.join(pieces))
+    }
+
+    this.ready = ready
+  }
+
+  /**
+   * Glues a finished group together
+   * @param group every fragment of one message
+   */
+  private static concat(group: Group): Uint8Array {
+    const whole = new Uint8Array(group.bytes)
+    let offset = 0
+    for (const piece of group.pieces) {
+      if (piece === undefined) continue
+      whole.set(piece, offset)
+      offset += piece.length
+    }
+
+    return whole
+  }
+
+  /**
+   * Glues fragments back together in order
+   * @param pieces every fragment of one message, sorted
+   */
+  private static join(pieces: readonly Piece[]): Uint8Array {
+    let size = 0
+    for (const piece of pieces) size += piece.payload.length
+
+    const whole = new Uint8Array(size)
+    let offset = 0
+    for (const piece of pieces) {
+      whole.set(piece.payload, offset)
+      offset += piece.payload.length
+    }
+
+    return whole
+  }
+}

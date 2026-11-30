@@ -1,0 +1,93 @@
+import { describe, expect, test } from 'bun:test'
+
+import { deserialize } from 'bun:jsc'
+
+import { LinkHandshake } from '../../../src/shard/handshake/index.ts'
+import { ShardLink } from '../../../src/shard/index.ts'
+
+describe('LinkCipher', (): void => {
+  test('opens frames once, in order and untouched', (): void => {
+    const handshake = new LinkHandshake('forest')
+    const dialled = LinkHandshake.nonce()
+    const answered = LinkHandshake.nonce()
+    const sender = handshake.cipher(dialled, answered)
+    const receiver = handshake.cipher(dialled, answered)
+    const late = handshake.cipher(dialled, answered)
+    const stranger = new LinkHandshake('desert').cipher(dialled, answered)
+    const text = new TextEncoder().encode('ana')
+
+    const first = sender.seal(text)
+    const second = sender.seal(text)
+    const bent = Uint8Array.from(second)
+    bent[0] = (bent[0] ?? 0) ^ 1
+
+    expect<Uint8Array | null>(receiver.open(first)).toEqual(text)
+    expect<Uint8Array | null>(receiver.open(bent)).toBeNull()
+    expect<Uint8Array | null>(late.open(second)).toBeNull()
+    expect<Uint8Array | null>(stranger.open(first)).toBeNull()
+  })
+
+  test('seals what a link sends over TCP', async (): Promise<void> => {
+    const handshake = new LinkHandshake('forest')
+    const frames: Uint8Array[] = []
+    const answered = LinkHandshake.nonce()
+    let pending = Buffer.alloc(0)
+    const listener = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        /**
+         * Answers the hello
+         */
+        data: (socket, bytes: Uint8Array): void => {
+          pending = Buffer.concat([pending, bytes])
+
+          while (pending.length >= 4) {
+            const size = pending.readUInt32BE(0)
+            if (pending.length < 4 + size) return
+            frames.push(Uint8Array.from(pending.subarray(4, 4 + size)))
+            pending = pending.subarray(4 + size)
+            const hello = frames.length === 1 ? frames[0] : undefined
+            const dialled =
+              hello === undefined ? null : handshake.readHello(hello)
+            if (dialled === null) continue
+
+            const reply = handshake.challenge(dialled, answered)
+            const head = Buffer.alloc(4)
+            head.writeUInt32BE(reply.length)
+            socket.write(Buffer.concat([head, reply]))
+          }
+        },
+      },
+    })
+    const link = await ShardLink.open({
+      id: 0,
+      peers: [
+        { hostname: '127.0.0.1', port: 0 },
+        { hostname: '127.0.0.1', port: listener.port },
+      ],
+      secret: 'forest',
+    })
+
+    link.send(1, 'whisper', 'meet at the forest gate')
+    for (let attempt = 0; attempt < 200 && frames.length < 3; attempt++) {
+      await Bun.sleep(5)
+    }
+
+    const [hello, , sealed] = frames
+    const dialled = handshake.readHello(hello ?? new Uint8Array())
+    const opened =
+      dialled === null || sealed === undefined
+        ? null
+        : handshake.cipher(dialled, answered).open(sealed)
+
+    expect<boolean>(
+      Buffer.from(sealed ?? new Uint8Array()).includes('forest gate'),
+    ).toBe(false)
+    expect<string>(
+      JSON.stringify(deserialize(opened ?? new Uint8Array())),
+    ).toContain('meet at the forest gate')
+    await link.close()
+    listener.stop(true)
+  })
+})

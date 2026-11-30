@@ -1,0 +1,215 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+
+import { ByteBuf } from '../../src/buffer/index.ts'
+import {
+  type Channel,
+  type ChannelHandler,
+  type HandlerContext,
+} from '../../src/channel/index.ts'
+import {
+  DatagramBootstrap,
+  DatagramPacket,
+  type DatagramChannel,
+  type PacketAddress,
+} from '../../src/datagram/index.ts'
+import { MemoryLogger } from '../fixtures/logger/index.ts'
+import { caught } from '../fixtures/rejection/index.ts'
+
+const hostname = '127.0.0.1'
+const channels: Channel[] = []
+
+/**
+ * Holds on to packets and errors, with an optional pause per packet
+ * @class
+ */
+class PacketCollector {
+  /**
+   * Everything that's arrived
+   */
+  public readonly packets: DatagramPacket[]
+
+  /**
+   * Messages of errors that reached it
+   */
+  public readonly errors: string[]
+
+  /**
+   * Milliseconds to dawdle over each packet
+   */
+  private readonly delay: number
+
+  /**
+   * Nothing in yet
+   * @param delay pause per packet, none by default
+   */
+  public constructor(delay = 0) {
+    this.packets = []
+    this.errors = []
+    this.delay = delay
+  }
+
+  /**
+   * Keeps packets, after a nap if asked
+   * @param context not used
+   * @param message should be a DatagramPacket
+   */
+  public async channelRead(
+    context: HandlerContext,
+    message: unknown,
+  ): Promise<void> {
+    if (this.delay > 0) await Bun.sleep(this.delay)
+    if (message instanceof DatagramPacket) this.packets.push(message)
+  }
+
+  /**
+   * Keeps the error message
+   * @param context not used
+   * @param error whatever was thrown
+   */
+  public exceptionCaught(context: HandlerContext, error: unknown): void {
+    this.errors.push(error instanceof Error ? error.message : String(error))
+  }
+
+  /**
+   * Resolves once this many have come in
+   * @param count how many to wait for
+   */
+  public async waitFor(count: number): Promise<void> {
+    while (this.packets.length < count) await Bun.sleep(1)
+  }
+
+  /**
+   * Text of each packet so far
+   */
+  public texts(): string[] {
+    return this.packets.map((packet: DatagramPacket): string =>
+      packet.content.toString(),
+    )
+  }
+}
+
+/**
+ * Binds a UDP socket with one handler on it
+ * @param handler what goes in the pipeline
+ */
+const bind = async (handler: ChannelHandler): Promise<DatagramChannel> => {
+  const channel = await new DatagramBootstrap()
+    .options({ logger: new MemoryLogger() })
+    .handler((child: Channel): void => {
+      child.pipeline.addLast<ChannelHandler>('handler', handler)
+    })
+    .bind({ hostname })
+
+  channels.push(channel)
+  return channel
+}
+
+/**
+ * UDP echo that shouts each packet back
+ */
+const bindEcho = (): Promise<DatagramChannel> =>
+  bind({
+    /**
+     * Replies with the upper cased text
+     * @param context used to send the reply
+     * @param message a packet
+     */
+    channelRead: (
+      context: HandlerContext,
+      message: DatagramPacket,
+    ): Promise<void> =>
+      context.writeAndFlush(
+        message.reply(message.content.toString().toUpperCase()),
+      ),
+  })
+
+afterEach(async (): Promise<void> => {
+  await Promise.allSettled(
+    channels
+      .splice(0)
+      .map((channel: Channel): Promise<void> => channel.close()),
+  )
+})
+
+describe('DatagramBootstrap', (): void => {
+  test('sends packets to one or many peers, even past a dead one', async (): Promise<void> => {
+    const server = await bindEcho()
+    const bound = new PacketCollector()
+    const connected = new PacketCollector()
+    const target: PacketAddress = server.localAddress
+    const client = await bind(bound)
+    const peer = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger() })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<PacketCollector>('collector', connected)
+      })
+      .connect({ hostname, remoteHostname: hostname, remotePort: target.port })
+    channels.push(peer)
+
+    const gone = await Bun.udpSocket({ hostname })
+    const dead: PacketAddress = { hostname, port: gone.port }
+    gone.close()
+
+    await client.writeAndFlush(new DatagramPacket('ping', target))
+    await peer.writeAndFlush(ByteBuf.fromString('hello'))
+    await Promise.all([bound.waitFor(1), connected.waitFor(1)])
+    const sent: number[] = []
+    for (let round = 0; round < 3; round++) {
+      sent.push(
+        server.sendMany(ByteBuf.fromString('tick'), [
+          client.localAddress,
+          dead,
+          peer.localAddress,
+        ]),
+      )
+      await Bun.sleep(10)
+    }
+
+    await Promise.all([bound.waitFor(4), connected.waitFor(4)])
+
+    expect<number[]>(sent).toEqual([3, 3, 3])
+    expect<string[]>(bound.texts()).toEqual(['PING', 'tick', 'tick', 'tick'])
+    expect<PacketAddress | null | undefined>(bound.packets[0]?.sender).toEqual(
+      target,
+    )
+    expect<string[]>(connected.texts()).toEqual([
+      'HELLO',
+      'tick',
+      'tick',
+      'tick',
+    ])
+    expect<boolean>(peer.isConnected).toBe(true)
+  })
+
+  test('keeps order behind a slow handler', async (): Promise<void> => {
+    const slow = new PacketCollector(1)
+    const server = await bind(slow)
+    const client = await bind(new PacketCollector())
+    const labels = Array.from(
+      { length: 20 },
+      (_: unknown, index: number): string => String(index),
+    )
+
+    for (const label of labels) {
+      void client.write(new DatagramPacket(label, server.localAddress))
+    }
+
+    await client.flush()
+    await slow.waitFor(labels.length)
+
+    expect<string[]>(slow.texts()).toEqual(labels)
+  })
+
+  test('refuses a packet with no recipient', async (): Promise<void> => {
+    const collector = new PacketCollector()
+    const client = await bind(collector)
+
+    const error = await caught(client.writeAndFlush(ByteBuf.fromString('x')))
+    client.writeAndFlushSync(ByteBuf.fromString('y'))
+    await client.execute((): undefined => undefined)
+
+    expect<string>(error.message).toBe('Write was refused')
+    expect<boolean>(client.isActive).toBe(true)
+    expect<string[]>(collector.errors).toEqual(['Write was refused'])
+  })
+})

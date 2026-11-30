@@ -1,0 +1,379 @@
+import type { Transferable } from 'bun'
+
+/**
+ * Settings for a pool of worker threads
+ */
+export type WorkerPoolOptions = {
+  /**
+   * Script each worker runs, it should start a WorkerService
+   */
+  readonly script: string | URL
+
+  /**
+   * How many threads to start, one per core by default
+   */
+  readonly workers?: number
+
+  /**
+   * Jobs allowed in flight across the pool, extras fail straight away
+   */
+  readonly maxQueued?: number
+}
+
+/**
+ * Counts since the pool started
+ */
+export type WorkerPoolStats = {
+  /**
+   * Jobs in flight right now
+   */
+  readonly running: number
+
+  /**
+   * Jobs that succeeded
+   */
+  readonly completed: number
+
+  /**
+   * Jobs that failed
+   */
+  readonly failed: number
+
+  /**
+   * Threads replaced after a crash
+   */
+  readonly restarts: number
+}
+
+/**
+ * What the pool sends a worker
+ */
+export type WorkerRequest<I> = {
+  /**
+   * Matches the reply to the job
+   */
+  readonly id: number
+
+  /**
+   * The job's input
+   */
+  readonly input: I
+}
+
+/**
+ * What a worker sends back
+ */
+export type WorkerReply<O> = {
+  /**
+   * Same id as the request
+   */
+  readonly id: number
+
+  /**
+   * The result
+   */
+  readonly output?: O
+
+  /**
+   * Error message
+   */
+  readonly error?: string
+}
+
+/**
+ * A job waiting on a worker
+ */
+type Job<O> = {
+  /**
+   * Settles the caller's promise
+   */
+  readonly result: PromiseWithResolvers<O>
+
+  /**
+   * Which worker has it
+   */
+  readonly worker: number
+}
+
+/**
+ * Spreads jobs over worker threads, least busy worker first
+ * @class
+ */
+export class WorkerPool<I, O> {
+  /**
+   * 1024 jobs in flight before the pool says no
+   */
+  public static readonly defaultMaxQueued: number = 1024
+
+  /**
+   * Wait before a thread's second quick restart
+   */
+  private static readonly firstBackoff: number = 250
+
+  /**
+   * Longest wait between restarts
+   */
+  private static readonly maxBackoff: number = 10_000
+
+  /**
+   * What each thread runs
+   */
+  private readonly script: string | URL
+
+  /**
+   * Each thread, or null
+   */
+  private readonly workers: (Worker | null)[]
+
+  /**
+   * Deaths in a row, per thread
+   */
+  private readonly failures: number[]
+
+  /**
+   * Pending restart timers, per thread
+   */
+  private readonly pending: (Timer | null)[]
+
+  /**
+   * Jobs in flight per worker
+   */
+  private readonly load: number[]
+
+  /**
+   * Jobs waiting for a reply, by id
+   */
+  private readonly jobs: Map<number, Job<O>>
+
+  /**
+   * Cap on jobs in flight
+   */
+  private readonly maxQueued: number
+
+  /**
+   * Next job id
+   */
+  private nextId: number
+
+  /**
+   * Whether close was called
+   */
+  private closed: boolean
+
+  /**
+   * Jobs that succeeded
+   */
+  private completed: number
+
+  /**
+   * Jobs that failed
+   */
+  private failed: number
+
+  /**
+   * Threads replaced after a crash
+   */
+  private restarts: number
+
+  /**
+   * Starts the threads straight away
+   * @param options script, size and limits
+   */
+  public constructor(options: WorkerPoolOptions) {
+    const count = options.workers ?? navigator.hardwareConcurrency
+    if (!Number.isInteger(count) || count < 1) {
+      throw new RangeError('Worker count is invalid')
+    }
+
+    this.maxQueued = options.maxQueued ?? WorkerPool.defaultMaxQueued
+    this.jobs = new Map<number, Job<O>>()
+    this.nextId = 1
+    this.closed = false
+    this.completed = 0
+    this.failed = 0
+    this.restarts = 0
+    this.script = options.script
+    this.load = Array.from({ length: count }, (): number => 0)
+    this.failures = Array.from({ length: count }, (): number => 0)
+    this.pending = Array.from({ length: count }, (): null => null)
+    this.workers = Array.from(
+      { length: count },
+      (_: unknown, index: number): Worker => this.spawn(index),
+    )
+  }
+
+  /**
+   * Jobs currently in flight
+   */
+  public get size(): number {
+    return this.jobs.size
+  }
+
+  /**
+   * Counts since the pool started
+   */
+  public get stats(): WorkerPoolStats {
+    return {
+      running: this.jobs.size,
+      completed: this.completed,
+      failed: this.failed,
+      restarts: this.restarts,
+    }
+  }
+
+  /**
+   * Hands a job to the least busy worker
+   * @param input structured-cloneable job input
+   * @param transfer buffers to move rather than copy
+   */
+  public run(input: I, transfer: readonly Transferable[] = []): Promise<O> {
+    if (this.closed) return Promise.reject(new Error('Pool is closed'))
+    if (this.jobs.size >= this.maxQueued) {
+      return Promise.reject(new Error('Pool is full'))
+    }
+
+    const worker = this.leastBusy()
+    const thread = this.workers[worker] ?? null
+    if (thread === null) return Promise.reject(new Error('Pool has no workers'))
+
+    const request: WorkerRequest<I> = { id: this.nextId++, input }
+    try {
+      thread.postMessage(request, [...transfer])
+    } catch (cause) {
+      return Promise.reject(new Error('Input is invalid', { cause }))
+    }
+
+    const job: Job<O> = { result: Promise.withResolvers<O>(), worker }
+    this.jobs.set(request.id, job)
+    this.load[worker] = (this.load[worker] ?? 0) + 1
+    return job.result.promise
+  }
+
+  /**
+   * Stops every thread and fails what's still in flight
+   */
+  public close(): Promise<void> {
+    this.closed = true
+
+    for (const timer of this.pending) {
+      if (timer !== null) clearTimeout(timer)
+    }
+
+    this.pending.fill(null)
+    for (const worker of this.workers) worker?.terminate()
+    for (const job of this.jobs.values()) {
+      job.result.reject(new Error('Pool is closed'))
+    }
+
+    this.jobs.clear()
+    return Promise.resolve()
+  }
+
+  /**
+   * Starts one thread and wires up its replies
+   * @param index its slot in the pool
+   */
+  private spawn(index: number): Worker {
+    const worker = new Worker(this.script)
+
+    worker.onmessage = (event: MessageEvent<WorkerReply<O>>): void => {
+      this.settle(event.data)
+    }
+    worker.onerror = (event: ErrorEvent): void => {
+      const cause: unknown = event.error ?? new Error(event.message)
+      this.replace(index, worker, new Error('Worker failed', { cause }))
+    }
+    worker.addEventListener('close', (): void => {
+      this.replace(index, worker, new Error('Worker failed'))
+    })
+    return worker
+  }
+
+  /**
+   * Swaps a dead thread for a new one
+   * @param index the thread's slot
+   * @param worker the thread that died
+   * @param error why it failed
+   */
+  private replace(index: number, worker: Worker, error: Error): void {
+    if (this.closed || this.workers[index] !== worker) return
+    this.workers[index] = null
+    worker.terminate()
+    this.fail(index, error)
+    this.restarts += 1
+
+    const failures = (this.failures[index] ?? 0) + 1
+    this.failures[index] = failures
+    const delay =
+      failures <= 1
+        ? 0
+        : Math.min(
+            WorkerPool.maxBackoff,
+            WorkerPool.firstBackoff * 2 ** (failures - 2),
+          )
+    if (delay === 0) {
+      this.workers[index] = this.spawn(index)
+      return
+    }
+
+    const timer = setTimeout((): void => {
+      this.pending[index] = null
+      this.workers[index] = this.spawn(index)
+    }, delay)
+    timer.unref()
+    this.pending[index] = timer
+  }
+
+  /**
+   * Resolves or rejects the job a reply belongs to
+   * @param reply what the worker sent
+   */
+  private settle(reply: WorkerReply<O>): void {
+    const job = this.jobs.get(reply.id)
+    if (job === undefined) return
+    this.jobs.delete(reply.id)
+    this.load[job.worker] = (this.load[job.worker] ?? 1) - 1
+    this.failures[job.worker] = 0
+
+    if (reply.error !== undefined) {
+      this.failed += 1
+      job.result.reject(new Error(reply.error))
+      return
+    }
+
+    this.completed += 1
+    job.result.resolve(reply.output as O)
+  }
+
+  /**
+   * Fails every job a dead thread had
+   * @param index the thread's slot
+   * @param error why it failed
+   */
+  private fail(index: number, error: Error): void {
+    for (const [id, job] of this.jobs) {
+      if (job.worker !== index) continue
+      this.jobs.delete(id)
+      this.failed += 1
+      job.result.reject(error)
+    }
+
+    this.load[index] = 0
+  }
+
+  /**
+   * Slot of the live thread with the fewest jobs, or -1
+   */
+  private leastBusy(): number {
+    let best = -1
+
+    for (let index = 0; index < this.load.length; index++) {
+      if (this.workers[index] === null) continue
+      if (best < 0 || (this.load[index] ?? 0) < (this.load[best] ?? 0)) {
+        best = index
+      }
+    }
+
+    return best
+  }
+}

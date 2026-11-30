@@ -1,0 +1,436 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+
+import {
+  InboundHandlerAdapter,
+  type HandlerContext,
+} from '../../src/channel/index.ts'
+import {
+  DatagramBootstrap,
+  type DatagramChannel,
+} from '../../src/datagram/index.ts'
+import {
+  PacketKind,
+  connectPacket,
+  disconnectPacket,
+  PeerConnected,
+  PeerDisconnected,
+  readUint32,
+  ReliableBootstrap,
+  ReliableHandler,
+  ReliableMessage,
+  type ReliableOptions,
+  Terms,
+} from '../../src/reliable/index.ts'
+import { MemoryLogger } from '../fixtures/logger/index.ts'
+import { caught } from '../fixtures/rejection/index.ts'
+
+const hostname = '127.0.0.1'
+const channels: DatagramChannel[] = []
+
+/**
+ * Keeps every message and event that reaches the end of the pipeline
+ * @class
+ */
+class Inbox extends InboundHandlerAdapter {
+  /**
+   * Message texts in arrival order
+   */
+  public readonly texts: string[]
+
+  /**
+   * Whole messages in arrival order
+   */
+  public readonly messages: ReliableMessage[]
+
+  /**
+   * User events in arrival order
+   */
+  public readonly events: unknown[]
+
+  /**
+   * Error messages caught
+   */
+  public readonly errors: string[]
+
+  /**
+   * Starts empty
+   */
+  public constructor() {
+    super()
+
+    this.texts = []
+    this.messages = []
+    this.events = []
+    this.errors = []
+  }
+
+  /**
+   * Records the message
+   * @param context unused
+   * @param error whatever was thrown
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): void {
+    this.errors.push(error instanceof Error ? error.message : String(error))
+  }
+
+  /**
+   * Keeps the message
+   * @param context unused
+   * @param message should be a ReliableMessage
+   */
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof ReliableMessage)) return
+
+    this.messages.push(message)
+    this.texts.push(message.content.toString())
+  }
+
+  /**
+   * Keeps the event
+   * @param context unused
+   * @param event a peer event
+   */
+  public override userEventTriggered(
+    context: HandlerContext,
+    event: unknown,
+  ): void {
+    this.events.push(event)
+  }
+}
+
+/**
+ * Binds a UDP socket with a reliable handler and an inbox
+ * @param options handler settings
+ */
+const open = async (
+  options: ReliableOptions,
+): Promise<[DatagramChannel, ReliableHandler, Inbox]> => {
+  const handler = new ReliableHandler(options)
+  const inbox = new Inbox()
+  const channel = await new DatagramBootstrap()
+    .options({ logger: new MemoryLogger() })
+    .handler((child: DatagramChannel): void => {
+      child.pipeline.addLast<ReliableHandler>('reliable', handler)
+      child.pipeline.addLast<Inbox>('inbox', inbox)
+    })
+    .bind({ hostname })
+  channels.push(channel)
+  return [channel, handler, inbox]
+}
+
+/**
+ * Server and connected client sharing the same extra settings
+ * @param options settings for both ends
+ */
+const pair = async (
+  options: Omit<ReliableOptions, 'role' | 'server'> = {},
+): Promise<{
+  readonly server: DatagramChannel
+  readonly serverInbox: Inbox
+  readonly client: ReliableHandler
+  readonly clientInbox: Inbox
+}> => {
+  const [server, , serverInbox] = await open({ ...options, role: 'server' })
+  const [, client, clientInbox] = await open({
+    ...options,
+    role: 'client',
+    server: { hostname, port: server.localAddress.port },
+  })
+  return { server, serverInbox, client, clientInbox }
+}
+
+/**
+ * Polls a check, failing after a while
+ * @param check what to wait for
+ */
+const until = async (check: () => boolean): Promise<void> => {
+  const deadline = performance.now() + 5000
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error('Timed out')
+    await Bun.sleep(5)
+  }
+}
+
+const terms = Terms.of(ReliableHandler.defaultLanes, 1024, 1200, 256 * 1024)
+
+const lossy = { loss: 0.2, latency: 2, jitter: 8, duplicate: 0.05 }
+
+afterEach(async (): Promise<void> => {
+  await Promise.all(
+    channels
+      .splice(0)
+      .map((channel: DatagramChannel): Promise<void> => channel.close()),
+  )
+})
+
+describe('ReliableHandler', (): void => {
+  test('delivers in order through loss and keeps large messages whole', async (): Promise<void> => {
+    const sent = Array.from(
+      { length: 300 },
+      (_: unknown, index: number): string => `m${String(index)}`,
+    )
+    const big = new Uint8Array(100_000).map(
+      (_: number, index: number): number => index % 251,
+    )
+
+    for (const congestion of [false, true]) {
+      const { serverInbox, client, clientInbox } = await pair({
+        simulate: lossy,
+        congestion,
+      })
+      const peer = await client.connected
+
+      for (const text of sent) peer.send(0, text)
+      peer.send(0, big)
+      await until((): boolean => serverInbox.messages.length === 301)
+      serverInbox.messages[300]?.reply(serverInbox.messages[300].content)
+      await until((): boolean => clientInbox.messages.length === 1)
+
+      expect<string[]>(serverInbox.texts.slice(0, 300)).toEqual(sent)
+      expect<Uint8Array | undefined>(
+        clientInbox.messages[0]?.content.toUint8Array(),
+      ).toEqual(big)
+    }
+
+    const plain = await pair()
+    const sender = await plain.client.connected
+
+    for (let index = 0; index < 20; index++) {
+      sender.send(0, new Uint8Array(200 * 1024).fill(index))
+    }
+
+    await until((): boolean => plain.serverInbox.messages.length === 20)
+
+    expect<number[]>(
+      plain.serverInbox.messages.map((message: ReliableMessage): number =>
+        message.content.getUint8(0),
+      ),
+    ).toEqual(Array.from({ length: 20 }, (_: unknown, index: number) => index))
+    expect<number | undefined>(
+      plain.serverInbox.messages[19]?.content.readableBytes,
+    ).toBe(200 * 1024)
+  })
+
+  test('never goes backwards on a sequenced lane', async (): Promise<void> => {
+    const { serverInbox, client } = await pair({
+      lanes: [{ delivery: 'unreliable-sequenced' }],
+      simulate: { jitter: 20 },
+    })
+    const peer = await client.connected
+
+    for (let index = 0; index < 200; index++) peer.send(0, String(index))
+    await Bun.sleep(100)
+
+    const values = serverInbox.texts.map(Number)
+    expect<number>(values.length).toBeGreaterThan(0)
+    expect<number[]>(values).toEqual(
+      [...values].sort((a: number, b: number): number => a - b),
+    )
+    expect<number>(new Set<number>(values).size).toBe(values.length)
+  })
+
+  test('sends what was queued before either side hangs up', async (): Promise<void> => {
+    const { server, serverInbox, client, clientInbox } = await pair()
+    await client.connected
+    await until((): boolean => serverInbox.events.length === 1)
+    const joined = serverInbox.events[0]
+
+    if (joined instanceof PeerConnected) joined.peer.send(0, 'closing time')
+    await server.close()
+    await until((): boolean =>
+      clientInbox.events.some(
+        (event: unknown): boolean => event instanceof PeerDisconnected,
+      ),
+    )
+
+    const [other, , otherInbox] = await open({ role: 'server' })
+    const [, second] = await open({
+      role: 'client',
+      server: { hostname, port: other.localAddress.port },
+    })
+    const leaving = await second.connected
+    leaving.send(0, 'last words')
+    leaving.close()
+    await until((): boolean => otherInbox.events.length === 2)
+
+    const event = clientInbox.events.find(
+      (value: unknown): value is PeerDisconnected =>
+        value instanceof PeerDisconnected,
+    )
+    expect<string | undefined>(event?.reason).toBe('closed')
+    expect<string[]>(clientInbox.texts).toEqual(['closing time'])
+    expect<string[]>(otherInbox.texts).toEqual(['last words'])
+  })
+
+  test('holds to the send rate', async (): Promise<void> => {
+    const { serverInbox, client } = await pair({ maxSendRate: 50_000 })
+    const peer = await client.connected
+
+    const started = performance.now()
+    for (let index = 0; index < 30; index++) peer.send(0, new Uint8Array(1000))
+    await until((): boolean => serverInbox.messages.length === 30)
+
+    expect<number>(performance.now() - started).toBeGreaterThan(400)
+  })
+
+  test('answers a connect with a cookie it takes only once', async (): Promise<void> => {
+    const [server, handler] = await open({ role: 'server' })
+    const port = server.localAddress.port
+    const replies: Uint8Array[] = []
+    const socket = await Bun.udpSocket({
+      hostname,
+      socket: {
+        data: (_: unknown, data: Uint8Array): void => {
+          replies.push(data)
+        },
+      },
+    })
+
+    socket.send(
+      connectPacket(7, 0, null, null, terms),
+      server.localAddress.port,
+      hostname,
+    )
+    await until((): boolean => replies.length === 1)
+    const challenge = replies[0] ?? new Uint8Array(29)
+    const stateless = handler.peers.size
+    const answer = connectPacket(
+      7,
+      readUint32(challenge, 9),
+      challenge.slice(13, 29),
+      null,
+      terms,
+    )
+
+    socket.send(answer, port, hostname)
+    await until((): boolean => handler.peers.size === 1)
+    const session = [...handler.peers][0]?.session ?? 0
+    socket.send(disconnectPacket(session), port, hostname)
+    await until((): boolean => handler.peers.size === 0)
+    replies.length = 0
+    socket.send(answer, port, hostname)
+    await until((): boolean => replies.length === 1)
+    socket.close()
+
+    expect<number | undefined>(challenge[0]).toBe(PacketKind.challenge)
+    expect<number>(stateless).toBe(0)
+    expect<number | undefined>(replies[0]?.[0]).toBe(PacketKind.challenge)
+    expect<number>(handler.peers.size).toBe(0)
+  })
+
+  test('agrees limits in the handshake and refuses mismatched lanes', async (): Promise<void> => {
+    const [server, handler, serverInbox] = await open({
+      role: 'server',
+      window: 64,
+      maxMessageSize: 64_000,
+    })
+    const address = { hostname, port: server.localAddress.port }
+    const [, client] = await open({ role: 'client', server: address })
+    const peer = await client.connected
+    const [, stranger] = await open({
+      role: 'client',
+      server: address,
+      lanes: [{ delivery: 'unreliable' }],
+    })
+    const replies: Uint8Array[] = []
+    const socket = await Bun.udpSocket({
+      hostname,
+      socket: {
+        data: (_: unknown, data: Uint8Array): void => {
+          replies.push(data)
+        },
+      },
+    })
+
+    const refusal = await caught(stranger.connected)
+    socket.send(new Uint8Array(64).fill(1, 0, 1), address.port, hostname)
+    socket.send(
+      connectPacket(7, 0, null, null, terms).fill(0x4e, 1, 5),
+      address.port,
+      hostname,
+    )
+    peer.send(0, new Uint8Array(60_000).fill(9))
+    await until((): boolean => serverInbox.messages.length === 1)
+    await until((): boolean => handler.snapshot().malformed === 2)
+    socket.send(
+      connectPacket(7, 0, null, null, terms).fill(1, 5, 6),
+      address.port,
+      hostname,
+    )
+    await until((): boolean => replies.length === 1)
+    socket.close()
+
+    expect<number[]>([
+      peer.snapshot().window,
+      [...handler.peers][0]?.snapshot().window ?? 0,
+    ]).toEqual([64, 64])
+    expect<() => void>((): void => {
+      peer.send(0, new Uint8Array(200 * 1024))
+    }).toThrow('Message is too large')
+    expect<string>(refusal.message).toBe('Lanes do not match')
+    expect<string[]>(serverInbox.errors).toEqual(['Lanes do not match'])
+    expect<number | undefined>(replies[0]?.[0]).toBe(PacketKind.refuse)
+    expect<number[]>([
+      handler.snapshot().peers,
+      handler.snapshot().handshakesRefused,
+    ]).toEqual([1, 2])
+  })
+})
+
+describe('ReliableBootstrap', (): void => {
+  test('encrypts end to end', async (): Promise<void> => {
+    const keyPair = ReliableHandler.generateKeyPair()
+    const inbox = new Inbox()
+    const server = await new ReliableBootstrap()
+      .options({ encryption: { keyPair }, simulate: lossy })
+      .handler((channel: DatagramChannel): void => {
+        channel.pipeline.addLast<Inbox>('inbox', inbox)
+      })
+      .bind({ hostname })
+    channels.push(server.channel)
+    const client = await new ReliableBootstrap()
+      .options({
+        encryption: { serverPublicKey: keyPair.publicKey },
+        simulate: lossy,
+      })
+      .connect({ hostname, port: server.channel.localAddress.port })
+    channels.push(client.channel)
+
+    for (let index = 0; index < 50; index++) {
+      client.peer.send(0, `secret ${String(index)}`)
+    }
+
+    await until((): boolean => inbox.texts.length === 50)
+
+    expect<string | undefined>(inbox.texts[49]).toBe('secret 49')
+  })
+
+  test('fails to connect to nobody or the wrong key', async (): Promise<void> => {
+    const server = await new ReliableBootstrap()
+      .options({ encryption: true })
+      .bind({ hostname })
+    channels.push(server.channel)
+    const [, nobody] = await open({
+      role: 'client',
+      server: { hostname, port: 9 },
+      timeout: 150,
+    })
+
+    const wrongKey = new ReliableBootstrap()
+      .options({
+        encryption: {
+          serverPublicKey: ReliableHandler.generateKeyPair().publicKey,
+        },
+        timeout: 200,
+      })
+      .connect({ hostname, port: server.channel.localAddress.port })
+
+    expect<string>((await caught(nobody.connected)).message).toBe(
+      'Connection timed out',
+    )
+    expect<string>((await caught(wrongKey)).message).toBe('Connection failed')
+  })
+})
