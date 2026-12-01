@@ -9,6 +9,7 @@ import {
   type OutgoingMessage,
   type SendResult,
 } from '../outbox/index.ts'
+import { WebSocketTopics } from '../topics/index.ts'
 import { WebSocketTransport, type WebSocketState } from '../transport/index.ts'
 
 /**
@@ -24,7 +25,7 @@ export class WebSocketChannel extends Channel {
   /**
    * The native socket
    */
-  public readonly socket: ServerWebSocket<WebSocketState>
+  private readonly socket: ServerWebSocket<WebSocketState>
 
   /**
    * Set while Bun is holding sends back, cleared once the outbox empties
@@ -35,6 +36,16 @@ export class WebSocketChannel extends Channel {
    * Holds sends in order while Bun is backed up
    */
   private readonly outbox: WebSocketOutbox
+
+  /**
+   * Topics this channel is on
+   */
+  private readonly subscribed: Set<string>
+
+  /**
+   * Looks after topics while Bun holds this socket back
+   */
+  private readonly topics: WebSocketTopics
 
   /**
    * Whether binary frames are reused
@@ -62,18 +73,22 @@ export class WebSocketChannel extends Channel {
    * @param options same knobs as any other channel
    * @param pooled whether binary frames are reused
    * @param closeTimeout drain time in ms
+   * @param topics shared by every channel on the server
    */
   public constructor(
     socket: ServerWebSocket<WebSocketState>,
     options: ChannelOptions,
     pooled = true,
     closeTimeout: number = WebSocketOutbox.defaultCloseTimeout,
+    topics: WebSocketTopics = new WebSocketTopics(),
   ) {
     const transport = new WebSocketTransport(socket)
     super(transport, options)
 
     this.socket = socket
     this.pooled = pooled
+    this.subscribed = new Set<string>()
+    this.topics = topics
     this.spare = null
     this.blocked = false
     this.gone = Promise.withResolvers<undefined>()
@@ -186,6 +201,14 @@ export class WebSocketChannel extends Channel {
   }
 
   /**
+   * Tells the outbox whether Bun is inside this socket's message callback
+   * @param value true on the way in, false on the way out
+   */
+  public set receiving(value: boolean) {
+    this.outbox.receiving = value
+  }
+
+  /**
    * Sends now, or queues in order if Bun is backed up, the writer calls this
    * @param message what to send
    */
@@ -270,6 +293,7 @@ export class WebSocketChannel extends Channel {
   public override handleClose(): Promise<void> {
     this.outbox.disarm()
     this.gone.resolve(undefined)
+    if (this.blocked) this.unpark()
 
     return super.handleClose()
   }
@@ -279,7 +303,11 @@ export class WebSocketChannel extends Channel {
    * @param topic the topic
    */
   public subscribe(topic: string): boolean {
-    return this.socket.subscribe(topic)
+    this.subscribed.add(topic)
+    if (!this.blocked) return this.socket.subscribe(topic)
+
+    this.topics.park(topic, this)
+    return true
   }
 
   /**
@@ -287,7 +315,11 @@ export class WebSocketChannel extends Channel {
    * @param topic the topic
    */
   public unsubscribe(topic: string): boolean {
-    return this.socket.unsubscribe(topic)
+    this.subscribed.delete(topic)
+    if (!this.blocked) return this.socket.unsubscribe(topic)
+
+    this.topics.unpark(topic, this)
+    return true
   }
 
   /**
@@ -295,7 +327,7 @@ export class WebSocketChannel extends Channel {
    * @param topic the topic
    */
   public isSubscribed(topic: string): boolean {
-    return this.socket.isSubscribed(topic)
+    return this.subscribed.has(topic)
   }
 
   /**
@@ -307,10 +339,33 @@ export class WebSocketChannel extends Channel {
     topic: string,
     content: ByteBuf | Uint8Array | string,
   ): number {
-    return this.socket.publish(
-      topic,
-      content instanceof ByteBuf ? content.toUint8Array() : content,
-    )
+    const message =
+      content instanceof ByteBuf ? content.toUint8Array() : content
+    WebSocketOutbox.release()
+    this.topics.deliver(topic, message, this)
+
+    return this.socket.publish(topic, message)
+  }
+
+  /**
+   * Moves this channel's topics off Bun
+   */
+  private park(): void {
+    for (const topic of this.subscribed) {
+      this.socket.unsubscribe(topic)
+      this.topics.park(topic, this)
+    }
+  }
+
+  /**
+   * Hands this channel's topics back to Bun
+   */
+  private unpark(): void {
+    const open = this.socket.readyState === 1
+    for (const topic of this.subscribed) {
+      this.topics.unpark(topic, this)
+      if (open) this.socket.subscribe(topic)
+    }
   }
 
   /**
@@ -320,6 +375,8 @@ export class WebSocketChannel extends Channel {
   private setBlocked(blocked: boolean): void {
     if (this.blocked === blocked) return
     this.blocked = blocked
+    if (blocked) this.park()
+    else this.unpark()
 
     void this.execute((): Promise<void> =>
       this.pipeline.fireChannelWritabilityChanged(),

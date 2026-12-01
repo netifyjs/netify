@@ -1,3 +1,4 @@
+import { ByteBuf } from '../../buffer/index.ts'
 import { protect, resolved } from '../resolved/index.ts'
 import type { Transport } from '../transport/index.ts'
 import type { PacketAddress } from '../../datagram/packet/index.ts'
@@ -96,6 +97,11 @@ export class OutboundBuffer {
   public static readonly stagingLimit = 4096
 
   /**
+   * Size up to which scattered borrows are copied
+   */
+  private static readonly copyLimit = 1024
+
+  /**
    * Most packets handed to one batched send
    */
   private static readonly batchLimit = 1024
@@ -173,6 +179,46 @@ export class OutboundBuffer {
   private lentTo: number
 
   /**
+   * The newest batch somebody is waiting on, or null
+   */
+  private latest: Batch | null
+
+  /**
+   * Set while a send of this turn's datagrams is due
+   */
+  private deferred: boolean
+
+  /**
+   * True after small borrows stop lining up
+   */
+  private scattered: boolean
+
+  /**
+   * Set while a send of this turn's staged bytes is due
+   */
+  private held: boolean
+
+  /**
+   * True while a read is being handled
+   */
+  public reading: boolean
+
+  /**
+   * True while read complete runs
+   */
+  public completing: boolean
+
+  /**
+   * Sends this turn's staged bytes in one write
+   */
+  private readonly sooner: () => void
+
+  /**
+   * Sends this turn's datagrams together
+   */
+  private readonly later: () => void
+
+  /**
    * Open batch for stream writes, cleared on flush
    */
   private batch: Batch | null
@@ -238,6 +284,11 @@ export class OutboundBuffer {
 
     if (this.lent === source && this.lentTo === start) {
       this.lentTo = start + size
+    } else if (
+      size <= OutboundBuffer.copyLimit &&
+      this.absorb(source, start, size)
+    ) {
+      return true
     } else {
       this.seal()
       this.lent = source
@@ -246,6 +297,47 @@ export class OutboundBuffer {
     }
 
     this.size += size
+    this.commit()
+    return true
+  }
+
+  /**
+   * Copies a small out of line borrow, or false
+   * @param source buffer the bytes live in
+   * @param start where they begin
+   * @param size how many
+   */
+  private absorb(source: Uint8Array, start: number, size: number): boolean {
+    const lent = this.lent
+    if (lent === null) return this.scattered && this.stage(source, start, size)
+
+    const from = this.lentFrom
+    const held = this.lentTo - from
+    if (held > OutboundBuffer.copyLimit) return false
+
+    this.lent = null
+    this.size -= held
+    if (!this.stage(lent, from, held)) {
+      this.lent = lent
+      this.size += held
+      return false
+    }
+
+    this.scattered = true
+    return this.stage(source, start, size)
+  }
+
+  /**
+   * Copies bytes into staging, false if they don't fit
+   * @param source buffer the bytes live in
+   * @param start where they begin
+   * @param size how many
+   */
+  private stage(source: Uint8Array, start: number, size: number): boolean {
+    const offset = this.reserve(size)
+    if (offset < 0) return false
+
+    ByteBuf.copyBytes(source, start, this.staging, offset, size)
     this.commit()
     return true
   }
@@ -303,6 +395,19 @@ export class OutboundBuffer {
     this.lent = null
     this.lentFrom = 0
     this.lentTo = 0
+    this.latest = null
+    this.deferred = false
+    this.later = (): void => {
+      this.deferred = false
+      this.drain()
+    }
+    this.held = false
+    this.scattered = false
+    this.reading = false
+    this.completing = false
+    this.sooner = (): void => {
+      this.settle()
+    }
     this.batch = null
     this.closed = false
     this.draining = false
@@ -360,6 +465,7 @@ export class OutboundBuffer {
 
     const batch = this.join()
     batch.remaining += 1
+    this.latest = batch
     this.unflushed.push({ bytes, recipient, batch })
     this.resize(bytes.length)
     return batch.result.promise
@@ -369,6 +475,50 @@ export class OutboundBuffer {
    * Hands everything queued so far to the socket
    */
   public flush(): Promise<void> {
+    const last = this.latest
+    if (!this.hold()) return this.send()
+
+    if (last === null || last.remaining === 0) return resolved
+    return last.result.promise
+  }
+
+  /**
+   * Sends anything held for the end of this turn
+   */
+  public settle(): void {
+    if (!this.held) return
+    this.held = false
+
+    void this.send()
+  }
+
+  /**
+   * Schedules one write of this turn's bytes, true if they can wait
+   */
+  private hold(): boolean {
+    if (this.completing || this.closed || this.draining) return false
+    if (this.transport.datagram) return false
+    if (this.lent !== null) {
+      if (!this.reading) return false
+    } else if (
+      this.stagedTo === this.stagedFrom &&
+      this.unflushed.length === 0
+    ) {
+      return false
+    }
+
+    if (this.held) return true
+    this.held = true
+
+    if (!this.reading) queueMicrotask(this.sooner)
+    return true
+  }
+
+  /**
+   * Hands everything queued so far to the socket right now
+   */
+  private send(): Promise<void> {
+    this.scattered = false
     if (this.flushLent()) return resolved
     if (this.flushStaged()) return resolved
 
@@ -384,8 +534,13 @@ export class OutboundBuffer {
 
     this.batch = null
 
-    const last = this.lastWaited()
-    this.drain()
+    const last = this.latest
+    if (!this.transport.datagram) this.drain()
+    else if (!this.deferred) {
+      this.deferred = true
+      queueMicrotask(this.later)
+    }
+
     if (last === null || last.remaining === 0) return resolved
     return last.result.promise
   }
@@ -480,6 +635,7 @@ export class OutboundBuffer {
     this.closed = true
     this.stagedFrom = this.stagedTo
     this.lent = null
+    this.latest = null
 
     const batches = new Set<Batch>()
     for (const entry of this.flushed) batches.add(entry.batch)
@@ -661,18 +817,6 @@ export class OutboundBuffer {
       else entry.batch.result.reject(error)
       return null
     }
-  }
-
-  /**
-   * Batches settle in order, so the last real one tells us when the flush is done
-   */
-  private lastWaited(): Batch | null {
-    for (let index = this.flushed.length - 1; index >= 0; index--) {
-      const batch = this.flushed[index]?.batch
-      if (batch !== undefined && batch !== OutboundBuffer.voided) return batch
-    }
-
-    return null
   }
 
   /**

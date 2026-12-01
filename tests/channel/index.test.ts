@@ -105,9 +105,68 @@ describe('Channel', (): void => {
     const reserved = staging.written()
     eager.stagingBuffer.fill(7, offset, offset + 6)
     eager.commitStaged()
+    await Bun.sleep(0)
 
     expect<number[]>(reserved).toEqual([])
     expect<number[]>(staging.written()).toEqual([7, 7, 7, 7, 7, 7])
+  })
+
+  test('sends a turn of flushes in one write', async (): Promise<void> => {
+    const transport = new RangeTransport()
+    const channel = createChannel(transport)
+    channel.pipeline.addLast<InboundHandler>('echo', {
+      /**
+       * Flushes every byte back on its own
+       * @param context used to reply
+       * @param message bytes that came in
+       */
+      channelRead: (context: HandlerContext, message: unknown): void => {
+        if (!(message instanceof ByteBuf)) return
+
+        while (message.isReadable()) {
+          context.writeAndFlushSync(Uint8Array.of(message.readUint8()))
+        }
+      },
+    })
+    await channel.activate()
+
+    for (const byte of [1, 2, 3]) channel.writeAndFlushSync(Uint8Array.of(byte))
+    const held = [...transport.ranges]
+    await Bun.sleep(0)
+    const turn = [...transport.ranges]
+    void channel.handleData(Uint8Array.of(4, 5))
+    const read = [...transport.ranges]
+    channel.writeAndFlushSync(Uint8Array.of(6))
+    await channel.close()
+
+    expect<number[]>(held).toEqual([])
+    expect<number[]>(turn).toEqual([3])
+    expect<number[]>(read).toEqual([3, 2])
+    expect<number[]>(transport.written()).toEqual([1, 2, 3, 4, 5, 6])
+
+    const lending = new RangeTransport()
+    const relay = createChannel(lending)
+    relay.pipeline.addLast<InboundHandler>('relay', {
+      /**
+       * Echoes each byte back separately
+       * @param context used to reply
+       * @param message bytes that came in
+       */
+      channelRead: (context: HandlerContext, message: unknown): void => {
+        if (!(message instanceof ByteBuf)) return
+
+        while (message.isReadable()) {
+          context.channel.writeAndFlushEncodedSync(
+            ByteBuf.wrap(Uint8Array.of(message.readUint8())),
+          )
+        }
+      },
+    })
+    await relay.activate()
+    void relay.handleData(Uint8Array.of(1, 2, 3, 4))
+
+    expect<number[]>(lending.ranges).toEqual([4])
+    expect<number[]>(lending.written()).toEqual([1, 2, 3, 4])
   })
 
   test('finishes partial writes after a drain', async (): Promise<void> => {

@@ -97,6 +97,7 @@ describe('ChannelGroup', (): void => {
 
     const result = await group.broadcast(ByteBuf.fromString('tick'))
     const sent = group.broadcastSync(ByteBuf.fromString('tock'))
+    await Bun.sleep(0)
 
     expect<number>(result.succeeded.length).toBe(2)
     expect<number>(sent).toBe(2)

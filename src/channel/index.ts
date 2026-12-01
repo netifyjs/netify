@@ -208,8 +208,16 @@ export class Channel {
     this.readOnly = (message: unknown): Promise<void> =>
       this.pipeline.fireChannelRead(message)
     this.completing = false
-    this.fireReadComplete = (): Promise<void> =>
-      this.pipeline.fireChannelReadComplete()
+    this.fireReadComplete = (): Promise<void> => {
+      const outbound = this.outbound
+      outbound.completing = true
+      try {
+        return this.pipeline.fireChannelReadComplete()
+      } finally {
+        outbound.completing = false
+        outbound.settle()
+      }
+    }
     this.completeRead = (): void => {
       this.completing = false
       if (this.finished) return
@@ -583,12 +591,21 @@ export class Channel {
    * @param message bytes or a packet from the transport
    */
   private read(message: unknown): Promise<void> {
-    const reading = this.pipeline.fireChannelRead(message)
+    const outbound = this.outbound
+    let reading: Promise<void>
+    outbound.reading = true
+    try {
+      reading = this.pipeline.fireChannelRead(message)
+    } finally {
+      outbound.reading = false
+    }
 
-    if (reading === resolved) return this.pipeline.fireChannelReadComplete()
-    return reading.then((): Promise<void> =>
-      this.pipeline.fireChannelReadComplete(),
-    )
+    if (reading !== resolved) {
+      outbound.settle()
+      return reading.then(this.fireReadComplete)
+    }
+
+    return this.fireReadComplete()
   }
 
   /**
@@ -649,6 +666,9 @@ export class Channel {
    * What close turns into at the head, resolves without waiting for closed
    */
   private shutdown(): Promise<void> {
+    if (this.transport.datagram) this.outbound.drain()
+    else this.outbound.settle()
+
     if (!this.finished) this.transport.end()
 
     void this.finish()

@@ -393,6 +393,63 @@ describe('WebSocketBootstrap', (): void => {
     ])
   })
 
+  test('keeps publishes in order for a backed up socket', async (): Promise<void> => {
+    const server = await start(new RoomHandler(), { backpressureLimit: 1024 })
+    const { received } = await connect(server.port)
+    await until((): boolean => server.subscriberCount('room') === 1)
+    const [channel] = [...server.channels]
+    if (channel === undefined) throw new Error('No channel')
+
+    for (const index of range(50)) channel.writeSync(numbered(index, 65536))
+    server.publish('room', numbered(100, 1))
+    const writable = channel.isWritable
+    const subscribers = server.subscriberCount('room')
+    channel.writeSync(numbered(101, 1))
+    server.publish('room', numbered(102, 1))
+    await until((): boolean => received.length === 53)
+    server.publish('room', numbered(103, 1))
+    await until((): boolean => received.length === 54)
+
+    expect<boolean>(writable).toBe(false)
+    expect<number>(subscribers).toBe(1)
+    expect<boolean>(channel.isSubscribed('room')).toBe(true)
+    expect<number[]>(firstBytes(received)).toEqual([
+      ...range(50),
+      100,
+      101,
+      102,
+      103,
+    ])
+  })
+
+  test('sends a turn of writes together, in order and copied', async (): Promise<void> => {
+    const server = await start(new RoomHandler())
+    const { received } = await connect(server.port)
+    await until((): boolean => server.channels.size === 1)
+    const [channel] = [...server.channels]
+    if (channel === undefined) throw new Error('No channel')
+    const scratch = new Uint8Array(4)
+
+    for (const index of range(20)) {
+      scratch[0] = index
+      channel.writeSync(scratch)
+    }
+
+    const held = channel.pendingBytes
+    await until((): boolean => received.length === 20)
+
+    expect<number>(held).toBe(80)
+    expect<number[]>(firstBytes(received)).toEqual(range(20))
+    expect<number>(channel.pendingBytes).toBe(0)
+
+    channel.writeSync(Uint8Array.of(20))
+    server.publish('room', Uint8Array.of(21))
+    channel.writeSync(Uint8Array.of(22))
+    await until((): boolean => received.length === 23)
+
+    expect<number[]>(firstBytes(received).slice(20)).toEqual([20, 21, 22])
+  })
+
   test('sends what is queued before closing and cuts a stalled socket', async (): Promise<void> => {
     const server = await start(new RoomHandler())
     const { socket, received } = await connect(server.port)

@@ -1,5 +1,3 @@
-export { FlushConsolidationHandler } from './flush/index.ts'
-export type { FlushConsolidationOptions } from './flush/index.ts'
 export { IdleStateEvent, IdleStateHandler } from './idle/index.ts'
 export type { IdleOptions, IdleState } from './idle/index.ts'
 export { LoggingHandler } from './logging/index.ts'

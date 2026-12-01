@@ -76,6 +76,16 @@ export class WebSocketOutbox {
   public static readonly defaultCloseTimeout: number = 10_000
 
   /**
+   * Outboxes with sends held for the end of this turn
+   */
+  private static waiting: WebSocketOutbox[] = []
+
+  /**
+   * Set while a release is due at the end of this turn
+   */
+  private static booked = false
+
+  /**
    * The native socket
    */
   private readonly socket: ServerWebSocket<WebSocketState>
@@ -131,6 +141,21 @@ export class WebSocketOutbox {
   private timer: Timer | null
 
   /**
+   * True while Bun is inside this socket's message callback
+   */
+  public receiving: boolean
+
+  /**
+   * Set while a send of the queue is due at the end of this turn
+   */
+  private scheduled: boolean
+
+  /**
+   * Sends the queue inside a cork
+   */
+  private readonly sender: () => void
+
+  /**
    * Starts empty
    * @param socket the native socket
    * @param limit most bytes allowed to wait
@@ -154,6 +179,46 @@ export class WebSocketOutbox {
     this.closing = false
     this.closeTimeout = closeTimeout
     this.timer = null
+    this.receiving = false
+    this.scheduled = false
+    this.sender = (): void => {
+      this.sendQueued()
+    }
+  }
+
+  /**
+   * Sends everything held this turn, one corked batch per socket
+   */
+  public static release(): void {
+    const waiting = WebSocketOutbox.waiting
+    if (waiting.length === 0) return
+    WebSocketOutbox.waiting = []
+
+    let index = 0
+    try {
+      while (index < waiting.length) {
+        const outbox = waiting[index]
+        index += 1
+        if (outbox === undefined) continue
+        outbox.scheduled = false
+        outbox.flush()
+      }
+    } finally {
+      for (; index < waiting.length; index++) {
+        const outbox = waiting[index]
+        if (outbox === undefined) continue
+        outbox.scheduled = false
+        outbox.schedule()
+      }
+    }
+  }
+
+  /**
+   * Runs the release due at the end of this turn
+   */
+  private static readonly later = (): void => {
+    WebSocketOutbox.booked = false
+    WebSocketOutbox.release()
   }
 
   /**
@@ -176,8 +241,8 @@ export class WebSocketOutbox {
    */
   public sendBinary(bytes: Uint8Array): SendResult {
     if (this.closing || this.socket.readyState !== 1) return 'closed'
-    if (this.backed || this.head < this.queue.length) {
-      return this.enqueue({ kind: 'binary', bytes })
+    if (!this.receiving || this.backed || this.head < this.queue.length) {
+      return this.hold({ kind: 'binary', bytes: bytes.slice() })
     }
 
     const status = this.socket.sendBinary(bytes)
@@ -188,7 +253,9 @@ export class WebSocketOutbox {
 
     this.backUp()
     if (status < 0) this.written += bytes.length
-    return status < 0 ? 'sent' : this.enqueue({ kind: 'binary', bytes })
+    return status < 0
+      ? 'sent'
+      : this.enqueue({ kind: 'binary', bytes: bytes.slice() })
   }
 
   /**
@@ -197,10 +264,12 @@ export class WebSocketOutbox {
    */
   public send(message: OutgoingMessage): SendResult {
     if (this.closing || this.socket.readyState !== 1) return 'closed'
-    if (message.kind === 'close')
+    if (message.kind === 'close') {
       return this.close(message.code, message.reason)
-    if (this.backed || this.head < this.queue.length) {
-      return this.enqueue(message)
+    }
+
+    if (!this.receiving || this.backed || this.head < this.queue.length) {
+      return this.hold(message)
     }
 
     const status = this.attempt(message)
@@ -212,6 +281,16 @@ export class WebSocketOutbox {
 
     this.backUp()
     return this.enqueue(message)
+  }
+
+  /**
+   * Sends what's queued in one corked batch, unless Bun is pushing back
+   */
+  private flush(): void {
+    if (this.backed || this.head >= this.queue.length) return
+    if (this.socket.readyState !== 1) return
+
+    this.socket.cork(this.sender)
   }
 
   /**
@@ -230,6 +309,7 @@ export class WebSocketOutbox {
         this.socket.terminate()
       }, this.closeTimeout)
       this.timer.unref()
+      this.schedule()
       return 'queued'
     }
 
@@ -252,21 +332,27 @@ export class WebSocketOutbox {
    */
   public drain(): void {
     this.backed = false
+    this.sendQueued()
+  }
 
+  /**
+   * Drains the queue while Bun takes more
+   */
+  private sendQueued(): void {
     const queue = this.queue
     while (this.head < queue.length) {
       const message = queue[this.head]
       if (message === undefined) break
       const status = this.attempt(message)
       if (status === 'refused') {
-        this.backed = true
+        this.backUp()
         return
       }
 
       this.head += 1
       this.queuedBytes -= WebSocketOutbox.sizeOf(message)
       if (status === 'taken') {
-        this.backed = true
+        this.backUp()
         return
       }
     }
@@ -275,6 +361,30 @@ export class WebSocketOutbox {
     this.head = 0
     this.queuedBytes = 0
     this.events.cleared()
+  }
+
+  /**
+   * Queues a message to go out with the rest of this turn's sends
+   * @param message what to send
+   */
+  private hold(message: OutgoingMessage): SendResult {
+    const result = this.enqueue(message)
+    if (result === 'queued') this.schedule()
+
+    return result
+  }
+
+  /**
+   * Schedules one send of the queue for the end of this turn
+   */
+  private schedule(): void {
+    if (this.scheduled || this.backed) return
+    this.scheduled = true
+    WebSocketOutbox.waiting.push(this)
+
+    if (WebSocketOutbox.booked) return
+    WebSocketOutbox.booked = true
+    queueMicrotask(WebSocketOutbox.later)
   }
 
   /**

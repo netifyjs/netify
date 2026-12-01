@@ -83,7 +83,6 @@ export type {
 } from './codec/index.ts'
 export {
   ChannelTrafficShapingHandler,
-  FlushConsolidationHandler,
   GlobalTrafficShapingHandler,
   IdleStateEvent,
   IdleStateHandler,
@@ -97,7 +96,6 @@ export {
   WriteTimeoutHandler,
 } from './handler/index.ts'
 export type {
-  FlushConsolidationOptions,
   IdleOptions,
   IdleState,
   MetricsOptions,

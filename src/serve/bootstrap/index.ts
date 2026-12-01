@@ -16,6 +16,8 @@ import { WebSocketHandshakeComplete } from '../../codec/websocket/handshake/inde
 import { ConsoleLogger } from '../../logger/index.ts'
 import { WebSocketChannel } from '../channel/index.ts'
 import { UpgradeGate, type UpgradeHandler } from '../gate/index.ts'
+import { WebSocketOutbox } from '../outbox/index.ts'
+import { WebSocketTopics } from '../topics/index.ts'
 import type { WebSocketState } from '../transport/index.ts'
 import { WebSocketFrameWriter } from '../writer/index.ts'
 
@@ -117,7 +119,7 @@ export class WebSocketServer {
   /**
    * The Bun server underneath
    */
-  public readonly server: Server<WebSocketState>
+  private readonly server: Server<WebSocketState>
 
   /**
    * Every open channel
@@ -125,16 +127,24 @@ export class WebSocketServer {
   private readonly children: Set<WebSocketChannel>
 
   /**
+   * Looks after topics for backed up channels
+   */
+  private readonly topics: WebSocketTopics
+
+  /**
    * Wraps the Bun server
    * @param server the Bun server
    * @param children shared with the bootstrap
+   * @param topics shared with every channel
    */
   public constructor(
     server: Server<WebSocketState>,
     children: Set<WebSocketChannel>,
+    topics: WebSocketTopics,
   ) {
     this.server = server
     this.children = children
+    this.topics = topics
   }
 
   /**
@@ -167,10 +177,12 @@ export class WebSocketServer {
     topic: string,
     content: ByteBuf | Uint8Array | string,
   ): number {
-    return this.server.publish(
-      topic,
-      content instanceof ByteBuf ? content.toUint8Array() : content,
-    )
+    const message =
+      content instanceof ByteBuf ? content.toUint8Array() : content
+    WebSocketOutbox.release()
+    this.topics.deliver(topic, message, null)
+
+    return this.server.publish(topic, message)
   }
 
   /**
@@ -178,7 +190,7 @@ export class WebSocketServer {
    * @param topic the topic
    */
   public subscriberCount(topic: string): number {
-    return this.server.subscriberCount(topic)
+    return this.server.subscriberCount(topic) + this.topics.count(topic)
   }
 
   /**
@@ -336,14 +348,15 @@ export class WebSocketBootstrap {
     }
 
     const children = new Set<WebSocketChannel>()
+    const topics = new WebSocketTopics()
     let server: Server<WebSocketState>
     try {
-      server = this.serve(address, initializer, children)
+      server = this.serve(address, initializer, children, topics)
     } catch (cause) {
       return Promise.reject(new Error('Bind failed', { cause }))
     }
 
-    return Promise.resolve(new WebSocketServer(server, children))
+    return Promise.resolve(new WebSocketServer(server, children, topics))
   }
 
   /**
@@ -351,11 +364,13 @@ export class WebSocketBootstrap {
    * @param address host and port
    * @param initializer builds each pipeline
    * @param children open channels
+   * @param topics shared with every channel
    */
   private serve(
     address: WebSocketBindOptions,
     initializer: ChannelInitializer<WebSocketChannel>,
     children: Set<WebSocketChannel>,
+    topics: WebSocketTopics,
   ): Server<WebSocketState> {
     const settings = this.serverSettings
     const childSettings = this.childSettings
@@ -446,6 +461,7 @@ export class WebSocketBootstrap {
             childSettings,
             pooled,
             settings.closeTimeout,
+            topics,
           )
           socket.data.channel = channel
           children.add(channel)
@@ -485,13 +501,19 @@ export class WebSocketBootstrap {
         ): void => {
           const channel = socket.data.channel
           if (channel === null) return
-          if (typeof message === 'string') {
-            void channel.handleMessage(
-              new TextWebSocketFrame(message),
-              Buffer.byteLength(message),
-            )
-          } else {
-            channel.handleBinary(message)
+
+          channel.receiving = true
+          try {
+            if (typeof message === 'string') {
+              void channel.handleMessage(
+                new TextWebSocketFrame(message),
+                Buffer.byteLength(message),
+              )
+            } else {
+              channel.handleBinary(message)
+            }
+          } finally {
+            channel.receiving = false
           }
         },
         /**
