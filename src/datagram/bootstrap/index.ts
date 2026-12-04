@@ -1,14 +1,17 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import type { ChannelOptions } from '../../channel/index.ts'
+import { ConsoleLogger } from '../../logger/index.ts'
 import type { ChannelHandler } from '../../channel/handler/index.ts'
 import {
   ChannelInitializer,
   type ChannelSetup,
 } from '../../channel/initializer/index.ts'
+import { SocketBuffers, type SocketBufferKind } from '../buffers/index.ts'
 import { DatagramChannel } from '../channel/index.ts'
 import { DatagramPacket } from '../packet/index.ts'
 import { DatagramTransport, type UdpHandle } from '../transport/index.ts'
 import type { udp } from 'bun'
+import { isIPv6 } from 'node:net'
 
 /**
  * Local side of a UDP socket, both parts optional
@@ -23,6 +26,16 @@ export type DatagramBindOptions = {
    * Leave out or use 0 to let the OS pick
    */
   readonly port?: number
+
+  /**
+   * Bytes of datagrams the kernel holds for the socket, the system's default if left out
+   */
+  readonly receiveBufferSize?: number
+
+  /**
+   * Bytes of datagrams the kernel holds on the way out, the system's default if left out
+   */
+  readonly sendBufferSize?: number
 }
 
 /**
@@ -59,6 +72,11 @@ export class DatagramBootstrap {
    * Every IPv4 interface
    */
   public static readonly defaultHostname: string = '0.0.0.0'
+
+  /**
+   * Every IPv6 interface
+   */
+  public static readonly defaultHostname6: string = '::'
 
   /**
    * Null until handler is called, bind and connect refuse to run without it
@@ -144,6 +162,8 @@ export class DatagramBootstrap {
       throw new Error('Bind failed', { cause })
     }
 
+    this.tune(socket, options)
+
     return this.open({ kind: 'bound', socket }, binding, initializer)
   }
 
@@ -161,9 +181,9 @@ export class DatagramBootstrap {
     try {
       socket = await Bun.udpSocket<'uint8array'>({
         /**
-         * Falls back to every interface
+         * Falls back to every interface of the peer's family
          */
-        hostname: options.hostname ?? DatagramBootstrap.defaultHostname,
+        hostname: DatagramBootstrap.localFor(options),
         /**
          * Zero means any free port
          */
@@ -185,7 +205,61 @@ export class DatagramBootstrap {
       throw new Error('Connection failed', { cause })
     }
 
+    this.tune(socket, options)
+
     return this.open({ kind: 'connected', socket }, binding, initializer)
+  }
+
+  /**
+   * Sizes the socket's kernel buffers as the options ask
+   * @param socket what Bun just opened
+   * @param options local address and buffer sizes
+   */
+  private tune(socket: object, options: DatagramBindOptions): void {
+    this.resize(socket, 'receive', options.receiveBufferSize)
+    this.resize(socket, 'send', options.sendBufferSize)
+  }
+
+  /**
+   * Sizes one kernel buffer and warns if the system gave less
+   * @param socket what Bun just opened
+   * @param kind which buffer
+   * @param size bytes to ask for, or undefined
+   */
+  private resize(
+    socket: object,
+    kind: SocketBufferKind,
+    size: number | undefined,
+  ): void {
+    if (size === undefined) return
+
+    const logger = this.settings.logger ?? new ConsoleLogger()
+    try {
+      if (!('fd' in socket) || typeof socket.fd !== 'number') {
+        throw new Error('Socket has no descriptor')
+      }
+
+      const granted = SocketBuffers.of(socket.fd).resize(kind, size)
+      if (granted >= size) return
+      logger.warn(
+        { kind, asked: size, granted },
+        'Socket buffer is smaller than asked',
+      )
+    } catch (err) {
+      logger.warn({ err, kind }, 'Socket buffer was not set')
+    }
+  }
+
+  /**
+   * Local interface a connected socket binds
+   * @param options local address plus the peer to talk to
+   */
+  private static localFor(options: DatagramConnectOptions): string {
+    if (options.hostname !== undefined) return options.hostname
+
+    return isIPv6(options.remoteHostname)
+      ? DatagramBootstrap.defaultHostname6
+      : DatagramBootstrap.defaultHostname
   }
 
   /**

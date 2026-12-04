@@ -85,7 +85,7 @@ describe('LinkCipher', (): void => {
       Buffer.from(sealed ?? new Uint8Array()).includes('forest gate'),
     ).toBe(false)
     expect<string>(
-      JSON.stringify(deserialize(opened ?? new Uint8Array())),
+      JSON.stringify(deserialize((opened ?? new Uint8Array(1)).subarray(1))),
     ).toContain('meet at the forest gate')
     await link.close()
     listener.stop(true)

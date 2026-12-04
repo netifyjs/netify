@@ -117,6 +117,16 @@ export class WorkerGroup {
   private readonly count: number
 
   /**
+   * Random name the threads' shard links share
+   */
+  private readonly name: string
+
+  /**
+   * Random secret for the shard links
+   */
+  private readonly secret: string
+
+  /**
    * Hears about dead threads
    */
   private readonly logger: Logger
@@ -166,6 +176,8 @@ export class WorkerGroup {
 
     this.options = options
     this.count = options.workers ?? navigator.hardwareConcurrency
+    this.name = crypto.randomUUID().slice(0, 8)
+    this.secret = crypto.randomUUID() + crypto.randomUUID()
     this.logger = options.logger ?? new ConsoleLogger()
     this.threads = Array.from({ length: this.count }, (): null => null)
     this.births = Array.from({ length: this.count }, (): number => 0)
@@ -309,13 +321,15 @@ export class WorkerGroup {
 
     const thread = new Worker(this.options.script, {
       /**
-       * Our env plus the thread's id and the group size
+       * Our env plus the thread's id, the group size and its name
        */
       env: {
         ...inherited,
         ...this.options.env,
         [Cluster.workerVariable]: String(index),
         [Cluster.countVariable]: String(this.count),
+        [Cluster.clusterVariable]: this.name,
+        [Cluster.secretVariable]: this.secret,
       },
       /**
        * Appended to Bun.argv inside the thread

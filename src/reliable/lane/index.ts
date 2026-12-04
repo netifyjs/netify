@@ -140,6 +140,11 @@ type Group = {
  */
 export class Lane {
   /**
+   * Slots a ring starts with
+   */
+  private static readonly startSize: number = 16
+
+  /**
    * Delivery guarantee
    */
   public readonly delivery: Delivery
@@ -157,12 +162,7 @@ export class Lane {
   /**
    * Unacked messages in a ring by id
    */
-  private readonly inFlight: (Outgoing | undefined)[]
-
-  /**
-   * Masks an id down to its inFlight slot
-   */
-  private readonly mask: number
+  private inFlight: (Outgoing | undefined)[]
 
   /**
    * Slots of inFlight in use
@@ -187,7 +187,7 @@ export class Lane {
   /**
    * Ordered lanes, early arrivals in a ring by id
    */
-  private readonly held: (Piece | undefined)[]
+  private held: (Piece | undefined)[]
 
   /**
    * Ordered lanes, held run from nextDeliver
@@ -195,9 +195,9 @@ export class Lane {
   private ready: number
 
   /**
-   * Unordered lanes, arrivals from floor on
+   * Unordered lanes, arrivals from floor on in a ring by id
    */
-  private readonly seen: Uint8Array
+  private seen: Uint8Array
 
   /**
    * Unordered lanes, oldest id that hasn't arrived
@@ -265,20 +265,21 @@ export class Lane {
       options.delivery === 'reliable-ordered' ||
       options.delivery === 'reliable-unordered'
     this.queue = []
-    this.mask = Lane.ringSize(this.reliable ? limits.window : 1) - 1
+    const size = this.reliable ? Math.min(Lane.startSize, limits.window) : 1
+
     this.flightCount = 0
-    this.inFlight = new Array<Outgoing | undefined>(this.mask + 1).fill(
+    this.inFlight = new Array<Outgoing | undefined>(Lane.ringSize(size)).fill(
       undefined,
     )
     this.queuedBytes = 0
     this.nextId = 0
     this.nextDeliver = 0
     this.held = new Array<Piece | undefined>(
-      options.delivery === 'reliable-ordered' ? this.mask + 1 : 0,
+      options.delivery === 'reliable-ordered' ? Lane.ringSize(size) : 0,
     ).fill(undefined)
     this.ready = 0
     this.seen = new Uint8Array(
-      options.delivery === 'reliable-unordered' ? 65536 : 0,
+      options.delivery === 'reliable-unordered' ? Lane.ringSize(size) : 0,
     )
     this.floor = 0
     this.groups = new Map<number, Group>()
@@ -302,6 +303,28 @@ export class Lane {
     while (size < window) size *= 2
 
     return size
+  }
+
+  /**
+   * Copy of a ring with room for an entry further ahead
+   * @param ring the ring that ran out
+   * @param base id its oldest entry can have
+   * @param ahead how far past base the new entry sits
+   */
+  private static widen<T>(
+    ring: readonly (T | undefined)[],
+    base: number,
+    ahead: number,
+  ): (T | undefined)[] {
+    const wider = new Array<T | undefined>(Lane.ringSize(ahead + 1)).fill(
+      undefined,
+    )
+    for (let offset = 0; offset < ring.length; offset++) {
+      const id = (base + offset) & 0xffff
+      wider[id & (wider.length - 1)] = ring[id & (ring.length - 1)]
+    }
+
+    return wider
   }
 
   /**
@@ -330,7 +353,9 @@ export class Lane {
    * @param id lane id
    */
   public flying(id: number): Outgoing | undefined {
-    return this.inFlight[id & this.mask]
+    const message = this.inFlight[id & (this.inFlight.length - 1)]
+
+    return message?.id === id ? message : undefined
   }
 
   /**
@@ -356,7 +381,12 @@ export class Lane {
       this.origin = (message.id - message.index) & 0xffff
     }
 
-    this.inFlight[message.id & this.mask] = message
+    const ahead = (message.id - this.oldest) & 0xffff
+    if (ahead >= this.inFlight.length) {
+      this.inFlight = Lane.widen<Outgoing>(this.inFlight, this.oldest, ahead)
+    }
+
+    this.inFlight[message.id & (this.inFlight.length - 1)] = message
     this.flightCount += 1
     this.launched = (message.id + 1) & 0xffff
   }
@@ -394,7 +424,8 @@ export class Lane {
     if (message.acked) return false
     message.acked = true
 
-    this.inFlight[message.id & this.mask] = undefined
+    const mask = this.inFlight.length - 1
+    this.inFlight[message.id & mask] = undefined
     this.flightCount -= 1
     this.queuedBytes -= message.payload.length
     if (message.id !== this.oldest) return true
@@ -402,7 +433,7 @@ export class Lane {
     let head: Outgoing | undefined
     while (this.oldest !== this.launched && head === undefined) {
       this.oldest = (this.oldest + 1) & 0xffff
-      head = this.inFlight[this.oldest & this.mask]
+      head = this.inFlight[this.oldest & mask]
     }
 
     this.origin = (this.oldest - (head?.index ?? 0)) & 0xffff
@@ -468,8 +499,10 @@ export class Lane {
     deliver: Deliver,
   ): boolean {
     const ahead = (id - this.floor) & 0xffff
-    if (ahead >= 0x8000 || this.seen[id] === 1) return true
+    if (ahead >= 0x8000) return true
     if (ahead >= this.window) return false
+    if (ahead >= this.seen.length) this.widenSeen(ahead)
+    else if (this.seen[id & (this.seen.length - 1)] === 1) return true
 
     if (count === 1) {
       this.mark(id)
@@ -535,15 +568,31 @@ export class Lane {
    */
   private mark(id: number): void {
     const seen = this.seen
-    seen[id] = 1
+    const mask = seen.length - 1
+    seen[id & mask] = 1
 
     let floor = this.floor
-    while (seen[floor] === 1) {
-      seen[floor] = 0
+    while (seen[floor & mask] === 1) {
+      seen[floor & mask] = 0
       floor = (floor + 1) & 0xffff
     }
 
     this.floor = floor
+  }
+
+  /**
+   * Makes room in seen for an arrival further ahead
+   * @param ahead how far past floor it sits
+   */
+  private widenSeen(ahead: number): void {
+    const seen = this.seen
+    const wider = new Uint8Array(Lane.ringSize(ahead + 1))
+    for (let offset = 0; offset < seen.length; offset++) {
+      const id = (this.floor + offset) & 0xffff
+      wider[id & (wider.length - 1)] = seen[id & (seen.length - 1)] ?? 0
+    }
+
+    this.seen = wider
   }
 
   /**
@@ -564,13 +613,18 @@ export class Lane {
     const ahead = (id - this.nextDeliver) & 0xffff
     if (ahead >= 0x8000) return true
     if (ahead >= this.window) return false
-    if (this.held[id & this.mask] !== undefined) return true
+    if (ahead >= this.held.length) {
+      this.held = Lane.widen<Piece>(this.held, this.nextDeliver, ahead)
+    } else if (this.held[id & (this.held.length - 1)] !== undefined) {
+      return true
+    }
 
     if (ahead === 0 && count === 1) {
       deliver(payload)
       this.nextDeliver = (this.nextDeliver + 1) & 0xffff
     } else {
-      this.held[id & this.mask] = { index, count, payload: payload.slice() }
+      const slot = id & (this.held.length - 1)
+      this.held[slot] = { index, count, payload: payload.slice() }
       if (ahead !== this.ready) return true
     }
 
@@ -584,7 +638,7 @@ export class Lane {
    */
   private release(deliver: Deliver): void {
     const held = this.held
-    const mask = this.mask
+    const mask = held.length - 1
     let ready = this.ready
     while (
       ready <= mask &&

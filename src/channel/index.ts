@@ -223,6 +223,8 @@ export class Channel {
       if (this.finished) return
 
       void this.queue.runWith(this.fireReadComplete, undefined)
+      this.outbound.bursting = false
+      this.outbound.settle()
     }
     this.queue = new EventQueue({
       /**
@@ -527,6 +529,7 @@ export class Channel {
     this.received += size
     if (!this.completing) {
       this.completing = true
+      this.outbound.bursting = true
       setImmediate(this.completeRead)
     }
 
@@ -632,9 +635,10 @@ export class Channel {
 
   /**
    * Finishes a staged write, flushing if a flush is waiting on it
+   * @param unused bytes at the end of the reservation that were not written
    */
-  public commitStaged(): void {
-    this.outbound.commit()
+  public commitStaged(unused = 0): void {
+    this.outbound.commit(unused)
     if (this.pipeline.tracker.flushCarried) {
       const flushing = this.outbound.flush()
       if (flushing !== resolved) void protect(flushing)

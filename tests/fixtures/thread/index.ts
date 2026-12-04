@@ -6,23 +6,36 @@ import {
   type HandlerContext,
 } from '../../../src/channel/index.ts'
 import { Cluster } from '../../../src/cluster/index.ts'
+import { ShardLink } from '../../../src/shard/index.ts'
 import { WorkerGroup } from '../../../src/worker/index.ts'
 
 const counter = new Int32Array(await WorkerGroup.shared())
+const link = await ShardLink.open()
+link.handle('name', (): number => link.id)
 
 /**
- * Counts each connection in shared memory and says which thread took it
+ * Counts each connection in shared memory and names its thread and neighbour
  * @class
  */
 class Greeter extends InboundHandlerAdapter {
   /**
-   * Bumps the shared counter and greets
+   * Asks the next thread for its name, then bumps the shared counter and greets
    * @param context where to write the greeting
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
+  public override async channelActive(context: HandlerContext): Promise<void> {
+    const neighbour = await link
+      .request<number>((link.id + 1) % link.count, 'name', null)
+      .catch((): null => null)
+    if (neighbour === null) {
+      await context.close()
+      return
+    }
+
     Atomics.add(counter, 0, 1)
-    return context.writeAndFlush(
-      ByteBuf.fromString(`thread ${String(Cluster.workerId)}\n`),
+    await context.writeAndFlush(
+      ByteBuf.fromString(
+        `thread ${String(Cluster.workerId)} near ${String(neighbour)}\n`,
+      ),
     )
   }
 }

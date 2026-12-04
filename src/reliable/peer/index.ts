@@ -185,9 +185,14 @@ export const Receipt = {
 export type ReceiptKind = (typeof Receipt)[keyof typeof Receipt]
 
 /**
- * Sent packets remembered for acks, a power of two
+ * Most packets remembered for acks, a power of two
  */
 const ringSize = 1024
+
+/**
+ * Sent packets a peer remembers to begin with, a power of two
+ */
+const sentStart = 64
 
 /**
  * Masks a sequence down to a ring slot
@@ -330,6 +335,11 @@ export class ReliablePeer {
   public lastReceivedAt: number
 
   /**
+   * Slot the handler will wake it in, or -1
+   */
+  public restingIn: number
+
+  /**
    * Last time anything went to it
    */
   public lastSentAt: number
@@ -385,19 +395,24 @@ export class ReliablePeer {
   private nextSequence: number
 
   /**
+   * Masks a sequence down to its sent slot
+   */
+  private sentMask: number
+
+  /**
    * Sequence held in each sent slot, or -1
    */
-  private readonly sentSequences: Int32Array
+  private sentSequences: Int32Array
 
   /**
    * When each sent slot went out
    */
-  private readonly sentTimes: Float64Array
+  private sentTimes: Float64Array
 
   /**
    * Reliable messages each sent slot carried
    */
-  private readonly sentMessages: (Outgoing[] | null)[]
+  private sentMessages: (Outgoing[] | null)[]
 
   /**
    * Sequence held in each received slot, or -1
@@ -552,12 +567,12 @@ export class ReliablePeer {
   /**
    * Round each sent slot went out in
    */
-  private readonly sentRounds: Float64Array
+  private sentRounds: Uint32Array
 
   /**
    * Bytes each sent slot was written off for, 0 if it wasn't
    */
-  private readonly lostBytes: Float64Array
+  private lostBytes: Uint16Array
 
   /**
    * Ticks about once a round trip
@@ -725,6 +740,7 @@ export class ReliablePeer {
     this.lastSentAt = Number.NEGATIVE_INFINITY
     this.failed = false
     this.closing = false
+    this.restingIn = -1
     this.data = null
     this.cipher = null
     this.options = options
@@ -733,9 +749,10 @@ export class ReliablePeer {
     this.maxFragments = Math.ceil(options.maxMessageSize / this.payloadSize)
     this.lanes = ReliablePeer.lanesOf(options, this.maxFragments)
     this.nextSequence = 0
-    this.sentSequences = new Int32Array(ringSize).fill(-1)
-    this.sentTimes = new Float64Array(ringSize)
-    this.sentMessages = new Array<Outgoing[] | null>(ringSize).fill(null)
+    this.sentMask = sentStart - 1
+    this.sentSequences = new Int32Array(sentStart).fill(-1)
+    this.sentTimes = new Float64Array(sentStart)
+    this.sentMessages = new Array<Outgoing[] | null>(sentStart).fill(null)
     this.receivedSequences = new Int32Array(ringSize).fill(-1)
     this.remoteSequence = 0
     this.receivedBits = 0
@@ -770,8 +787,8 @@ export class ReliablePeer {
     this.probedAt = -9
     this.drainUntil = 0
     this.probeAt = 0
-    this.sentRounds = new Float64Array(ringSize)
-    this.lostBytes = new Float64Array(ringSize)
+    this.sentRounds = new Uint32Array(sentStart)
+    this.lostBytes = new Uint16Array(sentStart)
     this.round = 0
     this.roundStartedAt = Number.NEGATIVE_INFINITY
     this.roundAcked = new Float64Array(4)
@@ -995,6 +1012,17 @@ export class ReliablePeer {
   }
 
   /**
+   * When a tick next has something to do for it, 0 if that's now
+   */
+  public get quietUntil(): number {
+    if (this.ackPending || this.failed || this.closing) return 0
+
+    for (const lane of this.lanes) if (lane.queue.length > 0) return 0
+
+    return Math.min(this.nextResendAt, this.lastSentAt + this.options.keepalive)
+  }
+
+  /**
    * Whether a tick has anything to do for it, checked before packing
    * @param now current time in ms
    */
@@ -1126,12 +1154,61 @@ export class ReliablePeer {
   }
 
   /**
+   * Slot a new packet is remembered in
+   * @param sequence the packet's sequence
+   * @param now current time in ms
+   */
+  private slotFor(sequence: number, now: number): number {
+    const slot = sequence & this.sentMask
+    if (this.sentMask >= ringMask || this.sentSequences[slot] === -1) {
+      return slot
+    }
+
+    if (now - (this.sentTimes[slot] ?? 0) >= maxTimeout) return slot
+
+    this.widenSent()
+    return sequence & this.sentMask
+  }
+
+  /**
+   * Doubles the rings that remember sent packets
+   */
+  private widenSent(): void {
+    const size = (this.sentMask + 1) * 2
+    const mask = size - 1
+    const sequences = new Int32Array(size).fill(-1)
+    const times = new Float64Array(size)
+    const messages = new Array<Outgoing[] | null>(size).fill(null)
+    const rounds = new Uint32Array(size)
+    const lost = new Uint16Array(size)
+
+    for (let slot = 0; slot <= this.sentMask; slot++) {
+      const sequence = this.sentSequences[slot] ?? -1
+      if (sequence < 0) continue
+
+      const at = sequence & mask
+      sequences[at] = sequence
+      times[at] = this.sentTimes[slot] ?? 0
+      messages[at] = this.sentMessages[slot] ?? null
+      rounds[at] = this.sentRounds[slot] ?? 0
+      lost[at] = this.lostBytes[slot] ?? 0
+    }
+
+    this.sentMask = mask
+    this.sentSequences = sequences
+    this.sentTimes = times
+    this.sentMessages = messages
+    this.sentRounds = rounds
+    this.lostBytes = lost
+  }
+
+  /**
    * Fast resend after three newer acks
    * @param sequence the packet's sequence
    * @param now current time in ms
    */
   private lose(sequence: number, now: number): void {
-    const slot = sequence & ringMask
+    const slot = sequence & this.sentMask
     if (this.sentSequences[slot] !== sequence) return
     if (this.lostBytes[slot] !== 0) return
 
@@ -1472,7 +1549,7 @@ export class ReliablePeer {
    * @param now current time in ms
    */
   private acknowledgePacket(sequence: number, now: number): void {
-    const slot = sequence & ringMask
+    const slot = sequence & this.sentMask
     if (this.sentSequences[slot] !== sequence) return
     this.sentSequences[slot] = -1
 
@@ -1827,7 +1904,7 @@ export class ReliablePeer {
     out.push(packet)
     this.stats.bytesSent += packet.length
 
-    const slot = sequence & ringMask
+    const slot = this.slotFor(sequence, now)
     this.sentSequences[slot] = sequence
     this.sentTimes[slot] = now
     this.sentRounds[slot] = this.round

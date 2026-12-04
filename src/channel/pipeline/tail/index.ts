@@ -13,6 +13,14 @@ export class TailHandler implements InboundHandler {
   private readonly logger: Logger
 
   /**
+   * System error codes of a connection the other end dropped
+   */
+  private static readonly resets: ReadonlySet<string> = new Set<string>([
+    'ECONNRESET',
+    'EPIPE',
+  ])
+
+  /**
    * Usually given the pipeline's own logger
    * @param logger where leftovers get reported
    */
@@ -32,11 +40,30 @@ export class TailHandler implements InboundHandler {
   }
 
   /**
-   * Warns about an error that went all the way through unhandled
-   * @param context used for the channel id in the log
+   * Whether an error is the other end dropping the connection
    * @param error whatever was thrown
    */
-  public exceptionCaught(context: HandlerContext, error: unknown): void {
+  private static reset(error: unknown): boolean {
+    if (!(error instanceof Error) || !('code' in error)) return false
+
+    return typeof error.code === 'string' && TailHandler.resets.has(error.code)
+  }
+
+  /**
+   * Closes a reset connection and warns about any other unhandled error
+   * @param context used for the channel and its id in the log
+   * @param error whatever was thrown
+   */
+  public exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): void | Promise<void> {
+    if (TailHandler.reset(error)) {
+      this.logger.debug({ channel: context.channel.id }, 'Connection was reset')
+
+      return context.close()
+    }
+
     this.logger.warn(
       { err: error, channel: context.channel.id },
       'Error was not handled',

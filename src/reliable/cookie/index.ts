@@ -16,7 +16,7 @@ export class CookieJar {
   /**
    * Used cookies remembered per stretch
    */
-  public static readonly capacity = 65_536
+  public static readonly capacity = 262_144
 
   /**
    * Random per server

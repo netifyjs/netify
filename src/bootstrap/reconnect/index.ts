@@ -92,6 +92,11 @@ type Backoff = {
  */
 export class ReconnectingClient {
   /**
+   * How long a connection has to last before earlier failures are forgotten
+   */
+  private static readonly settledAfter: number = 1000
+
+  /**
    * Already set up with handlers, we only call connect on it
    */
   private readonly bootstrap: Bootstrap
@@ -282,11 +287,12 @@ export class ReconnectingClient {
   }
 
   /**
-   * Resets the failure count, wakes waiters and arranges a retry for when it drops
+   * Wakes waiters and arranges a retry for the next drop
    * @param channel freshly connected
    */
   private connected(channel: Channel): void {
-    this.attempts = 0
+    const since = performance.now()
+
     this.current = channel
     this.events.onConnect?.(channel)
     for (const waiter of this.waiters.splice(0)) waiter.resolve(channel)
@@ -294,6 +300,10 @@ export class ReconnectingClient {
     void channel.closed.then((): void => {
       if (this.current !== channel) return
       this.current = null
+      if (performance.now() - since >= ReconnectingClient.settledAfter) {
+        this.attempts = 0
+      }
+
       this.events.onDisconnect?.(channel)
       this.retry(new Error('Connection was closed'))
     })

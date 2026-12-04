@@ -41,6 +41,8 @@ export {
   ServerChannel,
   ShutdownEvent,
   SimpleInboundHandler,
+  pending,
+  resolved,
 } from './channel/index.ts'
 export type {
   ChannelHandler,
@@ -205,6 +207,7 @@ export { Gateway, ShardLink, ShardMap } from './shard/index.ts'
 export type {
   GatewayStats,
   ShardLinkOptions,
+  ShardBytesListener,
   ShardLinkStats,
   ShardListener,
   ShardMapOptions,

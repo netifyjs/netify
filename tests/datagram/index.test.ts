@@ -9,10 +9,11 @@ import {
 import {
   DatagramBootstrap,
   DatagramPacket,
+  SocketBuffers,
   type DatagramChannel,
   type PacketAddress,
 } from '../../src/datagram/index.ts'
-import { MemoryLogger } from '../fixtures/logger/index.ts'
+import { type LogEntry, MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
 
 const hostname = '127.0.0.1'
@@ -211,5 +212,69 @@ describe('DatagramBootstrap', (): void => {
     expect<string>(error.message).toBe('Write was refused')
     expect<boolean>(client.isActive).toBe(true)
     expect<string[]>(collector.errors).toEqual(['Write was refused'])
+  })
+
+  test('connects to an IPv6 peer with no local address given', async (): Promise<void> => {
+    const heard = new PacketCollector()
+    const replies = new PacketCollector()
+    const server = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger() })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<PacketCollector>('collector', heard)
+      })
+      .bind({ hostname: '::1' })
+    channels.push(server)
+
+    const peer = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger() })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<PacketCollector>('collector', replies)
+      })
+      .connect({ remoteHostname: '::1', remotePort: server.localAddress.port })
+    channels.push(peer)
+
+    await peer.writeAndFlush(ByteBuf.fromString('hello'))
+    await heard.waitFor(1)
+
+    expect<string[]>(heard.texts()).toEqual(['hello'])
+  })
+
+  test('sizes the kernel buffers it is asked to and warns about one it cannot have', async (): Promise<void> => {
+    const logger = new MemoryLogger()
+    const channel = await new DatagramBootstrap()
+      .options({ logger })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<PacketCollector>(
+          'collector',
+          new PacketCollector(),
+        )
+      })
+      .bind({
+        hostname,
+        /**
+         * Small enough for any system to grant
+         */
+        receiveBufferSize: 65_536,
+        /**
+         * More than a system lets one socket hold
+         */
+        sendBufferSize: 2 ** 31 - 1,
+      })
+    channels.push(channel)
+
+    const raw = await Bun.udpSocket({ hostname })
+    const granted =
+      'fd' in raw && typeof raw.fd === 'number'
+        ? SocketBuffers.of(raw.fd).resize('receive', 65_536)
+        : 0
+    raw.close()
+
+    expect<number>(granted).toBe(65_536)
+    expect<unknown[]>(
+      logger.entries.map((entry: LogEntry): unknown => [
+        entry.level,
+        entry.fields['kind'],
+      ]),
+    ).toEqual([['warn', 'send']])
   })
 })

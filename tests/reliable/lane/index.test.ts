@@ -34,4 +34,44 @@ describe('Lane', (): void => {
       delivered.map((content: Uint8Array): number => content.length),
     ).toEqual([200])
   })
+
+  test('keeps order, drops repeats and tracks its flight as ids spread past its first slots', (): void => {
+    const limits = { window: 256, maxMessageSize: 250, maxHeldBytes: 100_000 }
+    const ordered = new Lane({ delivery: 'reliable-ordered' }, limits)
+    const unordered = new Lane({ delivery: 'reliable-unordered' }, limits)
+    const sender = new Lane({ delivery: 'reliable-ordered' }, limits)
+    const inOrder: number[] = []
+    const once: number[] = []
+    const ids = Array.from(
+      { length: 100 },
+      (_: unknown, id: number): number => id,
+    )
+
+    for (const id of ids.toReversed()) {
+      const payload = Uint8Array.of(id)
+      ordered.receive(id, 0, 1, payload, (content: Uint8Array): void => {
+        inOrder.push(content[0] ?? -1)
+      })
+      for (let copy = 0; copy < 2; copy++) {
+        unordered.receive(id, 0, 1, payload, (content: Uint8Array): void => {
+          once.push(content[0] ?? -1)
+        })
+      }
+    }
+
+    sender.enqueue(
+      0,
+      ids.map((id: number): Uint8Array => Uint8Array.of(id)),
+    )
+    const flight = [...sender.queue]
+    for (const message of flight) sender.launch(message)
+    const far = [sender.flying(0)?.id, sender.flying(99)?.id, sender.flights]
+    for (const message of flight.toReversed()) sender.acknowledge(message)
+
+    expect<number[]>(inOrder).toEqual(ids)
+    expect<number[]>(once).toEqual(ids.toReversed())
+    expect<(number | undefined)[]>(far).toEqual([0, 99, 100])
+    expect<number>(sender.flights).toBe(0)
+    expect<number>(sender.flightStart).toBe(sender.flightEnd)
+  })
 })

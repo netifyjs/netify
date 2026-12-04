@@ -67,6 +67,16 @@ export class PacketCipher {
   public static readonly overhead = counterSize + tagSize
 
   /**
+   * Key pair the last private key was imported from, or null
+   */
+  private static importedPair: KeyPair | null = null
+
+  /**
+   * That pair's private key, ready for another exchange
+   */
+  private static importedKey: KeyObject | null = null
+
+  /**
    * Encrypts outgoing packets
    */
   private readonly sendKey: Buffer
@@ -190,7 +200,10 @@ export class PacketCipher {
    * @param pair the raw keys
    */
   private static privateKeyOf(pair: KeyPair): KeyObject {
-    return createPrivateKey({
+    const known = PacketCipher.importedKey
+    if (known !== null && PacketCipher.importedPair === pair) return known
+
+    const key = createPrivateKey({
       key: {
         kty: 'OKP',
         crv: 'X25519',
@@ -199,6 +212,9 @@ export class PacketCipher {
       },
       format: 'jwk',
     })
+    PacketCipher.importedPair = pair
+    PacketCipher.importedKey = key
+    return key
   }
 
   /**

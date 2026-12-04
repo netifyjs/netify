@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { Cluster } from '../../src/cluster/index.ts'
 import { ShardLink, ShardMap } from '../../src/shard/index.ts'
@@ -136,6 +139,123 @@ describe('ShardLink', (): void => {
 
     expect<string>(error.message).toBe('Shard is down')
     expect<number>(performance.now() - started).toBeLessThan(1000)
+    await first.close()
+  })
+
+  test('keeps relayed bytes in order with messages and drops sends to a shard that failed a moment ago', async (): Promise<void> => {
+    const base = 27000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const first = await ShardLink.open({ id: 0, peers })
+    const second = await ShardLink.open({ id: 1, peers })
+    const heard: string[] = []
+    const lost: number[] = []
+    second
+      .on('note', (data: unknown): void => {
+        heard.push(String(data))
+      })
+      .onRelay((topic: string, bytes: Uint8Array, from: number): void => {
+        heard.push(
+          `${topic} ${new TextDecoder().decode(bytes)} ${String(from)}`,
+        )
+      })
+    first.watch((shard: number): void => {
+      lost.push(shard)
+    })
+
+    const sent = first.send(1, 'note', 'one')
+    first.relay([1], 'forest', new TextEncoder().encode('two'))
+    first.relay([1], 'forest', new Uint8Array(2000).fill(51))
+    first.send(1, 'note', 'four')
+    while (heard.length < 4) await Bun.sleep(5)
+
+    await second.close()
+    while (lost.length === 0) await Bun.sleep(5)
+    const dropped = first.send(1, 'note', 'five')
+    const reached = first.broadcast('note', 'six')
+    const refused = await caught(first.request<number>(1, 'note', null))
+
+    expect<string[]>(heard).toEqual([
+      'one',
+      'forest two 0',
+      `forest ${'3'.repeat(2000)} 0`,
+      'four',
+    ])
+    expect<number[]>(lost).toEqual([1])
+    expect<(boolean | number)[]>([sent, dropped, reached]).toEqual([
+      true,
+      false,
+      0,
+    ])
+    expect<string>(refused.message).toBe('Shard is down')
+    expect<number>(first.stats.shed).toBe(3)
+    await first.close()
+  })
+
+  test('sends raw bytes to keyed listeners in order with everything else and says so once the shard is gone', async (): Promise<void> => {
+    const base = 28000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const first = await ShardLink.open({ id: 0, peers })
+    const second = await ShardLink.open({ id: 1, peers })
+    const heard: string[] = []
+    const lost: number[] = []
+    const text = (bytes: Uint8Array): string => new TextDecoder().decode(bytes)
+    second
+      .on('note', (data: unknown): void => {
+        heard.push(String(data))
+      })
+      .onRelay((topic: string, bytes: Uint8Array): void => {
+        heard.push(`relay ${topic} ${text(bytes)}`)
+      })
+      .onBytes('up', (bytes: Uint8Array, from: number): void => {
+        heard.push(`up ${text(bytes)} ${String(from)}`)
+      })
+      .onBytes('down', (bytes: Uint8Array, from: number): void => {
+        heard.push(`down ${text(bytes)} ${String(from)}`)
+      })
+    first.watch((shard: number): void => {
+      lost.push(shard)
+    })
+
+    const sent = [
+      first.send(1, 'note', 'one'),
+      first.sendBytes(1, 'up', new TextEncoder().encode('two')),
+      first.sendBytes(1, 'down', new Uint8Array(3000).fill(51)),
+    ]
+    first.relay([1], 'up?', new TextEncoder().encode('four'))
+    first.send(1, 'note', 'five')
+    second.sendBytes(1, 'up', new TextEncoder().encode('six'))
+    while (heard.length < 6) await Bun.sleep(5)
+
+    second.offBytes('up')
+    first.sendBytes(1, 'up', new TextEncoder().encode('seven'))
+    first.send(1, 'note', 'eight')
+    while (heard.length < 8) await Bun.sleep(5)
+
+    await second.close()
+    while (lost.length === 0) await Bun.sleep(5)
+    const dropped = first.sendBytes(1, 'up', new Uint8Array(1))
+
+    expect<string[]>(heard).toEqual([
+      'up six 1',
+      'one',
+      'up two 0',
+      `down ${'3'.repeat(3000)} 0`,
+      'relay up? four',
+      'five',
+      'relay up seven',
+      'eight',
+    ])
+    expect<boolean[]>([...sent, dropped]).toEqual([true, true, true, false])
+    expect<number>(first.stats.shed).toBe(1)
+    expect<() => boolean>((): boolean =>
+      first.sendBytes(1, 'up', new Uint8Array(64 * 1024 * 1024)),
+    ).toThrow('Message is too large')
     await first.close()
   })
 
@@ -284,6 +404,32 @@ describe('ShardLink', (): void => {
         link.close(),
       ),
     )
+  })
+
+  test('leaves the socket of the link that replaced it', async (): Promise<void> => {
+    const folder = mkdtempSync(join(tmpdir(), 'netify-link-'))
+    const peers = [
+      { unix: join(folder, 'shard-0.sock') },
+      { unix: join(folder, 'shard-1.sock') },
+    ]
+    const old = await ShardLink.open({ id: 0, peers })
+    const fresh = await ShardLink.open({ id: 0, peers })
+    const other = await ShardLink.open({ id: 1, peers })
+    fresh.handle('add', (data: unknown): number => Number(data) + 1)
+
+    await old.close()
+
+    expect<boolean>(existsSync(join(folder, 'shard-0.sock'))).toBe(true)
+    expect<number>(await other.request<number>(0, 'add', 1)).toBe(2)
+
+    await Promise.all([fresh.close(), other.close()])
+    expect<boolean>(existsSync(join(folder, 'shard-0.sock'))).toBe(false)
+    rmSync(folder, {
+      /**
+       * The folder goes with whatever is left in it
+       */
+      recursive: true,
+    })
   })
 
   test('keeps working after a rolling reload', async (): Promise<void> => {

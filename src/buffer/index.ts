@@ -8,6 +8,26 @@ import type { ByteBufPool } from './pool/index.ts'
 export type Endian = 'big' | 'little'
 
 /**
+ * Reads text out of part of a byte array
+ */
+type TextReader = (
+  this: Uint8Array,
+  encoding: 'utf8',
+  start: number,
+  end: number,
+) => string
+
+/**
+ * Something that lends out its text reader
+ */
+type TextSource = {
+  /**
+   * Its reader for any byte array
+   */
+  readonly toString: TextReader
+}
+
+/**
  * Growable byte buffer with separate read and write positions, modelled on Netty's
  * @class
  */
@@ -56,6 +76,12 @@ export class ByteBuf {
    * One encoder for every buffer, they're stateless
    */
   private static readonly encoder: TextEncoder = new TextEncoder()
+
+  /**
+   * Reads UTF-8 out of part of any byte array
+   */
+  private static readonly text: TextReader = (Buffer.prototype as TextSource)
+    .toString
 
   /**
    * One decoder for every buffer, only used for whole strings
@@ -970,7 +996,7 @@ export class ByteBuf {
    */
   public readString(size: number): string {
     const start = this.base + this.advanceReader(size)
-    return ByteBuf.decoder.decode(this.storage.subarray(start, start + size))
+    return ByteBuf.text.call(this.storage, 'utf8', start, start + size)
   }
 
   /**

@@ -2,6 +2,7 @@ import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
 import { resolved } from '../../channel/resolved/index.ts'
 import type { WorkerPool } from '../../worker/pool/index.ts'
+import type { Transferable } from 'bun'
 
 /**
  * Settings for handing work to a pool
@@ -22,6 +23,12 @@ export type OffloadOptions<I, O> = {
    * Jobs one connection can have running before reads pause, 16 by default
    */
   readonly maxInFlight?: number
+
+  /**
+   * Picks the buffers to move to the thread rather than copy
+   * @param message a job's input
+   */
+  readonly transfer?: (message: I) => readonly Transferable[]
 }
 
 /**
@@ -50,9 +57,19 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
   private readonly maxInFlight: number
 
   /**
+   * Picks what to move to the thread, or null
+   */
+  private readonly moved: ((message: I) => readonly Transferable[]) | null
+
+  /**
    * Settles once everything handed on so far has been delivered
    */
   private tail: Promise<void>
+
+  /**
+   * Steps lined up and not finished yet
+   */
+  private waiting: number
 
   /**
    * Jobs started and not yet delivered
@@ -69,7 +86,9 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
     this.pool = options.pool
     this.takes = options.accepts
     this.maxInFlight = options.maxInFlight ?? OffloadHandler.defaultMaxInFlight
+    this.moved = options.transfer ?? null
     this.tail = resolved
+    this.waiting = 0
     this.inFlight = 0
   }
 
@@ -88,12 +107,15 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
     message: unknown,
   ): void | Promise<void> {
     if (!this.takes(message)) {
+      if (this.waiting === 0) return context.fireChannelRead(message)
+
       return this.after(context, (): Promise<void> =>
         context.fireChannelRead(message),
       )
     }
 
-    const job = this.pool.run(message)
+    const held = this.pool.isFull
+    const job = held ? this.runLater(message) : this.start(message)
     void job.catch(OffloadHandler.ignore)
 
     this.inFlight += 1
@@ -104,14 +126,18 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
         this.inFlight -= 1
       }
     })
-    return this.inFlight >= this.maxInFlight ? delivered : undefined
+    return held || this.inFlight >= this.maxInFlight ? delivered : undefined
   }
 
   /**
    * Lines up behind pending results so a flush here covers them, without blocking reads
    * @param context where to pass it
    */
-  public override channelReadComplete(context: HandlerContext): void {
+  public override channelReadComplete(
+    context: HandlerContext,
+  ): void | Promise<void> {
+    if (this.waiting === 0) return context.fireChannelReadComplete()
+
     void this.after(context, (): Promise<void> =>
       context.fireChannelReadComplete(),
     )
@@ -122,9 +148,33 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
    * @param context where to pass it
    */
   public override channelInactive(context: HandlerContext): Promise<void> {
+    if (this.waiting === 0) return context.fireChannelInactive()
+
     return this.after(context, (): Promise<void> =>
       context.fireChannelInactive(),
     )
+  }
+
+  /**
+   * Hands a job to the pool
+   * @param message the job's input
+   */
+  private start(message: I): Promise<O> {
+    const moved = this.moved
+
+    return moved === null
+      ? this.pool.run(message)
+      : this.pool.run(message, moved(message))
+  }
+
+  /**
+   * Hands a job to the pool once it has space
+   * @param message the job's input
+   */
+  private async runLater(message: I): Promise<O> {
+    while (this.pool.isFull) await this.pool.room()
+
+    return this.start(message)
   }
 
   /**
@@ -136,11 +186,15 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
     context: HandlerContext,
     step: () => Promise<void>,
   ): Promise<void> {
+    this.waiting += 1
     const next = this.tail
       .then(step)
       .catch((error: unknown): Promise<void> =>
         context.fireExceptionCaught(error),
       )
+      .finally((): void => {
+        this.waiting -= 1
+      })
 
     this.tail = next
     return next

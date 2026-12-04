@@ -133,7 +133,7 @@ describe('ReconnectingClient', (): void => {
     expect<number>(other.channels.length).toBe(1)
   })
 
-  test('backs off and gives up', async (): Promise<void> => {
+  test('backs off and gives up, counting connections that close at once', async (): Promise<void> => {
     const port = await freePort()
     const delays: number[] = []
     const client = new ReconnectingClient(
@@ -158,5 +158,44 @@ describe('ReconnectingClient', (): void => {
     expect<string>(again.message).toBe('Reconnect gave up')
     expect<number[]>(delays).toEqual([2, 4, 8, 2, 4, 8])
     expect<boolean>(client.isRunning).toBe(false)
+
+    const slammed: number[] = []
+    const door = Bun.listen({
+      hostname,
+      port: 0,
+      socket: {
+        /**
+         * Hangs up straight away
+         * @param socket the new connection
+         */
+        open: (socket): void => {
+          socket.end()
+        },
+        /**
+         * Nothing is read
+         */
+        data: (): void => undefined,
+      },
+    })
+    const knocking = new ReconnectingClient(
+      createBootstrap(),
+      { hostname, port: door.port },
+      { initialDelay: 2, factor: 2, jitter: 0, maxAttempts: 3 },
+      {
+        /**
+         * Keeps the backoff delays to check later
+         */
+        onRetry: (attempt: number, delay: number): void => {
+          slammed.push(delay)
+        },
+      },
+    )
+    clients.push(knocking)
+
+    await knocking.start()
+    while (knocking.isRunning) await Bun.sleep(5)
+    door.stop(true)
+
+    expect<number[]>(slammed).toEqual([2, 4, 8])
   })
 })

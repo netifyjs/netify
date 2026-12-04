@@ -27,7 +27,7 @@ const offload = (pool: WorkerPool<number, number>): Harness =>
   )
 
 describe('OffloadHandler', (): void => {
-  test('passes results on in order and reports a refused job', async (): Promise<void> => {
+  test('passes results on in order and holds reads for a full pool', async (): Promise<void> => {
     const wide = new WorkerPool<number, number>({ script: square, workers: 2 })
     const narrow = new WorkerPool<number, number>({
       /**
@@ -44,22 +44,22 @@ describe('OffloadHandler', (): void => {
       maxQueued: 1,
     })
     const ordered = offload(wide)
-    const refused = offload(narrow)
+    const held = offload(narrow)
     const unhandled: unknown[] = []
     const keep = (reason: unknown): void => {
       unhandled.push(reason)
     }
     process.on('unhandledRejection', keep)
-    await Promise.all([ordered.ready, refused.ready])
+    await Promise.all([ordered.ready, held.ready])
 
     for (let value = 1; value <= 8; value++) {
       await ordered.channel.handleMessage(value)
     }
 
-    void refused.channel.handleMessage(3)
-    void refused.channel.handleMessage(4)
+    void held.channel.handleMessage(3)
+    void held.channel.handleMessage(4)
     while (ordered.recorder.messages.length < 8) await Bun.sleep(5)
-    while (refused.errors().length === 0) await Bun.sleep(5)
+    while (held.recorder.messages.length < 2) await Bun.sleep(5)
 
     process.off('unhandledRejection', keep)
     await Promise.all([wide.close(), narrow.close()])
@@ -67,8 +67,8 @@ describe('OffloadHandler', (): void => {
     expect<unknown[]>(ordered.recorder.messages).toEqual([
       1, 4, 9, 16, 25, 36, 49, 64,
     ])
-    expect<unknown[]>(refused.recorder.messages).toEqual([9])
-    expect<string[]>(refused.errors()).toEqual(['Pool is full'])
+    expect<unknown[]>(held.recorder.messages).toEqual([9, 16])
+    expect<string[]>(held.errors()).toEqual([])
     expect<unknown[]>(unhandled).toEqual([])
   })
 })

@@ -344,6 +344,16 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   public static readonly connectInterval = 100
 
   /**
+   * Milliseconds each slot of resting peers covers
+   */
+  private static readonly restStep: number = 50
+
+  /**
+   * Unsent bytes on the socket past which peers hold their packets back
+   */
+  private static readonly backlogLimit: number = 256 * 1024
+
+  /**
    * Settings with defaults filled in
    */
   private readonly settings: Settings
@@ -419,6 +429,26 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private scheduled: boolean
 
   /**
+   * Peers every tick looks at
+   */
+  private readonly awake: Set<ReliablePeer>
+
+  /**
+   * Quiet peers by the slot they wake in
+   */
+  private readonly resting: Map<number, Set<ReliablePeer>>
+
+  /**
+   * Last slot whose peers were woken
+   */
+  private wokenTo: number
+
+  /**
+   * Whether the socket still holds too much from earlier sends
+   */
+  private backed: boolean
+
+  /**
    * The client's peer for the server, or null
    */
   private server: ReliablePeer | null
@@ -477,6 +507,10 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.stale = 0
     this.registry = new PeerRegistry()
     this.dirty = new Set<ReliablePeer>()
+    this.awake = new Set<ReliablePeer>()
+    this.resting = new Map<number, Set<ReliablePeer>>()
+    this.wokenTo = 0
+    this.backed = false
     this.acking = new Set<ReliablePeer>()
     this.outbox = []
     this.cookies = new CookieJar()
@@ -755,6 +789,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private start(context: HandlerContext): void {
     if (this.timer !== null) return
 
+    this.wokenTo = Math.floor(performance.now() / ReliableHandler.restStep)
     this.timer = setInterval((): void => {
       void context.channel.execute((): Promise<void> => this.update(context))
     }, this.settings.tick)
@@ -770,6 +805,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     )
     this.server = peer
     this.registry.add(peer)
+    this.awake.add(peer)
     this.connectStartedAt = performance.now()
     this.sendConnect(context, peer, this.connectStartedAt)
   }
@@ -787,6 +823,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.registry.clear()
     this.dirty.clear()
     this.acking.clear()
+    this.awake.clear()
+    this.resting.clear()
     this.connecting.reject(new Error('Channel is closed'))
   }
 
@@ -1063,6 +1101,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     const replaced =
       existing === undefined ? resolved : this.drop(context, existing, 'closed')
     this.registry.add(peer)
+    this.awake.add(peer)
     this.sendAccept(context, peer)
 
     return replaced.then((): Promise<void> =>
@@ -1150,6 +1189,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     peer.lastReceivedAt = now
     this.server = peer
     this.registry.add(peer)
+    this.awake.add(peer)
     this.connecting.resolve(peer)
     this.schedule(peer)
     return context.fireUserEventTriggered(new PeerConnected(peer))
@@ -1180,6 +1220,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private fail(peer: ReliablePeer, message: string): void {
     peer.state = 'closed'
     this.registry.remove(peer)
+    this.rouse(peer)
+    this.awake.delete(peer)
     this.connecting.reject(new Error(message))
   }
 
@@ -1226,6 +1268,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     const wasConnecting = peer.state === 'connecting'
     peer.state = 'closed'
     this.registry.remove(peer)
+    this.rouse(peer)
+    this.awake.delete(peer)
     this.dirty.delete(peer)
     this.acking.delete(peer)
     if (wasConnecting) {
@@ -1237,10 +1281,84 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
+   * Whether earlier sends are still stuck behind the socket
+   * @param context pipeline slot the packets leave from
+   */
+  private static isBacked(context: HandlerContext): boolean {
+    return context.channel.pendingBytes > ReliableHandler.backlogLimit
+  }
+
+  /**
+   * Puts a resting peer back among the ones every tick looks at
+   * @param peer the peer
+   */
+  private rouse(peer: ReliablePeer): void {
+    const slot = peer.restingIn
+    if (slot < 0) return
+
+    const resting = this.resting.get(slot)
+    resting?.delete(peer)
+    if (resting?.size === 0) this.resting.delete(slot)
+    peer.restingIn = -1
+    this.awake.add(peer)
+  }
+
+  /**
+   * Takes a quiet peer out of the tick
+   * @param peer the peer
+   * @param now current time in ms
+   */
+  private rest(peer: ReliablePeer, now: number): void {
+    const step = ReliableHandler.restStep
+    const until = Math.min(
+      peer.quietUntil,
+      peer.lastReceivedAt + this.settings.timeout,
+    )
+    if (until - now < step * 2) return
+
+    const slot = Math.floor(until / step)
+    const resting = this.resting.get(slot)
+    if (resting === undefined) {
+      this.resting.set(slot, new Set<ReliablePeer>([peer]))
+    } else {
+      resting.add(peer)
+    }
+
+    peer.restingIn = slot
+    this.awake.delete(peer)
+  }
+
+  /**
+   * Wakes the resting peers whose slot has come
+   * @param now current time in ms
+   */
+  private wakeDue(now: number): void {
+    const slot = Math.floor(now / ReliableHandler.restStep)
+    if (this.resting.size === 0) {
+      this.wokenTo = slot
+      return
+    }
+
+    for (let due = this.wokenTo + 1; due <= slot; due++) {
+      const resting = this.resting.get(due)
+      if (resting === undefined) continue
+
+      this.resting.delete(due)
+      for (const peer of resting) {
+        peer.restingIn = -1
+        this.awake.add(peer)
+      }
+    }
+
+    this.wokenTo = slot
+  }
+
+  /**
    * Notes a peer as having something to send and flushes on the next microtask
    * @param peer the peer
    */
   private schedule(peer: ReliablePeer): void {
+    this.rouse(peer)
     this.dirty.add(peer)
     if (this.scheduled) return
     this.scheduled = true
@@ -1277,6 +1395,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    */
   private flushAcks(context: HandlerContext): void {
     const now = performance.now()
+    this.backed = ReliableHandler.isBacked(context)
 
     for (const peer of this.acking) {
       if (peer.state === 'connected' && peer.owesAck) {
@@ -1295,6 +1414,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private flushDirty(context: HandlerContext): void {
     this.scheduled = false
     const now = performance.now()
+    this.backed = ReliableHandler.isBacked(context)
 
     for (const peer of this.dirty) {
       this.send(context, peer, now, false)
@@ -1324,8 +1444,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       }
     }
 
+    this.backed = ReliableHandler.isBacked(context)
+    this.wakeDue(now)
+
     const gone: [ReliablePeer, DisconnectReason][] = []
-    for (const peer of this.registry.peers) {
+    for (const peer of this.awake) {
       if (peer.state !== 'connected') continue
       if (now - peer.lastReceivedAt > settings.timeout) {
         gone.push([peer, 'timeout'])
@@ -1333,8 +1456,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         this.send(context, peer, now, true)
         this.sendDisconnect(context, peer)
         gone.push([peer, peer.failed ? 'resends' : 'local'])
-      } else if (peer.isDue(now)) {
-        this.send(context, peer, now, true)
+      } else {
+        if (peer.isDue(now)) this.send(context, peer, now, true)
+        this.rest(peer, now)
       }
     }
 
@@ -1356,6 +1480,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     now: number,
     force: boolean,
   ): void {
+    if (this.backed) return
+
     const outbox = this.outbox
     peer.pack(now, outbox, force)
 

@@ -45,6 +45,12 @@ const greet = async (port: number): Promise<string> => {
         line.resolve(new TextDecoder().decode(bytes).trim())
         socket.end()
       },
+      /**
+       * Hung up without a greeting
+       */
+      close: (): void => {
+        line.resolve('')
+      },
     },
   }).catch((): void => {
     line.resolve('')
@@ -64,7 +70,7 @@ afterEach(async (): Promise<void> => {
 })
 
 describe('WorkerPool', (): void => {
-  test('runs jobs on worker threads and replaces one that dies', async (): Promise<void> => {
+  test('runs jobs on worker threads, holds the extras back and replaces a thread that dies', async (): Promise<void> => {
     const pool = createPool()
 
     const results = await Promise.all(
@@ -85,15 +91,21 @@ describe('WorkerPool', (): void => {
 
     const died = await caught(single.run(0))
     const invalid = await caught(single.run(Symbol('ana') as never))
-    const result = await single.run(3)
+    const burst = [3, 4, 5, 6, 7].map((value: number): Promise<number> =>
+      single.run(value),
+    )
+    const waiting = single.stats.queued
+    const squares = await Promise.all(burst)
 
     expect<string>(died.message).toBe('Worker failed')
     expect<string>(invalid.message).toBe('Input is invalid')
-    expect<number>(result).toBe(9)
+    expect<number>(waiting).toBe(3)
+    expect<number[]>(squares).toEqual([9, 16, 25, 36, 49])
     expect<number>(single.size).toBe(0)
     expect<WorkerPoolStats>(single.stats).toEqual({
       running: 0,
-      completed: 1,
+      queued: 0,
+      completed: 5,
       failed: 1,
       restarts: 1,
     })
@@ -101,7 +113,7 @@ describe('WorkerPool', (): void => {
 })
 
 describe('WorkerGroup', (): void => {
-  test('shares a port and memory and brings a dead thread back', async (): Promise<void> => {
+  test('shares a port and memory, links its threads and brings a dead thread back', async (): Promise<void> => {
     const port = 21000 + Math.floor(Math.random() * 1000)
     const shared = new SharedArrayBuffer(4)
     const journal = join(tmpdir(), `netify-journal-${crypto.randomUUID()}`)
@@ -145,7 +157,10 @@ describe('WorkerGroup', (): void => {
     const lines = readFileSync(journal, 'utf8')
     rmSync(journal, { force: true })
 
-    expect<string[]>([...seen].sort()).toEqual(['thread 0', 'thread 1'])
+    expect<string[]>([...seen].sort()).toEqual([
+      'thread 0 near 1',
+      'thread 1 near 0',
+    ])
     expect<number>(Atomics.load(new Int32Array(shared), 0)).toBe(connections)
     expect<string>(lines).toBe('start\nstart\nstop\n')
     expect<string | undefined>(logger.entries[0]?.message).toBe('Worker failed')

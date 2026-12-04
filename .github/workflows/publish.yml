@@ -6,11 +6,14 @@ on:
     paths: [package.json]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  publish:
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,23 +33,32 @@ jobs:
             echo "new=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - if: steps.version.outputs.new == 'true'
-        run: bun install --frozen-lockfile
+  test:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    uses: ./.github/workflows/test.yml
 
-      - if: steps.version.outputs.new == 'true'
-        run: bun run check
+  publish:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
 
-      - if: steps.version.outputs.new == 'true'
-        run: bun publish --tag latest
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .tool-versions
+
+      - run: bun publish --tag latest
         env:
           NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - if: steps.version.outputs.new == 'true'
-        run: >-
-          gh release create "v${{ steps.version.outputs.version }}"
+      - run: >-
+          gh release create "v${{ needs.version.outputs.version }}"
           --target "${GITHUB_SHA}"
-          --title "v${{ steps.version.outputs.version }}"
+          --title "v${{ needs.version.outputs.version }}"
           --generate-notes
-          ${{ contains(steps.version.outputs.version, '-') && '--prerelease' || '' }}
+          ${{ contains(needs.version.outputs.version, '-') && '--prerelease' || '' }}
         env:
           GH_TOKEN: ${{ github.token }}

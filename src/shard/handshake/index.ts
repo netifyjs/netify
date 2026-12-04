@@ -43,7 +43,7 @@ export class LinkHandshake {
   /**
    * Link protocol version sent in every hello
    */
-  private static readonly version: number = 2
+  private static readonly version: number = 4
 
   /**
    * Why a dialler was turned away, by the byte that says so

@@ -5,6 +5,7 @@ export { ShardLink } from './link/index.ts'
 export type {
   ShardLinkOptions,
   ShardLinkStats,
+  ShardBytesListener,
   ShardListener,
   ShardPeer,
   ShardResponder,

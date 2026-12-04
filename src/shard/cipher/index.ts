@@ -43,13 +43,17 @@ export class LinkCipher {
   /**
    * Encrypts and tags a frame
    * @param bytes the frame
+   * @param lead bytes that go in front of it, or null
    */
-  public seal(bytes: Uint8Array): Uint8Array {
+  public seal(bytes: Uint8Array, lead: Uint8Array | null = null): Uint8Array {
     const cipher = createCipheriv('aes-256-gcm', this.key, this.next())
+    const front = lead === null ? null : cipher.update(lead)
     const sealed = cipher.update(bytes)
     cipher.final()
 
-    return Buffer.concat([sealed, cipher.getAuthTag()])
+    return front === null
+      ? Buffer.concat([sealed, cipher.getAuthTag()])
+      : Buffer.concat([front, sealed, cipher.getAuthTag()])
   }
 
   /**

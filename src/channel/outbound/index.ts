@@ -87,7 +87,12 @@ export class OutboundBuffer {
   private static readonly gatherLimit: number = 256 * 1024
 
   /**
-   * Starting size of the staging buffer
+   * Stands in for staging on a channel that hasn't staged a write
+   */
+  private static readonly unstaged: Uint8Array = new Uint8Array(0)
+
+  /**
+   * Size of the staging buffer once it's needed
    */
   public static readonly stagingSize = 64 * 1024
 
@@ -209,6 +214,11 @@ export class OutboundBuffer {
   public completing: boolean
 
   /**
+   * True while a burst of datagrams is still being read
+   */
+  public bursting: boolean
+
+  /**
    * Sends this turn's staged bytes in one write
    */
   private readonly sooner: () => void
@@ -227,6 +237,11 @@ export class OutboundBuffer {
    * Set by fail, after which writes are refused
    */
   private closed: boolean
+
+  /**
+   * Why the buffer closed, or null
+   */
+  private failure: Error | null
 
   /**
    * Stops drain from re-entering itself through socket callbacks
@@ -261,7 +276,10 @@ export class OutboundBuffer {
     if (this.stagedTo + size > this.staging.length) {
       this.seal()
       const busy = this.flushed.length > 0 || this.unflushed.length > 0
-      if (busy) this.staging = new Uint8Array(this.staging.length)
+      if (busy || this.staging.length === 0) {
+        this.staging = new Uint8Array(OutboundBuffer.stagingSize)
+      }
+
       this.stagedFrom = 0
       this.stagedTo = 0
     }
@@ -343,9 +361,16 @@ export class OutboundBuffer {
   }
 
   /**
-   * Rechecks writability for a filled reservation
+   * Rechecks writability for a filled reservation and hands back what it didn't use
+   * @param unused bytes at the end of the reservation that were not written
    */
-  public commit(): void {
+  public commit(unused = 0): void {
+    if (unused > 0) {
+      const back = Math.min(unused, this.stagedTo - this.stagedFrom)
+      this.stagedTo -= back
+      this.size -= back
+    }
+
     if (this.writable && this.size > this.options.highWaterMark) {
       this.writable = false
       this.options.onWritabilityChanged(false)
@@ -389,7 +414,7 @@ export class OutboundBuffer {
     this.size = 0
     this.written = 0
     this.writable = true
-    this.staging = new Uint8Array(OutboundBuffer.stagingSize)
+    this.staging = OutboundBuffer.unstaged
     this.stagedFrom = 0
     this.stagedTo = 0
     this.lent = null
@@ -405,11 +430,13 @@ export class OutboundBuffer {
     this.scattered = false
     this.reading = false
     this.completing = false
+    this.bursting = false
     this.sooner = (): void => {
       this.settle()
     }
     this.batch = null
     this.closed = false
+    this.failure = null
     this.draining = false
   }
 
@@ -447,7 +474,9 @@ export class OutboundBuffer {
   ): Promise<void> {
     this.seal()
     if (this.closed) {
-      return discard ? resolved : Promise.reject(new Error('Channel is closed'))
+      return discard
+        ? resolved
+        : Promise.reject(this.failure ?? new Error('Channel is closed'))
     }
 
     if (this.size + bytes.length > this.options.maxPendingBytes) {
@@ -489,7 +518,8 @@ export class OutboundBuffer {
     if (!this.held) return
     this.held = false
 
-    void this.send()
+    if (this.transport.datagram) this.drain()
+    else void this.send()
   }
 
   /**
@@ -536,6 +566,7 @@ export class OutboundBuffer {
 
     const last = this.latest
     if (!this.transport.datagram) this.drain()
+    else if (this.bursting) this.held = true
     else if (!this.deferred) {
       this.deferred = true
       queueMicrotask(this.later)
@@ -566,7 +597,7 @@ export class OutboundBuffer {
     }
 
     if (written < 0) {
-      this.fail(new Error('Channel is closed'))
+      this.fail(OutboundBuffer.gone())
       return true
     }
 
@@ -601,7 +632,7 @@ export class OutboundBuffer {
     }
 
     if (written < 0) {
-      this.fail(new Error('Channel is closed'))
+      this.fail(OutboundBuffer.gone())
       return true
     }
 
@@ -633,6 +664,7 @@ export class OutboundBuffer {
   public fail(error: Error): void {
     if (this.closed) return
     this.closed = true
+    this.failure = error
     this.stagedFrom = this.stagedTo
     this.lent = null
     this.latest = null
@@ -684,7 +716,7 @@ export class OutboundBuffer {
       }
 
       if (sent < 0) {
-        this.fail(new Error('Channel is closed'))
+        this.fail(OutboundBuffer.gone())
         return
       }
 
@@ -705,6 +737,13 @@ export class OutboundBuffer {
   }
 
   /**
+   * The error for a socket its peer already closed
+   */
+  private static gone(): Error {
+    return Object.assign(new Error('Channel is closed'), { code: 'EPIPE' })
+  }
+
+  /**
    * Used for datagrams and big entries, true if it all went and we can keep going
    */
   private writeOne(): boolean {
@@ -714,7 +753,7 @@ export class OutboundBuffer {
     const written = this.attempt(entry)
     if (written === null) return true
     if (written < 0) {
-      this.fail(new Error('Channel is closed'))
+      this.fail(OutboundBuffer.gone())
       return false
     }
 
@@ -743,7 +782,7 @@ export class OutboundBuffer {
     }
 
     if (written < 0) {
-      this.fail(new Error('Channel is closed'))
+      this.fail(OutboundBuffer.gone())
       return false
     }
 

@@ -15,7 +15,7 @@ export type WorkerPoolOptions = {
   readonly workers?: number
 
   /**
-   * Jobs allowed in flight across the pool, extras fail straight away
+   * Jobs the pool holds at once, running or waiting, extras fail straight away
    */
   readonly maxQueued?: number
 }
@@ -25,9 +25,14 @@ export type WorkerPoolOptions = {
  */
 export type WorkerPoolStats = {
   /**
-   * Jobs in flight right now
+   * Jobs a thread is working on
    */
   readonly running: number
+
+  /**
+   * Jobs still waiting for a thread
+   */
+  readonly queued: number
 
   /**
    * Jobs that succeeded
@@ -81,6 +86,26 @@ export type WorkerReply<O> = {
 }
 
 /**
+ * A job that hasn't reached a thread yet
+ */
+type Queued<I, O> = {
+  /**
+   * What the thread will be sent
+   */
+  readonly request: WorkerRequest<I>
+
+  /**
+   * Buffers to move rather than copy
+   */
+  readonly transfer: readonly Transferable[]
+
+  /**
+   * Settles the caller's promise
+   */
+  readonly result: PromiseWithResolvers<O>
+}
+
+/**
  * A job waiting on a worker
  */
 type Job<O> = {
@@ -96,14 +121,19 @@ type Job<O> = {
 }
 
 /**
- * Spreads jobs over worker threads, least busy worker first
+ * Spreads jobs over worker threads, first free thread first
  * @class
  */
 export class WorkerPool<I, O> {
   /**
-   * 1024 jobs in flight before the pool says no
+   * 1024 jobs held before the pool says no
    */
   public static readonly defaultMaxQueued: number = 1024
+
+  /**
+   * Jobs a thread is handed ahead of its replies
+   */
+  private static readonly pipelined: number = 2
 
   /**
    * Wait before a thread's second quick restart
@@ -146,7 +176,22 @@ export class WorkerPool<I, O> {
   private readonly jobs: Map<number, Job<O>>
 
   /**
-   * Cap on jobs in flight
+   * Jobs waiting for a thread, oldest first from head
+   */
+  private backlog: Queued<I, O>[]
+
+  /**
+   * Where the oldest waiting job sits in backlog
+   */
+  private head: number
+
+  /**
+   * Settles for callers waiting on space, or null
+   */
+  private roomy: PromiseWithResolvers<undefined> | null
+
+  /**
+   * Cap on jobs held
    */
   private readonly maxQueued: number
 
@@ -187,6 +232,9 @@ export class WorkerPool<I, O> {
 
     this.maxQueued = options.maxQueued ?? WorkerPool.defaultMaxQueued
     this.jobs = new Map<number, Job<O>>()
+    this.backlog = []
+    this.head = 0
+    this.roomy = null
     this.nextId = 1
     this.closed = false
     this.completed = 0
@@ -203,10 +251,27 @@ export class WorkerPool<I, O> {
   }
 
   /**
-   * Jobs currently in flight
+   * Jobs held right now, running or waiting
    */
   public get size(): number {
-    return this.jobs.size
+    return this.jobs.size + this.backlog.length - this.head
+  }
+
+  /**
+   * Whether the next job would be refused
+   */
+  public get isFull(): boolean {
+    return this.size >= this.maxQueued
+  }
+
+  /**
+   * Resolves once the pool can take another job
+   */
+  public room(): Promise<void> {
+    if (this.closed || !this.isFull) return Promise.resolve()
+
+    this.roomy ??= Promise.withResolvers<undefined>()
+    return this.roomy.promise
   }
 
   /**
@@ -215,6 +280,7 @@ export class WorkerPool<I, O> {
   public get stats(): WorkerPoolStats {
     return {
       running: this.jobs.size,
+      queued: this.backlog.length - this.head,
       completed: this.completed,
       failed: this.failed,
       restarts: this.restarts,
@@ -222,31 +288,29 @@ export class WorkerPool<I, O> {
   }
 
   /**
-   * Hands a job to the least busy worker
+   * Runs a job on the first thread with time for it
    * @param input structured-cloneable job input
    * @param transfer buffers to move rather than copy
    */
   public run(input: I, transfer: readonly Transferable[] = []): Promise<O> {
     if (this.closed) return Promise.reject(new Error('Pool is closed'))
-    if (this.jobs.size >= this.maxQueued) {
-      return Promise.reject(new Error('Pool is full'))
-    }
+    if (this.isFull) return Promise.reject(new Error('Pool is full'))
 
     const worker = this.leastBusy()
-    const thread = this.workers[worker] ?? null
-    if (thread === null) return Promise.reject(new Error('Pool has no workers'))
+    if (worker < 0) return Promise.reject(new Error('Pool has no workers'))
 
-    const request: WorkerRequest<I> = { id: this.nextId++, input }
-    try {
-      thread.postMessage(request, [...transfer])
-    } catch (cause) {
-      return Promise.reject(new Error('Input is invalid', { cause }))
+    const queued: Queued<I, O> = {
+      request: { id: this.nextId++, input },
+      transfer,
+      result: Promise.withResolvers<O>(),
+    }
+    if ((this.load[worker] ?? 0) < WorkerPool.pipelined) {
+      this.post(worker, queued)
+    } else {
+      this.backlog.push(queued)
     }
 
-    const job: Job<O> = { result: Promise.withResolvers<O>(), worker }
-    this.jobs.set(request.id, job)
-    this.load[worker] = (this.load[worker] ?? 0) + 1
-    return job.result.promise
+    return queued.result.promise
   }
 
   /**
@@ -265,7 +329,14 @@ export class WorkerPool<I, O> {
       job.result.reject(new Error('Pool is closed'))
     }
 
+    for (let index = this.head; index < this.backlog.length; index++) {
+      this.backlog[index]?.result.reject(new Error('Pool is closed'))
+    }
+
     this.jobs.clear()
+    this.backlog = []
+    this.head = 0
+    this.release()
     return Promise.resolve()
   }
 
@@ -313,12 +384,14 @@ export class WorkerPool<I, O> {
           )
     if (delay === 0) {
       this.workers[index] = this.spawn(index)
+      this.feed(index)
       return
     }
 
     const timer = setTimeout((): void => {
       this.pending[index] = null
       this.workers[index] = this.spawn(index)
+      this.feed(index)
     }, delay)
     timer.unref()
     this.pending[index] = timer
@@ -334,6 +407,8 @@ export class WorkerPool<I, O> {
     this.jobs.delete(reply.id)
     this.load[job.worker] = (this.load[job.worker] ?? 1) - 1
     this.failures[job.worker] = 0
+    this.feed(job.worker)
+    this.release()
 
     if (reply.error !== undefined) {
       this.failed += 1
@@ -359,6 +434,59 @@ export class WorkerPool<I, O> {
     }
 
     this.load[index] = 0
+    this.release()
+  }
+
+  /**
+   * Sends a job to a thread, false if its input can't be cloned
+   * @param worker which thread
+   * @param queued the job
+   */
+  private post(worker: number, queued: Queued<I, O>): boolean {
+    const thread = this.workers[worker] ?? null
+    if (thread === null) return false
+
+    try {
+      if (queued.transfer.length === 0) thread.postMessage(queued.request)
+      else thread.postMessage(queued.request, [...queued.transfer])
+    } catch (cause) {
+      queued.result.reject(new Error('Input is invalid', { cause }))
+      return false
+    }
+
+    this.jobs.set(queued.request.id, { result: queued.result, worker })
+    this.load[worker] = (this.load[worker] ?? 0) + 1
+    return true
+  }
+
+  /**
+   * Tops a thread up from the waiting jobs
+   * @param worker which thread
+   */
+  private feed(worker: number): void {
+    if (this.workers[worker] === null) return
+
+    while ((this.load[worker] ?? 0) < WorkerPool.pipelined) {
+      const queued = this.backlog[this.head]
+      if (queued === undefined) break
+      this.head += 1
+      this.post(worker, queued)
+    }
+
+    if (this.head < this.backlog.length) return
+    this.backlog = []
+    this.head = 0
+  }
+
+  /**
+   * Wakes callers waiting on space
+   */
+  private release(): void {
+    const roomy = this.roomy
+    if (roomy === null || (!this.closed && this.isFull)) return
+
+    this.roomy = null
+    roomy.resolve(undefined)
   }
 
   /**

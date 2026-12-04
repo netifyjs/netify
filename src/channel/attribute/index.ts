@@ -44,9 +44,10 @@ export class AttributeMap {
    * @param key which attribute to look up
    */
   public get<T>(key: AttributeKey<T>): T | null {
-    if (!this.values.has(key)) return null
+    const value = this.values.get(key)
+    if (value === undefined && !this.values.has(key)) return null
 
-    return this.values.get(key) as T
+    return value as T
   }
 
   /**

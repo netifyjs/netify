@@ -35,7 +35,7 @@ const listen = async (
 }
 
 describe('Gateway', (): void => {
-  test('reaches subscribers on another shard', async (): Promise<void> => {
+  test('reaches subscribers on another shard and skips shards with none', async (): Promise<void> => {
     const base = 23000 + Math.floor(Math.random() * 1000)
     const peers = [
       { hostname: '127.0.0.1', port: base },
@@ -65,6 +65,13 @@ describe('Gateway', (): void => {
     expect<number>(gateway.subscriberCount('forest')).toBe(1)
     expect<boolean>(gateway.unsubscribe(channel, 'forest')).toBe(true)
     expect<boolean>(gateway.isSubscribed(channel, 'forest')).toBe(false)
+
+    await Bun.sleep(50)
+    const relayed = links[0].stats.sent
+    world.publish('forest', new TextEncoder().encode('tock'))
+    world.publish('desert', new TextEncoder().encode('tock'))
+
+    expect<number>(links[0].stats.sent).toBe(relayed)
 
     client.close()
     await server.close()

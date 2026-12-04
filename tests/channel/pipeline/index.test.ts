@@ -148,7 +148,7 @@ describe('Pipeline', (): void => {
     expect<string>(transport.text()).toBe('<ping<!hi')
   })
 
-  test('routes read errors and reports failed writes', async (): Promise<void> => {
+  test('routes read errors, reports failed writes and closes a reset connection', async (): Promise<void> => {
     const logger = new MemoryLogger()
     const unhandled = createChannel(new FakeTransport(), logger)
     unhandled.pipeline
@@ -182,9 +182,17 @@ describe('Pipeline', (): void => {
       new Error('Read failed'),
       new Error('Async read failed'),
     ])
+    const line = new FakeTransport()
+    const dropped = createChannel(line, logger)
+    const before = line.ended
+    await dropped.pipeline.fireExceptionCaught(
+      Object.assign(new Error('Read failed'), { code: 'ECONNRESET' }),
+    )
+
+    expect<boolean[]>([before, line.ended]).toEqual([false, true])
     expect<string[]>(
       logger.entries.map((entry): string => `${entry.level}:${entry.message}`),
-    ).toEqual(['warn:Error was not handled'])
+    ).toEqual(['warn:Error was not handled', 'debug:Connection was reset'])
 
     const stalled = new FakeTransport(0)
     const writer = createChannel(stalled)
