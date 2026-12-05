@@ -1,5 +1,6 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import { protect, resolved } from '../resolved/index.ts'
+import { QueueFullError } from './error/index.ts'
 import type { Transport } from '../transport/index.ts'
 import type { PacketAddress } from '../../datagram/packet/index.ts'
 
@@ -480,7 +481,7 @@ export class OutboundBuffer {
     }
 
     if (this.size + bytes.length > this.options.maxPendingBytes) {
-      const error = new Error('Write queue is full')
+      const error = new QueueFullError()
       if (!discard) return Promise.reject(error)
       this.options.onSyncRefused?.(error)
       return resolved

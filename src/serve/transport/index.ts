@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from 'bun'
 
+import { QueueFullError } from '../../channel/outbound/error/index.ts'
 import type { Transport } from '../../channel/transport/index.ts'
 import type { WebSocketChannel } from '../channel/index.ts'
 import type { WebSocketOutbox } from '../outbox/index.ts'
@@ -97,7 +98,7 @@ export class WebSocketTransport implements Transport {
     }
 
     const result = outbox.sendBinary(bytes)
-    if (result === 'full') throw new Error('Write queue is full')
+    if (result === 'full') throw new QueueFullError()
 
     return result === 'closed' ? -1 : bytes.length
   }

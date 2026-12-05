@@ -2,6 +2,7 @@ import type { ServerWebSocket } from 'bun'
 
 import { ByteBuf, ByteBufPool } from '../../buffer/index.ts'
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
+import { QueueFullError } from '../../channel/outbound/error/index.ts'
 import { resolved } from '../../channel/resolved/index.ts'
 import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.ts'
 import {
@@ -240,7 +241,7 @@ export class WebSocketChannel extends Channel {
       bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
     )
     if (result === 'full') {
-      return Promise.reject(new Error('Write queue is full'))
+      return Promise.reject(new QueueFullError())
     }
 
     return result === 'closed'

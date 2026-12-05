@@ -33,6 +33,7 @@ export type {
   OutboundHandler,
 } from './handler/index.ts'
 export { OutboundBuffer } from './outbound/index.ts'
+export { QueueFullError } from './outbound/error/index.ts'
 export type { OutboundOptions } from './outbound/index.ts'
 export {
   HeadHandler,

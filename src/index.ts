@@ -38,6 +38,7 @@ export {
   InboundHandlerAdapter,
   OutboundHandlerAdapter,
   Pipeline,
+  QueueFullError,
   ServerChannel,
   ShutdownEvent,
   SimpleInboundHandler,

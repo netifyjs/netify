@@ -6,6 +6,7 @@ import {
   type HandlerContext,
   type InboundHandler,
   type OutboundHandler,
+  QueueFullError,
 } from '../../src/channel/index.ts'
 import { MemoryLogger } from '../fixtures/logger/index.ts'
 import { Recorder } from '../fixtures/recorder/index.ts'
@@ -229,6 +230,7 @@ describe('Channel', (): void => {
     void channel.writeAndFlush(new Uint8Array(60))
     const error = await caught(channel.writeAndFlush(new Uint8Array(8)))
 
+    expect<boolean>(error instanceof QueueFullError).toBe(true)
     expect<string>(error.message).toBe('Write queue is full')
     expect<number>(channel.pendingBytes).toBe(60)
   })
