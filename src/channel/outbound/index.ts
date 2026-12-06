@@ -67,6 +67,11 @@ export type OutboundOptions = {
    * Hard cap on queued bytes, writes past it fail
    */
   readonly maxPendingBytes: number
+
+  /**
+   * Milliseconds flushed stream writes wait to go out together, 0 for none
+   */
+  readonly flushDelay?: number
 }
 
 /**
@@ -74,6 +79,58 @@ export type OutboundOptions = {
  * @class
  */
 export class OutboundBuffer {
+  /**
+   * Reads under way on any channel right now
+   */
+  private static reads = 0
+
+  /**
+   * Buffers whose writes wait for the end of this event loop turn
+   */
+  private static readonly due: Set<OutboundBuffer> = new Set<OutboundBuffer>()
+
+  /**
+   * Whether the end of turn send is booked
+   */
+  private static booked = false
+
+  /**
+   * Sends every buffer that waited for the end of the turn
+   */
+  private static readonly sweep = (): void => {
+    OutboundBuffer.booked = false
+
+    for (const buffer of OutboundBuffer.due) {
+      OutboundBuffer.due.delete(buffer)
+      buffer.settle()
+    }
+  }
+
+  /**
+   * Buffers waiting to send, by delay
+   */
+  private static readonly waits: Map<number, Set<OutboundBuffer>> = new Map<
+    number,
+    Set<OutboundBuffer>
+  >()
+
+  /**
+   * Sends every buffer that waited out one delay
+   * @param delay how long they waited
+   */
+  private static readonly expire = (delay: number): void => {
+    const waiting = OutboundBuffer.waits.get(delay)
+    if (waiting === undefined) return
+    OutboundBuffer.waits.delete(delay)
+
+    for (const buffer of waiting) {
+      if (!buffer.waiting) continue
+      buffer.waiting = false
+      buffer.held = false
+      void buffer.send()
+    }
+  }
+
   /**
    * Dummy batch for sync writes, never settles and nobody awaits it
    */
@@ -205,6 +262,16 @@ export class OutboundBuffer {
   private held: boolean
 
   /**
+   * Set while this buffer waits out its delay
+   */
+  private waiting: boolean
+
+  /**
+   * Milliseconds flushed writes wait, 0 for none
+   */
+  private readonly delay: number
+
+  /**
    * True while a read is being handled
    */
   public reading: boolean
@@ -300,6 +367,7 @@ export class OutboundBuffer {
   public borrow(source: Uint8Array, start: number, size: number): boolean {
     if (this.closed || this.transport.datagram) return false
     if (this.size + size > this.options.maxPendingBytes) return false
+    if (this.delay > 0) return this.stage(source, start, size)
 
     if (this.lent === source && this.lentTo === start) {
       this.lentTo = start + size
@@ -428,6 +496,8 @@ export class OutboundBuffer {
       this.drain()
     }
     this.held = false
+    this.waiting = false
+    this.delay = options.flushDelay ?? 0
     this.scattered = false
     this.reading = false
     this.completing = false
@@ -516,7 +586,7 @@ export class OutboundBuffer {
    * Sends anything held for the end of this turn
    */
   public settle(): void {
-    if (!this.held) return
+    if (!this.held || this.waiting) return
     this.held = false
 
     if (this.transport.datagram) this.drain()
@@ -524,11 +594,21 @@ export class OutboundBuffer {
   }
 
   /**
+   * Sends everything queued, flushed or not
+   */
+  public release(): void {
+    this.held = false
+    this.waiting = false
+    void this.send()
+  }
+
+  /**
    * Schedules one write of this turn's bytes, true if they can wait
    */
   private hold(): boolean {
-    if (this.completing || this.closed || this.draining) return false
-    if (this.transport.datagram) return false
+    if (this.closed || this.draining || this.transport.datagram) return false
+    if (this.delay > 0) return this.wait()
+    if (this.completing) return false
     if (this.lent !== null) {
       if (!this.reading) return false
     } else if (
@@ -541,8 +621,57 @@ export class OutboundBuffer {
     if (this.held) return true
     this.held = true
 
-    if (!this.reading) queueMicrotask(this.sooner)
+    if (this.reading) return true
+    if (OutboundBuffer.reads === 0) {
+      queueMicrotask(this.sooner)
+      return true
+    }
+
+    OutboundBuffer.due.add(this)
+    if (!OutboundBuffer.booked) {
+      OutboundBuffer.booked = true
+      setImmediate(OutboundBuffer.sweep)
+    }
+
     return true
+  }
+
+  /**
+   * Waits out the delay, true if there's anything to send
+   */
+  private wait(): boolean {
+    if (this.stagedTo === this.stagedFrom && this.unflushed.length === 0) {
+      return false
+    }
+
+    if (this.waiting) return true
+    this.held = true
+    this.waiting = true
+
+    const delay = this.delay
+    const waiting = OutboundBuffer.waits.get(delay)
+    if (waiting !== undefined) {
+      waiting.add(this)
+      return true
+    }
+
+    OutboundBuffer.waits.set(delay, new Set<OutboundBuffer>([this]))
+    setTimeout(OutboundBuffer.expire, delay, delay)
+    return true
+  }
+
+  /**
+   * Notes that a channel started reading
+   */
+  public static enter(): void {
+    OutboundBuffer.reads += 1
+  }
+
+  /**
+   * Notes that a channel finished reading
+   */
+  public static leave(): void {
+    OutboundBuffer.reads -= 1
   }
 
   /**
@@ -665,6 +794,7 @@ export class OutboundBuffer {
   public fail(error: Error): void {
     if (this.closed) return
     this.closed = true
+    this.waiting = false
     this.failure = error
     this.stagedFrom = this.stagedTo
     this.lent = null

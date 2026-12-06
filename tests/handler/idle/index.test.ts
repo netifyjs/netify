@@ -80,11 +80,11 @@ describe('IdleStateHandler', (): void => {
     }, 5)
     await reader.feed([1], [2])
     clearInterval(writing)
+    expect<number>(writer.transport.written().length).toBe(0)
     await Promise.all([reader.channel.close(), writer.channel.close()])
 
     expect<IdleStateEvent[]>(slow).toEqual([])
     expect<number>(stuck.length).toBeGreaterThan(0)
-    expect<number>(writer.transport.written().length).toBe(0)
 
     for (const timeout of [Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31]) {
       expect<() => IdleStateHandler>(

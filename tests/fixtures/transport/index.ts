@@ -96,6 +96,13 @@ export class FakeTransport implements Transport {
   }
 
   /**
+   * How many writes reached the socket
+   */
+  public get writes(): number {
+    return this.chunks.length
+  }
+
+  /**
    * All written bytes in one flat list
    */
   public written(): number[] {

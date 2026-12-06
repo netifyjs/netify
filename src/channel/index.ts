@@ -75,6 +75,11 @@ export type ChannelOptions = {
    * Hard cap on queued outbound bytes, writes past it fail, 64 MiB by default
    */
   readonly maxPendingBytes?: number
+
+  /**
+   * Milliseconds flushed writes wait to go out together, off by default
+   */
+  readonly flushDelay?: number
 }
 
 /**
@@ -255,6 +260,10 @@ export class Channel {
        */
       maxPendingBytes:
         options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
+      /**
+       * Off unless asked for
+       */
+      flushDelay: options.flushDelay ?? 0,
       /**
        * Goes through the queue so it lands in order with other events
        */
@@ -596,20 +605,25 @@ export class Channel {
    */
   private read(message: unknown): Promise<void> {
     const outbound = this.outbound
-    let reading: Promise<void>
-    outbound.reading = true
+    OutboundBuffer.enter()
     try {
-      reading = this.pipeline.fireChannelRead(message)
+      let reading: Promise<void>
+      outbound.reading = true
+      try {
+        reading = this.pipeline.fireChannelRead(message)
+      } finally {
+        outbound.reading = false
+      }
+
+      if (reading !== resolved) {
+        outbound.settle()
+        return reading.then(this.fireReadComplete)
+      }
+
+      return this.fireReadComplete()
     } finally {
-      outbound.reading = false
+      OutboundBuffer.leave()
     }
-
-    if (reading !== resolved) {
-      outbound.settle()
-      return reading.then(this.fireReadComplete)
-    }
-
-    return this.fireReadComplete()
   }
 
   /**
@@ -672,7 +686,7 @@ export class Channel {
    */
   private shutdown(): Promise<void> {
     if (this.transport.datagram) this.outbound.drain()
-    else this.outbound.settle()
+    else this.outbound.release()
 
     if (!this.finished) this.transport.end()
 

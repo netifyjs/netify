@@ -259,6 +259,89 @@ describe('Channel', (): void => {
     ])
   })
 
+  test('sends unflushed writes and staged bytes before it closes', async (): Promise<void> => {
+    const transport = new FakeTransport()
+    const channel = createChannel(transport)
+    await channel.activate()
+
+    channel.writeSync(Uint8Array.of(1, 2))
+    const offset = channel.reserve(1)
+    channel.stagingBuffer[offset] = 3
+    channel.commitStaged()
+    await channel.close()
+
+    expect<number[]>(transport.written()).toEqual([1, 2, 3])
+    expect<boolean>(transport.ended).toBe(true)
+  })
+
+  test('holds writes to other channels made during a read for one write at the end of the turn', async (): Promise<void> => {
+    const transport = new FakeTransport()
+    const target = createChannel(transport)
+    const source = createChannel(new FakeTransport())
+    source.pipeline.addLast<InboundHandler>('fan', {
+      /**
+       * Passes three bytes to the other channel, flushing each
+       */
+      channelRead: (): void => {
+        for (const byte of [1, 2, 3])
+          target.writeAndFlushSync(Uint8Array.of(byte))
+      },
+    })
+    await target.activate()
+    await source.activate()
+
+    await source.handleData(Uint8Array.of(9))
+    expect<number>(transport.writes).toBe(0)
+
+    await new Promise<void>((done: () => void): void => {
+      setImmediate(done)
+    })
+    expect<number[]>(transport.written()).toEqual([1, 2, 3])
+    expect<number>(transport.writes).toBe(1)
+  })
+
+  test('waits out the flush delay and sends what built up in one write', async (): Promise<void> => {
+    const transport = new FakeTransport()
+    const channel = new Channel(transport, {
+      /**
+       * Keeps logs out of the test output
+       */
+      logger: new MemoryLogger(),
+      /**
+       * Long enough to span a few turns
+       */
+      flushDelay: 20,
+    })
+    channel.pipeline.addLast<InboundHandler>('echo', {
+      /**
+       * Sends the byte straight back
+       * @param context the connection
+       * @param message what arrived
+       */
+      channelRead: (context: HandlerContext, message: unknown): void => {
+        if (message instanceof ByteBuf) {
+          context.channel.writeAndFlushSync(Uint8Array.of(message.readUint8()))
+        }
+      },
+    })
+    await channel.activate()
+
+    await channel.handleData(Uint8Array.of(1))
+    await new Promise<void>((done: () => void): void => {
+      setImmediate(done)
+    })
+    await channel.handleData(Uint8Array.of(2))
+    expect<number>(transport.writes).toBe(0)
+
+    await Bun.sleep(30)
+    expect<number[]>(transport.written()).toEqual([1, 2])
+    expect<number>(transport.writes).toBe(1)
+
+    channel.writeAndFlushSync(Uint8Array.of(3))
+    await channel.close()
+    expect<number[]>(transport.written()).toEqual([1, 2, 3])
+  })
+
   test('closes from a handler or the peer', async (): Promise<void> => {
     const transport = new FakeTransport()
     const byPeer = createChannel(transport)
