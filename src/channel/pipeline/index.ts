@@ -1,95 +1,59 @@
 import { HandlerContext } from '../context/index.ts'
 import type { ChannelHandler, OutboundHandler } from '../handler/index.ts'
 import { TailHandler } from './tail/index.ts'
-import { WriteTracker } from './tracker/index.ts'
 import type { Logger } from '../../logger/index.ts'
 import type { Channel } from '../index.ts'
 
 export { HeadHandler } from './head/index.ts'
-export type { Sink } from './head/index.ts'
 export { TailHandler } from './tail/index.ts'
-export { WriteTracker } from './tracker/index.ts'
 
 /**
- * Every channel's chain of handlers, inbound runs head to tail and outbound the other way
+ * The ordered chain of handlers on one channel, head at the socket end
  * @class
  */
 export class Pipeline {
   /**
-   * Channel this pipeline serves
+   * Channel the pipeline belongs to
    */
   public readonly channel: Channel
 
   /**
-   * Where unhandled errors and dropped messages get logged
+   * Where the tail and failing error handlers log
    */
   public readonly logger: Logger
 
   /**
-   * Stops flushes from overtaking writes that handlers are still holding
-   */
-  public readonly tracker: WriteTracker
-
-  /**
-   * Set during writeSync so lower layers know nobody's awaiting the result
-   */
-  public syncing: boolean
-
-  /**
-   * Goes up whenever the links change, so contexts know their lookups are stale
+   * Bumped on every change so contexts know to look up their neighbours again
    */
   public version: number
 
   /**
-   * Fixed first link, turns outbound calls into bytes for the channel
+   * Socket end, turns writes into outbound bytes
    */
   private readonly head: HandlerContext
 
   /**
-   * Fixed last link, logs whatever reaches it
+   * App end, logs what nobody handled
    */
   private readonly tail: HandlerContext
 
   /**
-   * Name lookup for every user handler, head and tail aren't in here
+   * Contexts by name
    */
   private readonly contexts: Map<string, HandlerContext>
 
   /**
-   * handlerAdded and handlerRemoved calls that haven't settled yet
-   */
-  private readonly lifecycles: Set<Promise<void>>
-
-  /**
-   * Rejection callback for watch
-   */
-  private readonly refused: (error: unknown) => void
-
-  /**
-   * Last promise watch was given, or null
-   */
-  private watched: Promise<void> | null
-
-  /**
-   * Starts with just a head and tail linked together
-   * @param channel the owner
-   * @param head usually a HeadHandler wired to the channel
-   * @param logger shared with the tail handler
+   * @param channel channel the pipeline belongs to
+   * @param head handler at the socket end
+   * @param logger where unhandled things are logged
    */
   public constructor(channel: Channel, head: OutboundHandler, logger: Logger) {
     this.channel = channel
     this.logger = logger
-    this.tracker = new WriteTracker()
-    this.syncing = false
     this.version = 0
     this.head = new HandlerContext(this, 'head', head)
     this.tail = new HandlerContext(this, 'tail', new TailHandler(logger))
     this.contexts = new Map<string, HandlerContext>()
-    this.lifecycles = new Set<Promise<void>>()
-    this.watched = null
-    this.refused = (error: unknown): void => {
-      channel.handleWriteFailure(error)
-    }
 
     this.head.next = this.tail
     this.tail.previous = this.head
@@ -143,26 +107,31 @@ export class Pipeline {
   }
 
   /**
-   * Throws if the name isn't there, otherwise hands back what was removed
+   * Takes a handler out and hands it back
    * @param name which handler to take out
    */
-  public remove<T extends ChannelHandler>(name: string): T {
+  public remove(name: string): ChannelHandler {
     const context = this.require(name)
+    const { previous, next } = context
 
-    this.unlink(context)
-    return context.handler as T
+    if (previous !== null) previous.next = next
+    if (next !== null) next.previous = previous
+    this.contexts.delete(name)
+    this.version += 1
+    this.removed(context)
+    return context.handler
   }
 
   /**
-   * Swaps a handler in place
-   * @param base name of the handler to swap out
-   * @param name for the new one, may reuse base
-   * @param handler the replacement
+   * Swaps a handler for another in the same spot and hands back the old one
+   * @param base name of the handler to replace
+   * @param name name for the new one
+   * @param handler the new one
    */
-  public replace<T extends ChannelHandler>(
+  public replace(
     base: string,
     name: string,
-    handler: T,
+    handler: ChannelHandler,
   ): ChannelHandler {
     const context = this.require(base)
     const reason = name === base ? null : this.refusal(name)
@@ -176,64 +145,57 @@ export class Pipeline {
     if (next !== null) next.previous = replacement
     context.previous = replacement
     context.next = replacement
+
     this.contexts.delete(base)
     this.contexts.set(name, replacement)
     this.version += 1
-
-    this.track(replacement, (): void | Promise<void> =>
-      handler.handlerAdded?.(replacement),
-    )
-    this.track(context, (): void | Promise<void> =>
-      context.handler.handlerRemoved?.(context),
-    )
+    this.added(replacement)
+    this.removed(context)
     return context.handler
   }
 
   /**
-   * Null if nothing's registered under that name
-   * @param name what it was added as
+   * The handler under a name, or null
+   * @param name which handler
    */
-  public get<T extends ChannelHandler>(name: string): T | null {
-    const handler = this.contexts.get(name)?.handler
-
-    return handler === undefined ? null : (handler as T)
+  public get(name: string): ChannelHandler | null {
+    return this.contexts.get(name)?.handler ?? null
   }
 
   /**
-   * Looks up a handler by class when you don't know its name, nearest the head wins
-   * @param type class to match with instanceof
+   * The first handler of a class, or null
+   * @param type the class
    */
   public find<T extends ChannelHandler>(
     type: abstract new (...parameters: never[]) => T,
   ): T | null {
-    for (
-      let context = this.head.next;
-      context !== null;
-      context = context.next
-    ) {
+    for (let context = this.head.next; context !== null;) {
       const handler = context.handler
       if (context !== this.tail && handler instanceof type) return handler
+
+      context = context.next
     }
 
     return null
   }
 
   /**
-   * Handy for firing events from a particular point in the chain
-   * @param name what the handler was added as
+   * The context under a name, or null
+   * @param name which handler
    */
   public context(name: string): HandlerContext | null {
     return this.contexts.get(name) ?? null
   }
 
   /**
-   * Handler names in order, head and tail left out
+   * Handler names from head to tail
    */
   public names(): string[] {
     const names: string[] = []
 
-    for (let context = this.head.next; context !== this.tail;) {
-      if (context === null) break
+    for (let context = this.head.next; context !== null;) {
+      if (context === this.tail) break
+
       names.push(context.name)
       context = context.next
     }
@@ -242,127 +204,91 @@ export class Pipeline {
   }
 
   /**
-   * Resolves once every handlerAdded and handlerRemoved has finished, including ones they trigger
+   * Tells every handler the connection is up
    */
-  public async settle(): Promise<void> {
-    while (this.lifecycles.size > 0) {
-      await Promise.all([...this.lifecycles])
-    }
+  public fireChannelActive(): void {
+    this.head.fireChannelActive()
   }
 
   /**
-   * Kicks off channelActive at the start of the chain
+   * Tells every handler the connection is gone
    */
-  public fireChannelActive(): Promise<void> {
-    return this.head.fireChannelActive()
+  public fireChannelInactive(): void {
+    this.head.fireChannelInactive()
   }
 
   /**
-   * Kicks off channelInactive at the start of the chain
+   * Hands a message to the first reader
+   * @param message whatever came in
    */
-  public fireChannelInactive(): Promise<void> {
-    return this.head.fireChannelInactive()
+  public fireChannelRead(message: unknown): void {
+    this.head.fireChannelRead(message)
   }
 
   /**
-   * Feeds an incoming message to the first handler that reads
-   * @param message usually a ByteBuf straight off the socket
+   * Tells the handlers a read batch ended
    */
-  public fireChannelRead(message: unknown): Promise<void> {
-    return this.head.fireChannelRead(message)
+  public fireChannelReadComplete(): void {
+    this.head.fireChannelReadComplete()
   }
 
   /**
-   * Called once the reads from one socket chunk have all gone through
+   * Tells the handlers the channel crossed a water mark
    */
-  public fireChannelReadComplete(): Promise<void> {
-    return this.head.fireChannelReadComplete()
+  public fireChannelWritabilityChanged(): void {
+    this.head.fireChannelWritabilityChanged()
   }
 
   /**
-   * Lets every handler know isWritable just flipped
+   * Hands your own event to the handlers
+   * @param event anything
    */
-  public fireChannelWritabilityChanged(): Promise<void> {
-    return this.head.fireChannelWritabilityChanged()
+  public fireUserEventTriggered(event: unknown): void {
+    this.head.fireUserEventTriggered(event)
   }
 
   /**
-   * Sends a custom event through the whole chain
-   * @param event anything handlers know how to recognise
+   * Hands an error to the handlers
+   * @param error whatever was thrown
    */
-  public fireUserEventTriggered(event: unknown): Promise<void> {
-    return this.head.fireUserEventTriggered(event)
+  public fireExceptionCaught(error: unknown): void {
+    this.head.fireExceptionCaught(error)
   }
 
   /**
-   * Starts an error at the head so every handler gets a look
-   * @param error whatever went wrong
-   */
-  public fireExceptionCaught(error: unknown): Promise<void> {
-    return this.head.fireExceptionCaught(error)
-  }
-
-  /**
-   * Sends through every outbound handler without flushing
+   * Writes from the app end
    * @param message what to send
    */
-  public write(message: unknown): Promise<void> {
-    return this.tail.write(message)
+  public write(message: unknown): void {
+    this.tail.write(message)
   }
 
   /**
-   * Like write but nobody gets a promise back
+   * Flushes from the app end
+   */
+  public flush(): void {
+    this.tail.flush()
+  }
+
+  /**
+   * Writes and flushes from the app end
    * @param message what to send
    */
-  public writeSync(message: unknown): void {
-    this.tail.writeSync(message)
+  public writeAndFlush(message: unknown): void {
+    this.tail.write(message)
+    this.tail.flush()
   }
 
   /**
-   * Writes and flushes without waiting
-   * @param message what to send
-   */
-  public writeAndFlushSync(message: unknown): void {
-    this.tail.writeSync(message)
-    void this.tail.flush()
-  }
-
-  /**
-   * Pushes everything written so far out to the socket
-   */
-  public flush(): Promise<void> {
-    return this.tail.flush()
-  }
-
-  /**
-   * Write followed by a flush, the promise follows the write
-   * @param message what to send
-   */
-  public writeAndFlush(message: unknown): Promise<void> {
-    return this.tail.writeAndFlush(message)
-  }
-
-  /**
-   * Sends a close through every outbound handler so they can tidy up first
+   * Closes from the app end and settles once the channel is closed
    */
   public close(): Promise<void> {
     return this.tail.close()
   }
 
   /**
-   * Reports a sync write's failure
-   * @param promise what the outbound handler returned
-   */
-  public watch(promise: Promise<void>): void {
-    if (promise === this.watched) return
-
-    this.watched = promise
-    void promise.then(undefined, this.refused)
-  }
-
-  /**
-   * Error text if the name is empty or taken, or null
-   * @param name proposed handler name
+   * Why a name can't be used, or null
+   * @param name the name
    */
   private refusal(name: string): string | null {
     if (name === '') return 'Handler name is empty'
@@ -372,8 +298,8 @@ export class Pipeline {
   }
 
   /**
-   * Like contexts.get but throws when the name is missing
-   * @param name what the handler was added as
+   * The context under a name, or throws
+   * @param name the name
    */
   private require(name: string): HandlerContext {
     const context = this.contexts.get(name)
@@ -383,10 +309,10 @@ export class Pipeline {
   }
 
   /**
-   * Splices a new context in and fires handlerAdded
-   * @param name checked for clashes first
-   * @param handler what to add
-   * @param previous the new context goes right after this one
+   * Links a new context in after another
+   * @param name its name
+   * @param handler its handler
+   * @param previous the context it follows
    */
   private insert(
     name: string,
@@ -402,53 +328,34 @@ export class Pipeline {
     context.next = next
     previous.next = context
     if (next !== null) next.previous = context
+
     this.contexts.set(name, context)
     this.version += 1
-
-    this.track(context, (): void | Promise<void> =>
-      handler.handlerAdded?.(context),
-    )
+    this.added(context)
     return this
   }
 
   /**
-   * Splices a context out and fires handlerRemoved
-   * @param context the link to drop
+   * Runs handlerAdded, handing a failure to exceptionCaught
+   * @param context the new slot
    */
-  private unlink(context: HandlerContext): void {
-    const { previous, next } = context
-
-    if (previous !== null) previous.next = next
-    if (next !== null) next.previous = previous
-    this.contexts.delete(context.name)
-    this.version += 1
-
-    this.track(context, (): void | Promise<void> =>
-      context.handler.handlerRemoved?.(context),
-    )
+  private added(context: HandlerContext): void {
+    try {
+      context.handler.handlerAdded?.(context)
+    } catch (error) {
+      context.fireExceptionCaught(error)
+    }
   }
 
   /**
-   * Keeps the call in lifecycles until it settles so settle can wait on it
-   * @param context where any error gets fired from
-   * @param call handlerAdded or handlerRemoved, wrapped up
+   * Runs handlerRemoved, handing a failure to exceptionCaught
+   * @param context the slot that went
    */
-  private track(
-    context: HandlerContext,
-    call: () => void | Promise<void>,
-  ): void {
-    const run = async (): Promise<void> => {
-      try {
-        await call()
-      } catch (error) {
-        await context.fireExceptionCaught(error)
-      }
+  private removed(context: HandlerContext): void {
+    try {
+      context.handler.handlerRemoved?.(context)
+    } catch (error) {
+      context.fireExceptionCaught(error)
     }
-
-    const promise = run()
-    this.lifecycles.add(promise)
-    void promise.finally((): void => {
-      this.lifecycles.delete(promise)
-    })
   }
 }

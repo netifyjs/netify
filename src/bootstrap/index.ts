@@ -11,6 +11,8 @@ export type {
   SocketData,
   SocketOptions,
 } from './dispatcher/index.ts'
+export { ServerChannel } from './listener/index.ts'
+export type { ServerAddress } from './listener/index.ts'
 export { ReconnectingClient } from './reconnect/index.ts'
 export type { ReconnectEvents, ReconnectOptions } from './reconnect/index.ts'
 export { ServerBootstrap } from './server/index.ts'

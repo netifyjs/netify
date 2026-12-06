@@ -20,7 +20,7 @@ export type WebSocketServerOptions = {
   readonly path: string
 
   /**
-   * Subprotocols we're happy to agree to, none by default
+   * Subprotocols it agrees to, none by default
    */
   readonly subprotocols?: readonly string[]
 
@@ -46,7 +46,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   private static readonly version: string = '13'
 
   /**
-   * Path we accept upgrades on
+   * Path upgrades are taken on
    */
   private readonly path: string
 
@@ -92,24 +92,21 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param context the handler's context
    * @param message usually a FullHttpRequest
    */
-  protected async readMessage(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  protected readMessage(context: HandlerContext, message: unknown): void {
     if (
       this.upgraded ||
       !(message instanceof FullHttpRequest) ||
       !this.isUpgrade(message)
     ) {
-      await context.fireChannelRead(message)
+      context.fireChannelRead(message)
       return
     }
 
-    await this.handshake(context, message)
+    this.handshake(context, message)
   }
 
   /**
-   * True for a websocket upgrade on our path
+   * True for a websocket upgrade on the path
    * @param request full request from the aggregator
    */
   private isUpgrade(request: FullHttpRequest): boolean {
@@ -125,19 +122,16 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param context the handler's context
    * @param request upgrade that passed the checks
    */
-  private async handshake(
-    context: HandlerContext,
-    request: FullHttpRequest,
-  ): Promise<void> {
+  private handshake(context: HandlerContext, request: FullHttpRequest): void {
     const version = request.headers.get('sec-websocket-version')?.trim()
     if (version !== WebSocketServerProtocolHandler.version) {
-      await this.reject(context, HttpResponseStatus.UPGRADE_REQUIRED)
+      this.reject(context, HttpResponseStatus.UPGRADE_REQUIRED)
       return
     }
 
     const reason = this.refusal(request)
     if (reason !== null) {
-      await this.reject(context, HttpResponseStatus.BAD_REQUEST, reason)
+      this.reject(context, HttpResponseStatus.BAD_REQUEST, reason)
       return
     }
 
@@ -154,7 +148,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
       response.headers.set('Sec-WebSocket-Protocol', subprotocol)
     }
 
-    await context.writeAndFlush(response)
+    context.writeAndFlush(response)
 
     const upgrade = new WebSocketUpgrade(context.pipeline)
     upgrade.install(
@@ -164,7 +158,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
          */
         expectMaskedFrames: true,
         /**
-         * Our payload cap
+         * Payload cap
          */
         maxFramePayloadLength: this.maxFramePayloadLength,
         /**
@@ -180,10 +174,10 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
       }),
     )
     this.upgraded = true
-    await context.fireUserEventTriggered(
+    context.fireUserEventTriggered(
       new WebSocketHandshakeComplete(request.uri, request.headers, subprotocol),
     )
-    await upgrade.release()
+    upgrade.release()
   }
 
   /**
@@ -205,7 +199,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   }
 
   /**
-   * First subprotocol the client asked for that we also speak, or null
+   * First subprotocol both sides speak, or null
    * @param request upgrade asking for subprotocols
    */
   private select(request: FullHttpRequest): string | null {
@@ -222,16 +216,16 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   }
 
   /**
-   * Sends an error response and hangs up, with our version on a 426
+   * Sends an error response and hangs up, with the version on a 426
    * @param context where the response goes
    * @param status 400 or 426, usually
    * @param reason body text, the reason phrase by default
    */
-  private async reject(
+  private reject(
     context: HandlerContext,
     status: HttpResponseStatus,
     reason = status.reasonPhrase,
-  ): Promise<void> {
+  ): void {
     const response = new FullHttpResponse(status, reason)
     response.setContentLength(response.content.readableBytes)
     response.headers.set('Connection', 'close')
@@ -242,7 +236,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
       )
     }
 
-    await context.writeAndFlush(response)
-    await context.close()
+    context.writeAndFlush(response)
+    void context.close()
   }
 }

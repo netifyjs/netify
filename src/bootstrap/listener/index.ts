@@ -1,92 +1,90 @@
-import type { SocketData } from '../../bootstrap/dispatcher/index.ts'
-import type { Channel } from '../index.ts'
-import { ShutdownEvent } from '../shutdown/index.ts'
-import type { SocketListener } from 'bun'
+import type { Channel } from '../../channel/index.ts'
+import { ShutdownEvent } from '../../channel/shutdown/index.ts'
 
 /**
- * A TCP host and port, or a Unix socket path
+ * Where a server listens
  */
 export type ServerAddress =
   | {
       /**
-       * Interface we're listening on
+       * Interface it's bound to
        */
       readonly hostname: string
+
       /**
-       * Actual port, useful when you asked for 0
+       * Port it's bound to
        */
       readonly port: number
     }
   | {
       /**
-       * Filesystem path of the Unix socket
+       * Socket file it's bound to
        */
       readonly unix: string
     }
 
 /**
- * Handle on a running server and every connection it has open
+ * A listening server and the connections it accepted
  * @class
  */
 export class ServerChannel {
   /**
-   * Resolves after close has finished shutting every child down
+   * Settles once the server stopped and every connection closed
    */
   public readonly closed: Promise<void>
 
   /**
-   * Bun's listener, stopped on close
+   * Stops accepting
    */
-  private readonly listener: SocketListener<SocketData>
+  private readonly stop: () => void
 
   /**
-   * Address as it was when we bound
+   * Where it listens
    */
   private readonly bound: ServerAddress
 
   /**
-   * Every child the server has
+   * Connections still open
    */
-  private readonly children: Set<Channel>
+  private readonly children: ReadonlySet<Channel>
 
   /**
-   * Resolver behind closed
+   * Resolves closed
    */
   private readonly closing: PromiseWithResolvers<undefined>
 
   /**
-   * Flipped by the first close call
+   * Whether it stopped accepting
    */
   private stopped: boolean
 
   /**
-   * Built by ServerBootstrap once Bun is listening
-   * @param listener what Bun's listen gave back
-   * @param address where it ended up bound
-   * @param children live set the dispatcher keeps up to date
+   * @param address where it listens
+   * @param children connections still open, kept up to date by the bootstrap
+   * @param stop stops accepting
    */
   public constructor(
-    listener: SocketListener<SocketData>,
     address: ServerAddress,
-    children: Set<Channel>,
+    children: ReadonlySet<Channel>,
+    stop: () => void,
   ) {
-    this.listener = listener
     this.bound = address
     this.children = children
+    this.stop = stop
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
     this.stopped = false
   }
 
   /**
-   * Either form, check for unix before reading host and port
+   * Where it listens
    */
   public get address(): ServerAddress {
     return this.bound
   }
 
   /**
-   * Throws on a Unix socket server
+   * Interface it's bound to, or throws for a socket file
    */
   public get hostname(): string {
     if ('unix' in this.bound) throw new Error('Server has no hostname')
@@ -95,7 +93,7 @@ export class ServerChannel {
   }
 
   /**
-   * Throws on a Unix socket server
+   * Port it's bound to, or throws for a socket file
    */
   public get port(): number {
     if ('unix' in this.bound) throw new Error('Server has no port')
@@ -104,40 +102,49 @@ export class ServerChannel {
   }
 
   /**
-   * False as soon as close starts
+   * Whether it still accepts connections
    */
   public get isOpen(): boolean {
     return !this.stopped
   }
 
   /**
-   * Copy of every current connection
+   * Connections still open
+   */
+  public get connections(): number {
+    return this.children.size
+  }
+
+  /**
+   * Accepted channels that are still open
    */
   public get channels(): readonly Channel[] {
     return [...this.children]
   }
 
   /**
-   * Stops accepting, tells every channel, waits for them to close, then closes the rest
-   * @param timeout how long channels get in milliseconds
+   * Stops accepting, tells every connection and closes what's left after the timeout
+   * @param timeout milliseconds before the rest are closed
    */
   public async shutdownGracefully(timeout = 10000): Promise<void> {
     if (this.stopped) return this.closed
-    this.stopped = true
 
-    this.listener.stop(false)
+    this.stopped = true
+    this.stop()
+
     const channels = [...this.children]
     const event = new ShutdownEvent(Date.now() + timeout)
     for (const channel of channels) {
-      void channel.pipeline.fireUserEventTriggered(event)
+      channel.pipeline.fireUserEventTriggered(event)
     }
 
     const expiry = Promise.withResolvers<undefined>()
     const timer = setTimeout((): void => {
       expiry.resolve(undefined)
     }, timeout)
+
     await Promise.race([
-      Promise.allSettled(
+      Promise.all(
         channels.map((channel: Channel): Promise<void> => channel.closed),
       ),
       expiry.promise,
@@ -149,24 +156,24 @@ export class ServerChannel {
   }
 
   /**
-   * Stops listening and waits for every connection to close, safe to call twice
+   * Stops accepting and closes every connection
    */
   public async close(): Promise<void> {
     if (this.stopped) return this.closed
-    this.stopped = true
 
-    this.listener.stop(false)
+    this.stopped = true
+    this.stop()
     await this.closeChildren()
     this.closing.resolve(undefined)
   }
 
   /**
-   * Closes every child and waits
+   * Closes every connection still open
    */
   private async closeChildren(): Promise<void> {
-    await Promise.allSettled(
+    await Promise.all(
       [...this.children].map((channel: Channel): Promise<void> =>
-        channel.close().then((): Promise<void> => channel.closed),
+        channel.close(),
       ),
     )
   }

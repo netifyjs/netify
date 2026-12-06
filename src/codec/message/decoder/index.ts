@@ -1,5 +1,4 @@
 import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
-import { resolved } from '../../../channel/resolved/index.ts'
 import { DecoderError } from '../../error/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 
@@ -30,11 +29,11 @@ export abstract class MessageToMessageDecoder<
    * @param context where decoded messages go
    * @param message anything coming in
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (!this.accepts(message)) return context.fireChannelRead(message)
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (!this.accepts(message)) {
+      context.fireChannelRead(message)
+      return
+    }
 
     const out = this.spare ?? []
     this.spare = null
@@ -48,38 +47,11 @@ export abstract class MessageToMessageDecoder<
           : new DecoderError('Decoding failed', { cause: error })
     }
 
-    for (let index = 0; index < out.length; index++) {
-      const result = context.fireChannelRead(out[index])
-      if (result !== resolved) {
-        return this.deliverLater(result, context, out, index + 1, failure)
-      }
-    }
-
-    out.length = 0
-    this.spare = out
-    if (failure !== null) throw failure
-    return resolved
-  }
-
-  /**
-   * Delivers the rest one at a time once a handler went async
-   * @param first the promise that broke the sync run
-   * @param context where to fire them
-   * @param out everything decode produced
-   * @param start first message not yet delivered
-   * @param failure rethrown at the end, or null
-   */
-  private async deliverLater(
-    first: Promise<void>,
-    context: HandlerContext,
-    out: readonly O[],
-    start: number,
-    failure: DecoderError | null,
-  ): Promise<void> {
-    await first
-
-    for (let index = start; index < out.length; index++) {
-      await context.fireChannelRead(out[index])
+    try {
+      for (const decoded of out) context.fireChannelRead(decoded)
+    } finally {
+      out.length = 0
+      this.spare = out
     }
 
     if (failure !== null) throw failure

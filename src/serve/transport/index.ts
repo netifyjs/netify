@@ -1,16 +1,16 @@
 import type { ServerWebSocket } from 'bun'
 
-import { QueueFullError } from '../../channel/outbound/error/index.ts'
 import type { Transport } from '../../channel/transport/index.ts'
 import type { WebSocketChannel } from '../channel/index.ts'
-import type { WebSocketOutbox } from '../outbox/index.ts'
+import type { WebSocketOutbound } from '../outbound/index.ts'
+import type { WebSocketTopics } from '../topics/index.ts'
 
 /**
  * What each native WebSocket carries, the channel is filled in once it opens
  */
 export type WebSocketState = {
   /**
-   * The channel, null until open runs
+   * The channel, or null
    */
   channel: WebSocketChannel | null
 
@@ -33,18 +33,18 @@ export type WebSocketState = {
    * Whatever the upgrade hook attached, or null
    */
   readonly data: unknown
+
+  /**
+   * Peer IP the connection limits counted
+   */
+  readonly address: string
 }
 
 /**
- * Sends raw bytes as binary messages on a native Bun WebSocket
+ * A native Bun WebSocket under a channel
  * @class
  */
 export class WebSocketTransport implements Transport {
-  /**
-   * Each write is its own message, so writes are never glued together
-   */
-  public readonly datagram: boolean
-
   /**
    * Bun doesn't give the peer port for WebSockets
    */
@@ -56,27 +56,27 @@ export class WebSocketTransport implements Transport {
   public readonly socket: ServerWebSocket<WebSocketState>
 
   /**
-   * Queued sends and close, or null
+   * Topic bookkeeping shared across the server
    */
-  private outbox: WebSocketOutbox | null
+  public readonly topics: WebSocketTopics
 
   /**
-   * Wraps the socket
-   * @param socket the native socket
+   * Outbound side built for it, or null
    */
-  public constructor(socket: ServerWebSocket<WebSocketState>) {
-    this.datagram = true
+  private side: WebSocketOutbound | null
+
+  /**
+   * @param socket the native socket
+   * @param topics shared by every channel on the server
+   */
+  public constructor(
+    socket: ServerWebSocket<WebSocketState>,
+    topics: WebSocketTopics,
+  ) {
     this.remotePort = 0
     this.socket = socket
-    this.outbox = null
-  }
-
-  /**
-   * Sends through an outbox
-   * @param outbox where writes queue
-   */
-  public bind(outbox: WebSocketOutbox): void {
-    this.outbox = outbox
+    this.topics = topics
+    this.side = null
   }
 
   /**
@@ -87,41 +87,55 @@ export class WebSocketTransport implements Transport {
   }
 
   /**
-   * Sends one binary message through the outbox
+   * Outbound side built for it, or null
+   */
+  public get outbound(): WebSocketOutbound | null {
+    return this.side
+  }
+
+  /**
+   * Remembers the outbound side the channel built
+   * @param outbound the channel's outbound side
+   */
+  public attach(outbound: WebSocketOutbound): void {
+    this.side = outbound
+  }
+
+  /**
+   * Sends bytes as one binary message, -1 once the socket is gone
    * @param bytes the message
    */
   public write(bytes: Uint8Array): number {
-    const outbox = this.outbox
-    if (outbox === null) {
-      const status = this.socket.sendBinary(bytes)
-      return status === 0 && bytes.length > 0 ? -1 : bytes.length
-    }
+    const status = this.socket.sendBinary(bytes)
+    if (status === 0 && this.socket.readyState !== 1) return -1
 
-    const result = outbox.sendBinary(bytes)
-    if (result === 'full') throw new QueueFullError()
-
-    return result === 'closed' ? -1 : bytes.length
+    return status === 0 && bytes.length > 0 ? 0 : bytes.length
   }
 
   /**
-   * Closes with a normal status
+   * Closes with a normal status, or cuts the socket if messages are still stuck
    */
   public end(): void {
-    if (this.outbox === null) this.socket.close(1000, '')
-    else this.outbox.close(1000, '')
+    if ((this.side?.pendingBytes ?? 0) > 0) {
+      this.socket.terminate()
+      return
+    }
+
+    this.socket.close(1000, '')
   }
 
   /**
-   * Bun can't stop reading a WebSocket, so this does nothing
+   * Stops reading, Bun holds the peer back
    */
-  public pause(): void {
-    return
+  public pause(): boolean {
+    this.socket.pause()
+    return true
   }
 
   /**
-   * Nothing to undo
+   * Reads again
    */
   public resume(): void {
-    return
+    this.socket.resume()
   }
 }

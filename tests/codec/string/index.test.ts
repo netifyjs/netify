@@ -9,11 +9,11 @@ describe('StringDecoder', (): void => {
     const latin1 = new Harness(new StringDecoder('latin1'))
 
     await utf8.feed('héllo ✓', '\uFEFFmark')
-    await utf8.channel.writeAndFlush('café')
+    utf8.channel.writeAndFlush('café 🙂')
     await latin1.feed([0x63, 0x61, 0x66, 0xe9])
 
     expect<unknown[]>(utf8.recorder.messages).toEqual(['héllo ✓', '\uFEFFmark'])
-    expect<string>(utf8.transport.text()).toBe('café')
+    expect<string>(utf8.transport.text()).toBe('café 🙂')
     expect<unknown[]>(latin1.recorder.messages).toEqual(['café'])
   })
 })

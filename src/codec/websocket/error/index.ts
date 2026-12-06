@@ -1,12 +1,12 @@
 import { DecoderError } from '../../error/index.ts'
 
 /**
- * Thrown when a peer's frame breaks the protocol
+ * Thrown for a peer frame that breaks the protocol
  * @class
  */
 export class CorruptedFrameError extends DecoderError {
   /**
-   * Close code we should send back before hanging up
+   * Close code to send back before hanging up
    */
   public readonly status: number
 
@@ -25,7 +25,7 @@ export class CorruptedFrameError extends DecoderError {
 }
 
 /**
- * Thrown when the opening handshake goes wrong
+ * Thrown for an opening handshake that goes wrong
  * @class
  */
 export class HandshakeError extends Error {

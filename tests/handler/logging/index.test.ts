@@ -12,9 +12,9 @@ describe('LoggingHandler', (): void => {
     const harness = new Harness(new LoggingHandler(logger))
 
     await harness.feed('hello')
-    await harness.channel.writeAndFlush(ByteBuf.fromString('reply'))
-    await harness.channel.pipeline.fireUserEventTriggered('tick')
-    await harness.channel.pipeline.fireExceptionCaught(new Error('Broken'))
+    harness.channel.writeAndFlush(ByteBuf.fromString('reply'))
+    harness.channel.pipeline.fireUserEventTriggered('tick')
+    harness.channel.pipeline.fireExceptionCaught(new Error('Broken'))
     await harness.channel.close()
 
     expect<string[]>(
@@ -42,10 +42,9 @@ describe('LoggingHandler', (): void => {
     const odds = new Harness(new LoggingHandler(quiet))
     const odd: unknown = JSON.parse('{"constructor":null}')
     const bare: unknown = Object.create(null)
-    await odds.ready
 
-    await odds.channel.pipeline.fireChannelRead(odd)
-    await odds.channel.pipeline.fireChannelRead(bare)
+    odds.channel.pipeline.fireChannelRead(odd)
+    odds.channel.pipeline.fireChannelRead(bare)
 
     expect<unknown[]>(odds.recorder.messages).toEqual([odd, bare])
     expect<string[]>(odds.errors()).toEqual([])

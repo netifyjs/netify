@@ -1,5 +1,5 @@
 /**
- * Thrown when a connection has more waiting to go out than it may hold
+ * Thrown once a connection has more waiting to go out than it may hold
  * @class
  */
 export class QueueFullError extends Error {

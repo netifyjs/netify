@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  Lane,
   PacketCipher,
   Receipt,
   ReliablePeer,
@@ -128,7 +129,7 @@ type Crossing = {
   readonly flightLimit: number
 
   /**
-   * Where it was when the rate doubled
+   * Where it was as the rate doubled
    */
   readonly earlierLimit: number
 }
@@ -296,6 +297,24 @@ describe('ReliablePeer', (): void => {
       faster.earlierLimit * 1.2,
     )
     expect<number>(lossy.flightLimit).toBeGreaterThan(300 * 1200)
+  })
+
+  test('counts every queued message toward the cap, however small', (): void => {
+    const sender = peerOf({ maxQueuedBytes: 1000 * (1 + Lane.messageOverhead) })
+    for (let index = 0; index < 1000; index++) {
+      sender.send(0, Uint8Array.of(index & 0xff))
+    }
+
+    const over = (): void => {
+      sender.send(0, Uint8Array.of(1))
+    }
+
+    expect<() => void>(over).toThrow('Send queue is full')
+    expect<number>(
+      transfer(sender, peerOf(), (): boolean => false).length,
+    ).toBe(1000)
+    expect<number>(sender.snapshot().queued).toBe(0)
+    expect<() => void>(over).not.toThrow()
   })
 
   test('acks packets that turn up far out of order', (): void => {

@@ -10,7 +10,7 @@ import {
 } from '../../../src/channel/index.ts'
 
 /**
- * Closes the channel when told the server is stopping
+ * Closes the channel once the server says it's stopping
  * @class
  */
 class Leaver extends InboundHandlerAdapter<unknown> {
@@ -74,7 +74,7 @@ describe('ServerChannel.shutdownGracefully', (): void => {
     expect<number>(early).toBeLessThan(1000)
     expect<number>(late).toBeGreaterThanOrEqual(190)
     expect<boolean>(polite.isOpen).toBe(false)
-    expect<number>(stubborn.channels.length).toBe(0)
+    expect<number>(stubborn.connections).toBe(0)
     expect<number>(code).toBe(0)
     expect<number>(performance.now() - start).toBeLessThan(3000)
   })

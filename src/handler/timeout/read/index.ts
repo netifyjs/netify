@@ -3,12 +3,12 @@ import { ReadTimeoutError } from '../error/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 
 /**
- * Raises an error and closes the channel when nothing is read in time
+ * Raises an error and closes the channel if nothing is read in time
  * @class
  */
 export class ReadTimeoutHandler extends IdleStateHandler {
   /**
-   * Set after the first timeout so we only raise it once
+   * Set after the first timeout
    */
   private fired: boolean
 
@@ -31,14 +31,14 @@ export class ReadTimeoutHandler extends IdleStateHandler {
    * @param context where the error gets fired from
    * @param event which side went idle
    */
-  protected override async channelIdle(
+  protected override channelIdle(
     context: HandlerContext,
     event: IdleStateEvent,
-  ): Promise<void> {
+  ): void {
     if (this.fired || event.state !== 'reader') return
     this.fired = true
 
-    await context.fireExceptionCaught(new ReadTimeoutError())
-    await context.close()
+    context.fireExceptionCaught(new ReadTimeoutError())
+    void context.close()
   }
 }

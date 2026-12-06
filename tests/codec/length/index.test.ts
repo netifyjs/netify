@@ -7,7 +7,6 @@ import {
   LengthFieldPrepender,
 } from '../../../src/codec/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
-import { caught } from '../../fixtures/rejection/index.ts'
 
 describe('LengthFieldBasedFrameDecoder', (): void => {
   test('splits frames across reads', async (): Promise<void> => {
@@ -58,7 +57,7 @@ describe('LengthFieldBasedFrameDecoder', (): void => {
     )
   })
 
-  test('drops an oversized frame, recovers and fits its limits', async (): Promise<void> => {
+  test('refuses an oversized frame and fits its limits', async (): Promise<void> => {
     const harness = new Harness(
       new LengthFieldBasedFrameDecoder({
         maxFrameLength: 4,
@@ -79,7 +78,8 @@ describe('LengthFieldBasedFrameDecoder', (): void => {
     await wide.feed(Array<number>(8).fill(255), [0, 0, 0, 0, 0, 0, 0, 1, 42])
 
     expect<string[]>(harness.errors()).toEqual(['Frame is too large'])
-    expect<number[][]>(harness.bytes()).toEqual([[42]])
+    expect<number[][]>(harness.bytes()).toEqual([])
+    expect<boolean>(harness.channel.isActive).toBe(false)
     expect<string[]>(wide.errors()).toEqual(['Frame is too large'])
 
     const exact = new Harness(
@@ -119,15 +119,15 @@ describe('LengthFieldPrepender', (): void => {
       }),
     )
 
-    await plain.channel.writeAndFlush(ByteBuf.fromString('abc'))
-    await adjusted.channel.writeAndFlush(Uint8Array.of(7))
-    const error = await caught(
-      adjusted.channel.writeAndFlush(new Uint8Array(256)),
-    )
+    plain.channel.writeAndFlush(ByteBuf.fromString('abc'))
+    adjusted.channel.writeAndFlush(Uint8Array.of(7))
+    adjusted.channel.writeAndFlush(new Uint8Array(256))
+    await Promise.all([plain.channel.flushed(), adjusted.channel.flushed()])
+    const error = adjusted.recorder.errors[0]
 
     expect<number[]>(plain.transport.written()).toEqual([0, 3, 97, 98, 99])
     expect<number[]>(adjusted.transport.written()).toEqual([3, 7])
-    expect<string>(error.message).toBe('Length is too large')
     expect<boolean>(error instanceof EncoderError).toBe(true)
+    expect<string[]>(adjusted.errors()).toEqual(['Length is too large'])
   })
 })

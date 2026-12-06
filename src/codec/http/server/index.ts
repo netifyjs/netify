@@ -57,7 +57,7 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
     try {
       super.decode(context, input, out)
     } catch (error) {
-      void this.refuse(context, error)
+      this.refuse(context, error)
       throw error
     }
   }
@@ -67,15 +67,16 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
    * @param context where the answer and the close go
    * @param error what the decoder threw
    */
-  private async refuse(context: HandlerContext, error: unknown): Promise<void> {
+  private refuse(context: HandlerContext, error: unknown): void {
     if (!context.channel.isActive) return
 
     try {
-      if (this.encoder.idle) await this.answer(context, error)
-      await context.close()
+      if (this.encoder.idle) this.answer(context, error)
     } catch (failure) {
-      await context.fireExceptionCaught(failure)
+      context.fireExceptionCaught(failure)
     }
+
+    void context.close()
   }
 
   /**
@@ -83,7 +84,7 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
    * @param context where the bytes go
    * @param error what the decoder threw
    */
-  private answer(context: HandlerContext, error: unknown): Promise<void> {
+  private answer(context: HandlerContext, error: unknown): void {
     const response = new FullHttpResponse(
       error instanceof HttpDecoderError
         ? error.status
@@ -92,9 +93,8 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
     response.setContentLength(0)
     response.headers.set('Connection', 'close')
 
-    const written = this.encoder.write(context, response)
-    void context.flush()
-    return written
+    this.encoder.write(context, response)
+    context.flush()
   }
 }
 
@@ -132,27 +132,24 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param context where requests go
    * @param message raw bytes, usually
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return this.decoder.channelRead(context, message)
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    this.decoder.channelRead(context, message)
   }
 
   /**
-   * Lets the decoder finish up when the connection drops
+   * Lets the decoder finish up after the connection drops
    * @param context the handler's context
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
-    return this.decoder.channelInactive(context)
+  public override channelInactive(context: HandlerContext): void {
+    this.decoder.channelInactive(context)
   }
 
   /**
    * Forwards leftover bytes, handy after an upgrade
    * @param context where the leftovers go
    */
-  public handlerRemoved(context: HandlerContext): Promise<void> {
-    return this.decoder.handlerRemoved(context)
+  public handlerRemoved(context: HandlerContext): void {
+    this.decoder.handlerRemoved(context)
   }
 
   /**
@@ -160,19 +157,7 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param context where the bytes go
    * @param message a response head, body chunk or full response
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return this.encoder.write(context, message)
-  }
-
-  /**
-   * Writes a full response straight into the outbound buffer when it can
-   * @param context where the write is going
-   * @param message the response
-   */
-  public writeSync(context: HandlerContext, message: unknown): boolean {
-    return context.writesToSocket && this.encoder.stage(context, message)
+  public override write(context: HandlerContext, message: unknown): void {
+    this.encoder.write(context, message)
   }
 }

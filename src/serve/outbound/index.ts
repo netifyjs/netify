@@ -1,0 +1,746 @@
+import { ByteBuf } from '../../buffer/index.ts'
+import { type Flushable, FlushScheduler } from '../../channel/flush/index.ts'
+import { QueueFullError } from '../../channel/outbound/error/index.ts'
+import type {
+  Outbound,
+  OutboundEvents,
+  OutboundFactory,
+  OutboundLimits,
+} from '../../channel/outbound/index.ts'
+import type { Transport } from '../../channel/transport/index.ts'
+import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.ts'
+import { CloseWebSocketFrame } from '../../codec/websocket/frame/close/index.ts'
+import { PingWebSocketFrame } from '../../codec/websocket/frame/ping/index.ts'
+import { PongWebSocketFrame } from '../../codec/websocket/frame/pong/index.ts'
+import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
+import type { TopicSubscriber, WebSocketTopics } from '../topics/index.ts'
+import { WebSocketTransport } from '../transport/index.ts'
+import { ControlMessage } from './control/index.ts'
+
+export { ControlMessage } from './control/index.ts'
+export type { ControlKind } from './control/index.ts'
+
+/**
+ * The parts of a native socket the outbound side uses
+ */
+export type WebSocketSink = {
+  /**
+   * 1 while open
+   */
+  readonly readyState: number
+
+  /**
+   * Sends a binary message
+   * @param bytes the message
+   */
+  sendBinary(bytes: Uint8Array): number
+
+  /**
+   * Sends a text message
+   * @param text the message
+   */
+  sendText(text: string): number
+
+  /**
+   * Sends a ping
+   * @param bytes its payload
+   */
+  ping(bytes: Uint8Array): number
+
+  /**
+   * Sends a pong
+   * @param bytes its payload
+   */
+  pong(bytes: Uint8Array): number
+
+  /**
+   * Sends a close frame
+   * @param code status
+   * @param reason text
+   */
+  close(code: number, reason: string): void
+
+  /**
+   * Batches the sends made inside the callback
+   * @param callback does the sends
+   */
+  cork(callback: () => void): unknown
+
+  /**
+   * Joins a topic
+   * @param topic the topic
+   */
+  subscribe(topic: string): boolean
+
+  /**
+   * Leaves a topic
+   * @param topic the topic
+   */
+  unsubscribe(topic: string): boolean
+
+  /**
+   * Bytes Bun still holds
+   */
+  getBufferedAmount(): number
+}
+
+/**
+ * One message waiting, bytes go as binary and strings as text
+ */
+type Queued = Uint8Array | string | ControlMessage
+
+/**
+ * Someone waiting for the socket to take a certain number of bytes
+ */
+type Waiter = {
+  /**
+   * Total written bytes that settle it
+   */
+  readonly target: number
+
+  /**
+   * The promise handed out
+   */
+  readonly result: PromiseWithResolvers<undefined>
+}
+
+/**
+ * Messages waiting for a native WebSocket, one write is one message
+ * @class
+ */
+export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
+  /**
+   * Outbounds with a flush asked for and not yet sent
+   */
+  private static readonly due: Set<WebSocketOutbound> =
+    new Set<WebSocketOutbound>()
+
+  /**
+   * Stands in for a message that's gone
+   */
+  private static readonly gone: Uint8Array = new Uint8Array(0)
+
+  /**
+   * Builds one for a channel on a native WebSocket
+   * @param transport has to be a WebSocketTransport
+   * @param limits water marks, cap and delay
+   * @param events who hears about writability and failures
+   */
+  public static readonly of: OutboundFactory = (
+    transport: Transport,
+    limits: OutboundLimits,
+    events: OutboundEvents,
+  ): WebSocketOutbound => {
+    if (!(transport instanceof WebSocketTransport)) {
+      throw new TypeError('Transport is not a WebSocket')
+    }
+
+    const outbound = new WebSocketOutbound(
+      transport.socket,
+      transport.topics,
+      limits,
+      events,
+    )
+    transport.attach(outbound)
+    return outbound
+  }
+
+  /**
+   * Sends every flush that's due right now
+   */
+  public static readonly settle = (): void => {
+    for (const outbound of WebSocketOutbound.due) outbound.send()
+  }
+
+  /**
+   * The native socket
+   */
+  private readonly socket: WebSocketSink
+
+  /**
+   * Topic bookkeeping shared across the server
+   */
+  private readonly topics: WebSocketTopics
+
+  /**
+   * Water marks, cap and delay
+   */
+  private readonly limits: OutboundLimits
+
+  /**
+   * Who hears about writability and failures
+   */
+  private readonly events: OutboundEvents
+
+  /**
+   * Sends the queue inside a cork
+   */
+  private readonly sender: () => void
+
+  /**
+   * Topics it's on
+   */
+  private readonly subscribed: Set<string>
+
+  /**
+   * People waiting on flushed()
+   */
+  private readonly waiters: Waiter[]
+
+  /**
+   * Messages waiting, from first onwards
+   */
+  private queue: Queued[]
+
+  /**
+   * Whether each message is only lent for the read
+   */
+  private lent: boolean[]
+
+  /**
+   * Index of the oldest waiting message
+   */
+  private first: number
+
+  /**
+   * Waiting messages that are still lent
+   */
+  private lending: number
+
+  /**
+   * Bytes waiting in total
+   */
+  private size: number
+
+  /**
+   * Bytes Bun has taken
+   */
+  private written: number
+
+  /**
+   * Whether it's below the high water mark
+   */
+  private writable: boolean
+
+  /**
+   * Whether a flush was asked for and not yet sent
+   */
+  private wanted: boolean
+
+  /**
+   * Whether the channel's own read is running
+   */
+  private inside: boolean
+
+  /**
+   * Whether Bun pushed back and a drain is due
+   */
+  private blocked: boolean
+
+  /**
+   * Whether its topics are off Bun
+   */
+  private parked: boolean
+
+  /**
+   * Error it stopped with, or null
+   */
+  private failure: Error | null
+
+  /**
+   * @param socket the native socket
+   * @param topics shared by every channel on the server
+   * @param limits water marks, cap and delay
+   * @param events who hears about writability and failures
+   */
+  public constructor(
+    socket: WebSocketSink,
+    topics: WebSocketTopics,
+    limits: OutboundLimits,
+    events: OutboundEvents,
+  ) {
+    this.socket = socket
+    this.topics = topics
+    this.limits = limits
+    this.events = events
+    this.sender = (): void => {
+      this.pushAll()
+    }
+    this.subscribed = new Set<string>()
+    this.waiters = []
+    this.queue = []
+    this.lent = []
+    this.first = 0
+    this.lending = 0
+    this.size = 0
+    this.written = 0
+    this.writable = true
+    this.wanted = false
+    this.inside = false
+    this.blocked = false
+    this.parked = false
+    this.failure = null
+  }
+
+  /**
+   * Whether it's below the high water mark and Bun isn't pushing back
+   */
+  public get isWritable(): boolean {
+    return this.writable
+  }
+
+  /**
+   * Bytes waiting to go to Bun
+   */
+  public get pendingBytes(): number {
+    return this.size
+  }
+
+  /**
+   * Bytes Bun has taken so far
+   */
+  public get writtenBytes(): number {
+    return this.written
+  }
+
+  /**
+   * Always empty, messages never stage
+   */
+  public get stagingBuffer(): Uint8Array {
+    return WebSocketOutbound.gone
+  }
+
+  /**
+   * Whether its topics are off Bun
+   */
+  public get isParked(): boolean {
+    return this.parked
+  }
+
+  /**
+   * Bytes Bun still holds for the socket
+   */
+  public get bufferedAmount(): number {
+    return this.socket.readyState === 1 ? this.socket.getBufferedAmount() : 0
+  }
+
+  /**
+   * Queues a frame, bytes or text as one message
+   * @param message a frame, a ByteBuf, bytes or a string
+   */
+  public write(message: unknown): void {
+    if (message instanceof Uint8Array) {
+      this.add(message, message.length, false)
+    } else if (typeof message === 'string') {
+      this.add(message, message.length, false)
+    } else if (message instanceof ByteBuf) {
+      this.addBuffer(message)
+    } else if (message instanceof BinaryWebSocketFrame) {
+      this.addBuffer(message.content)
+    } else if (message instanceof TextWebSocketFrame) {
+      const text = message.text()
+      this.add(text, text.length, false)
+    } else if (message instanceof PingWebSocketFrame) {
+      const control = ControlMessage.ping(
+        message.content.toUint8Array().slice(),
+      )
+      this.add(control, control.size, false)
+    } else if (message instanceof PongWebSocketFrame) {
+      const control = ControlMessage.pong(
+        message.content.toUint8Array().slice(),
+      )
+      this.add(control, control.size, false)
+    } else if (message instanceof CloseWebSocketFrame) {
+      const control = ControlMessage.close(
+        message.statusCode ?? 1000,
+        message.reasonText,
+      )
+      this.add(control, control.size, false)
+    } else {
+      throw new TypeError('Message type is not supported')
+    }
+  }
+
+  /**
+   * Messages can't be written into directly
+   */
+  public reserve(): number {
+    return -1
+  }
+
+  /**
+   * Nothing is ever reserved
+   */
+  public commit(): void {
+    return
+  }
+
+  /**
+   * Asks for everything queued to go out, at the end of the read or turn
+   */
+  public flush(): void {
+    if (this.failure !== null || this.size === 0 || this.wanted) return
+
+    this.wanted = true
+    WebSocketOutbound.due.add(this)
+    if (this.limits.flushDelay > 0) {
+      FlushScheduler.shared.later(this, this.limits.flushDelay)
+      return
+    }
+
+    if (!this.inside) FlushScheduler.shared.schedule(this)
+  }
+
+  /**
+   * Notes the channel's own read starting or ending, sending what it flushed
+   * @param reading whether it's inside a read
+   */
+  public reading(reading: boolean): void {
+    this.inside = reading
+    if (reading) return
+
+    if (this.limits.flushDelay === 0) this.send()
+    this.keep()
+  }
+
+  /**
+   * Sends right away what a flush asked for
+   */
+  public send(): void {
+    if (!this.wanted) return
+
+    this.wanted = false
+    WebSocketOutbound.due.delete(this)
+    if (this.failure !== null || this.blocked) return
+
+    this.push()
+    if (!this.inside) this.keep()
+  }
+
+  /**
+   * Carries on after Bun emptied its buffer
+   */
+  public drain(): void {
+    if (this.failure !== null || (!this.blocked && !this.parked)) return
+
+    this.blocked = false
+    this.push()
+    this.keep()
+  }
+
+  /**
+   * Settles once everything queued so far is with Bun
+   */
+  public flushed(): Promise<void> {
+    if (this.failure !== null) return Promise.reject(this.failure)
+    if (this.size === 0) return Promise.resolve()
+
+    const target = this.written + this.size
+    const last = this.waiters.at(-1)
+    if (last?.target === target) return last.result.promise
+
+    const result = Promise.withResolvers<undefined>()
+    this.waiters.push({ target, result })
+    return result.promise
+  }
+
+  /**
+   * Drops everything waiting, leaves its topics and refuses later writes
+   * @param error why it stopped
+   */
+  public fail(error: Error): void {
+    if (this.failure !== null) return
+
+    this.failure = error
+    this.wanted = false
+    WebSocketOutbound.due.delete(this)
+    FlushScheduler.shared.cancel(this)
+    for (const topic of this.subscribed) this.topics.leave(topic, this)
+    this.subscribed.clear()
+    this.parked = false
+    this.queue = []
+    this.lent = []
+    this.first = 0
+    this.lending = 0
+    this.size = 0
+    for (const waiter of this.waiters.splice(0)) waiter.result.reject(error)
+  }
+
+  /**
+   * Queues a published message and sends it with the next flush
+   * @param message what was published, never changed afterwards
+   */
+  public post(message: Uint8Array | string): void {
+    this.add(message, message.length, false)
+    this.flush()
+  }
+
+  /**
+   * Moves its topics off Bun for now
+   */
+  public park(): void {
+    if (this.parked || this.failure !== null) return
+
+    this.parked = true
+    for (const topic of this.subscribed) {
+      this.socket.unsubscribe(topic)
+      this.topics.park(topic, this)
+    }
+  }
+
+  /**
+   * Starts getting a topic
+   * @param topic the topic
+   */
+  public subscribe(topic: string): boolean {
+    if (this.failure !== null) return false
+
+    this.subscribed.add(topic)
+    this.topics.join(topic, this)
+    if (!this.parked) return this.socket.subscribe(topic)
+
+    this.topics.park(topic, this)
+    return true
+  }
+
+  /**
+   * Stops getting a topic
+   * @param topic the topic
+   */
+  public unsubscribe(topic: string): boolean {
+    if (!this.subscribed.delete(topic)) return false
+
+    this.topics.leave(topic, this)
+    return this.parked ? true : this.socket.unsubscribe(topic)
+  }
+
+  /**
+   * Whether it's on a topic
+   * @param topic the topic
+   */
+  public isSubscribed(topic: string): boolean {
+    return this.subscribed.has(topic)
+  }
+
+  /**
+   * Queues a ByteBuf's readable bytes, copying a pooled one outside a read
+   * @param buffer what to send
+   */
+  private addBuffer(buffer: ByteBuf): void {
+    const bytes = buffer.toUint8Array()
+    if (!buffer.pooled) {
+      this.add(bytes, bytes.length, false)
+      return
+    }
+
+    if (this.inside) {
+      this.add(bytes, bytes.length, true)
+      return
+    }
+
+    this.add(bytes.slice(), bytes.length, false)
+  }
+
+  /**
+   * Queues one message, failing the channel if the queue is full
+   * @param message what to send
+   * @param size bytes it counts for
+   * @param lent whether it goes back to its owner after the read
+   */
+  private add(message: Queued, size: number, lent: boolean): void {
+    if (this.failure !== null) return
+    if (this.size + size > this.limits.maxPendingBytes) {
+      this.events.failed(new QueueFullError())
+      return
+    }
+
+    this.queue.push(message)
+    this.lent.push(lent)
+    if (lent) this.lending += 1
+    this.size += size
+    this.refresh()
+  }
+
+  /**
+   * Hands queued messages to Bun, corked if there's more than one
+   */
+  private push(): void {
+    if (this.inside || this.queue.length - this.first < 2) {
+      this.pushAll()
+      return
+    }
+
+    this.socket.cork(this.sender)
+  }
+
+  /**
+   * Hands messages to Bun while it keeps taking them
+   */
+  private pushAll(): void {
+    const queue = this.queue
+    while (this.first < queue.length && this.failure === null) {
+      const message = queue[this.first]
+      if (message === undefined) break
+
+      const status = this.attempt(message)
+      if (status === 'closed') {
+        this.events.failed(new Error('Channel is closed'))
+        return
+      }
+
+      if (status === 'refused') {
+        this.block()
+        return
+      }
+
+      this.consume(message)
+      if (message instanceof ControlMessage && message.kind === 'close') {
+        this.fail(new Error('Channel is closed'))
+        return
+      }
+
+      if (status === 'taken') {
+        this.block()
+        return
+      }
+    }
+
+    this.caughtUp()
+  }
+
+  /**
+   * Hands one message to Bun and says what became of it
+   * @param message what to send
+   */
+  private attempt(message: Queued): 'sent' | 'taken' | 'refused' | 'closed' {
+    const socket = this.socket
+    let status: number
+    let size: number
+
+    if (message instanceof Uint8Array) {
+      status = socket.sendBinary(message)
+      size = message.length
+    } else if (typeof message === 'string') {
+      status = socket.sendText(message)
+      size = message.length
+    } else if (message.kind === 'close') {
+      socket.close(message.code, message.reason)
+      return 'sent'
+    } else {
+      status =
+        message.kind === 'ping'
+          ? socket.ping(message.bytes)
+          : socket.pong(message.bytes)
+      size = message.bytes.length
+    }
+
+    if (status > 0) return 'sent'
+    if (status < 0) return 'taken'
+    if (socket.readyState !== 1) return 'closed'
+
+    return size === 0 ? 'sent' : 'refused'
+  }
+
+  /**
+   * Lets go of the oldest message once Bun took it
+   * @param message the message it took
+   */
+  private consume(message: Queued): void {
+    const size =
+      message instanceof ControlMessage ? message.size : message.length
+    const index = this.first
+
+    this.queue[index] = WebSocketOutbound.gone
+    if (this.lent[index] === true) this.lending -= 1
+    this.first = index + 1
+    if (this.first === this.queue.length) {
+      this.queue.length = 0
+      this.lent.length = 0
+      this.first = 0
+    } else if (this.first > 1024 && this.first * 2 > this.queue.length) {
+      this.queue = this.queue.slice(this.first)
+      this.lent = this.lent.slice(this.first)
+      this.first = 0
+    }
+
+    this.written += size
+    this.size -= size
+    this.settleWaiters()
+  }
+
+  /**
+   * Settles anyone waiting on bytes Bun has now taken
+   */
+  private settleWaiters(): void {
+    const waiters = this.waiters
+    let settled = 0
+    while (settled < waiters.length) {
+      const waiter = waiters[settled]
+      if (waiter === undefined || waiter.target > this.written) break
+
+      waiter.result.resolve(undefined)
+      settled += 1
+    }
+
+    if (settled > 0) waiters.splice(0, settled)
+  }
+
+  /**
+   * Notes that Bun pushed back and takes the topics off it
+   */
+  private block(): void {
+    this.blocked = true
+    this.park()
+    this.refresh()
+  }
+
+  /**
+   * Hands topics back to Bun once nothing waits here and Bun is under its limit
+   */
+  private caughtUp(): void {
+    if (this.parked && this.bufferedAmount <= this.topics.limit) {
+      this.parked = false
+      const open = this.socket.readyState === 1
+      for (const topic of this.subscribed) {
+        this.topics.unpark(topic, this)
+        if (open) this.socket.subscribe(topic)
+      }
+    }
+
+    this.refresh()
+  }
+
+  /**
+   * Copies lent messages still waiting so their owner can reuse them
+   */
+  private keep(): void {
+    if (this.lending === 0) return
+
+    for (let index = this.first; index < this.queue.length; index++) {
+      const message = this.queue[index]
+      if (this.lent[index] !== true || !(message instanceof Uint8Array)) {
+        continue
+      }
+
+      this.queue[index] = message.slice()
+      this.lent[index] = false
+    }
+
+    this.lending = 0
+  }
+
+  /**
+   * Works out writability and tells the channel if it changed
+   */
+  private refresh(): void {
+    const writable =
+      !this.blocked &&
+      (this.writable
+        ? this.size <= this.limits.highWaterMark
+        : this.size < this.limits.lowWaterMark)
+    if (writable === this.writable) return
+
+    this.writable = writable
+    this.events.writability(writable)
+  }
+}

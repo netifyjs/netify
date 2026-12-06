@@ -1,25 +1,19 @@
 import type { Server, ServerWebSocket, TLSOptions } from 'bun'
 
 import { ByteBuf } from '../../buffer/index.ts'
+import { ServerChannel } from '../../bootstrap/listener/index.ts'
 import type { ChannelOptions } from '../../channel/index.ts'
-import type { ChannelHandler } from '../../channel/handler/index.ts'
-import { ShutdownEvent } from '../../channel/shutdown/index.ts'
-import {
-  ChannelInitializer,
-  type ChannelSetup,
-} from '../../channel/initializer/index.ts'
+import type { ChannelSetup } from '../../channel/setup/index.ts'
 import { HttpHeaders } from '../../codec/http/headers/index.ts'
 import { PingWebSocketFrame } from '../../codec/websocket/frame/ping/index.ts'
 import { PongWebSocketFrame } from '../../codec/websocket/frame/pong/index.ts'
-import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
 import { WebSocketHandshakeComplete } from '../../codec/websocket/handshake/index.ts'
 import { ConsoleLogger } from '../../logger/index.ts'
 import { WebSocketChannel } from '../channel/index.ts'
 import { UpgradeGate, type UpgradeHandler } from '../gate/index.ts'
-import { WebSocketOutbox } from '../outbox/index.ts'
+import { WebSocketOutbound } from '../outbound/index.ts'
 import { WebSocketTopics } from '../topics/index.ts'
 import type { WebSocketState } from '../transport/index.ts'
-import { WebSocketFrameWriter } from '../writer/index.ts'
 
 /**
  * Where to listen
@@ -61,6 +55,11 @@ export type WebSocketBootstrapOptions = {
   readonly maxConnections?: number
 
   /**
+   * Open connections allowed from one IP, extras get a 429
+   */
+  readonly maxConnectionsPerAddress?: number
+
+  /**
    * Biggest message a client may send, 1 MiB by default
    */
   readonly maxPayloadLength?: number
@@ -79,11 +78,6 @@ export type WebSocketBootstrapOptions = {
    * Close a socket that goes past backpressureLimit, off by default
    */
   readonly closeOnBackpressureLimit?: boolean
-
-  /**
-   * Drain time for a closing socket in ms
-   */
-  readonly closeTimeout?: number
 
   /**
    * Compress messages with permessage-deflate, off by default
@@ -106,7 +100,7 @@ export type WebSocketBootstrapOptions = {
   readonly controlFrames?: boolean
 
   /**
-   * Reuses each channel's binary frame once channelRead settles, true by default
+   * Reuses each channel's binary frame once channelRead returns, true by default
    */
   readonly pooled?: boolean
 }
@@ -115,7 +109,7 @@ export type WebSocketBootstrapOptions = {
  * A running native WebSocket server
  * @class
  */
-export class WebSocketServer {
+export class WebSocketServer extends ServerChannel {
   /**
    * The Bun server underneath
    */
@@ -124,7 +118,7 @@ export class WebSocketServer {
   /**
    * Every open channel
    */
-  private readonly children: Set<WebSocketChannel>
+  private readonly sockets: ReadonlySet<WebSocketChannel>
 
   /**
    * Looks after topics for backed up channels
@@ -139,37 +133,31 @@ export class WebSocketServer {
    */
   public constructor(
     server: Server<WebSocketState>,
-    children: Set<WebSocketChannel>,
+    children: ReadonlySet<WebSocketChannel>,
     topics: WebSocketTopics,
   ) {
+    super(
+      { hostname: server.hostname ?? '', port: server.port ?? 0 },
+      children,
+      (): void => {
+        void server.stop(false)
+      },
+    )
+
     this.server = server
-    this.children = children
+    this.sockets = children
     this.topics = topics
-  }
-
-  /**
-   * The port it's listening on
-   */
-  public get port(): number {
-    return this.server.port ?? 0
-  }
-
-  /**
-   * The interface it's bound to
-   */
-  public get hostname(): string {
-    return this.server.hostname ?? ''
   }
 
   /**
    * Every open channel
    */
-  public get channels(): ReadonlySet<WebSocketChannel> {
-    return this.children
+  public override get channels(): readonly WebSocketChannel[] {
+    return [...this.sockets]
   }
 
   /**
-   * Sends to everyone on a topic, fanned out natively
+   * Sends to everyone on a topic, encoded once and fanned out natively
    * @param topic the topic
    * @param content bytes go as binary, strings as text
    */
@@ -179,10 +167,8 @@ export class WebSocketServer {
   ): number {
     const message =
       content instanceof ByteBuf ? content.toUint8Array() : content
-    WebSocketOutbox.release()
-    this.topics.deliver(topic, message, null)
 
-    return this.server.publish(topic, message)
+    return this.topics.publish(this.server, topic, message, null)
   }
 
   /**
@@ -191,74 +177,6 @@ export class WebSocketServer {
    */
   public subscriberCount(topic: string): number {
     return this.server.subscriberCount(topic) + this.topics.count(topic)
-  }
-
-  /**
-   * Stops accepting, tells every channel, waits for them to close, then closes the rest
-   * @param timeout how long channels get in milliseconds
-   */
-  public async shutdownGracefully(timeout = 10000): Promise<void> {
-    void this.server.stop(false)
-    const channels = [...this.children]
-    const deadline = Date.now() + timeout
-    const event = new ShutdownEvent(deadline)
-    for (const channel of channels) {
-      void channel.pipeline.fireUserEventTriggered(event)
-    }
-
-    await WebSocketServer.within(
-      Promise.allSettled(
-        channels.map(
-          (channel: WebSocketChannel): Promise<void> => channel.closed,
-        ),
-      ),
-      timeout,
-    )
-    await this.close(Math.max(0, deadline - Date.now()))
-  }
-
-  /**
-   * Stops listening and closes every channel
-   * @param timeout drain time in ms
-   */
-  public async close(timeout = 10000): Promise<void> {
-    const channels = [...this.children]
-
-    await Promise.all(
-      channels.map((channel: WebSocketChannel): Promise<void> =>
-        channel.close(),
-      ),
-    )
-    await WebSocketServer.within(
-      Promise.all(
-        channels.map(
-          (channel: WebSocketChannel): Promise<undefined> => channel.drained,
-        ),
-      ),
-      timeout,
-    )
-    await this.server.stop(true)
-  }
-
-  /**
-   * Waits for the work or the timeout
-   * @param work what to wait for
-   * @param timeout longest wait in milliseconds
-   */
-  private static async within(
-    work: Promise<unknown>,
-    timeout: number,
-  ): Promise<void> {
-    const expiry = Promise.withResolvers<undefined>()
-    const timer = setTimeout((): void => {
-      expiry.resolve(undefined)
-    }, timeout)
-
-    try {
-      await Promise.race<unknown>([work, expiry.promise])
-    } finally {
-      clearTimeout(timer)
-    }
   }
 }
 
@@ -273,9 +191,14 @@ export class WebSocketBootstrap {
   public static readonly defaultMaxPayloadLength = 1024 * 1024
 
   /**
-   * Null until childHandler is called, bind refuses to run without it
+   * Bytes Bun queues per socket by default
    */
-  private initializer: ChannelInitializer<WebSocketChannel> | null
+  public static readonly defaultBackpressureLimit = 16 * 1024 * 1024
+
+  /**
+   * Pipeline setup, or null
+   */
+  private initializer: ChannelSetup<WebSocketChannel> | null
 
   /**
    * Settings for the server
@@ -297,25 +220,11 @@ export class WebSocketBootstrap {
   }
 
   /**
-   * Adds this handler to every channel, usually a ChannelInitializer
-   * @param handler an initializer, or any handler that's safe to share
+   * Builds each channel's pipeline
+   * @param setup adds the handlers
    */
-  public childHandler<T extends ChannelHandler>(handler: T): this
-
-  /**
-   * Runs this against every channel to build its pipeline
-   * @param setup adds the handlers, may be async
-   */
-  public childHandler(setup: ChannelSetup<WebSocketChannel>): this
-
-  /**
-   * Remembers how to set up each channel
-   * @param handler an initializer, a handler or a setup function
-   */
-  public childHandler(
-    handler: ChannelHandler | ChannelSetup<WebSocketChannel>,
-  ): this {
-    this.initializer = ChannelInitializer.of<WebSocketChannel>(handler)
+  public childHandler(setup: ChannelSetup<WebSocketChannel>): this {
+    this.initializer = setup
     return this
   }
 
@@ -348,7 +257,11 @@ export class WebSocketBootstrap {
     }
 
     const children = new Set<WebSocketChannel>()
-    const topics = new WebSocketTopics()
+    const topics = new WebSocketTopics(
+      this.serverSettings.backpressureLimit ??
+        WebSocketBootstrap.defaultBackpressureLimit,
+      WebSocketOutbound.settle,
+    )
     let server: Server<WebSocketState>
     try {
       server = this.serve(address, initializer, children, topics)
@@ -368,7 +281,7 @@ export class WebSocketBootstrap {
    */
   private serve(
     address: WebSocketBindOptions,
-    initializer: ChannelInitializer<WebSocketChannel>,
+    initializer: ChannelSetup<WebSocketChannel>,
     children: Set<WebSocketChannel>,
     topics: WebSocketTopics,
   ): Server<WebSocketState> {
@@ -385,6 +298,11 @@ export class WebSocketBootstrap {
        */
       maxConnections: settings.maxConnections ?? Number.POSITIVE_INFINITY,
       /**
+       * Connection cap per IP
+       */
+      maxConnectionsPerAddress:
+        settings.maxConnectionsPerAddress ?? Number.POSITIVE_INFINITY,
+      /**
        * Upgrade hook, or null
        */
       upgrade: settings.upgrade ?? null,
@@ -392,10 +310,6 @@ export class WebSocketBootstrap {
        * Same logger the channels get
        */
       logger,
-      /**
-       * Live channels
-       */
-      children,
     })
     const controlFrames = settings.controlFrames ?? false
     const pooled = settings.pooled ?? true
@@ -415,7 +329,7 @@ export class WebSocketBootstrap {
       reusePort: settings.reusePort ?? false,
       ...(settings.tls === undefined ? {} : { tls: settings.tls }),
       /**
-       * Upgrades requests for our path and turns away the rest
+       * Upgrades requests for the path and turns away the rest
        * @param request the HTTP request
        * @param server the Bun server
        */
@@ -438,7 +352,7 @@ export class WebSocketBootstrap {
         /**
          * Bytes queued before backpressure
          */
-        backpressureLimit: settings.backpressureLimit ?? 16 * 1024 * 1024,
+        backpressureLimit: topics.limit,
         /**
          * Whether to drop slow readers
          */
@@ -456,39 +370,7 @@ export class WebSocketBootstrap {
          * @param socket the new socket
          */
         open: (socket: ServerWebSocket<WebSocketState>): void => {
-          const channel = new WebSocketChannel(
-            socket,
-            childSettings,
-            pooled,
-            settings.closeTimeout,
-            topics,
-          )
-          socket.data.channel = channel
-          children.add(channel)
-          channel.pipeline.addFirst<WebSocketFrameWriter>(
-            'native',
-            new WebSocketFrameWriter(channel),
-          )
-
-          void channel
-            .activate((): void | Promise<void> =>
-              initializer.initialize(channel),
-            )
-            .then(
-              (): Promise<void> =>
-                channel.execute((): Promise<void> =>
-                  channel.pipeline.fireUserEventTriggered(
-                    WebSocketBootstrap.handshakeOf(socket.data),
-                  ),
-                ),
-              (error: unknown): void => {
-                logger.warn(
-                  { err: error, channel: channel.id },
-                  'Channel setup failed',
-                )
-                void channel.close()
-              },
-            )
+          this.open(socket, initializer, children, topics, pooled)
         },
         /**
          * Hands each message to the pipeline as a frame
@@ -502,40 +384,31 @@ export class WebSocketBootstrap {
           const channel = socket.data.channel
           if (channel === null) return
 
-          channel.receiving = true
-          try {
-            if (typeof message === 'string') {
-              void channel.handleMessage(
-                new TextWebSocketFrame(message),
-                Buffer.byteLength(message),
-              )
-            } else {
-              channel.handleBinary(message)
-            }
-          } finally {
-            channel.receiving = false
-          }
+          if (typeof message === 'string') channel.receiveText(message)
+          else channel.receiveBinary(message)
         },
         /**
-         * Passes pings on as frames when asked to, Bun answers them either way
+         * Passes pings on as frames if asked to
          * @param socket the socket
          * @param data the ping payload
          */
         ping: (socket: ServerWebSocket<WebSocketState>, data: Buffer): void => {
           if (!controlFrames) return
-          void socket.data.channel?.handleMessage(
+          socket.data.channel?.receive(
             new PingWebSocketFrame(ByteBuf.wrap(data)),
+            data.length,
           )
         },
         /**
-         * Passes pongs on as frames when asked to
+         * Passes pongs on as frames if asked to
          * @param socket the socket
          * @param data the pong payload
          */
         pong: (socket: ServerWebSocket<WebSocketState>, data: Buffer): void => {
           if (!controlFrames) return
-          void socket.data.channel?.handleMessage(
+          socket.data.channel?.receive(
             new PongWebSocketFrame(ByteBuf.wrap(data)),
+            data.length,
           )
         },
         /**
@@ -543,20 +416,55 @@ export class WebSocketBootstrap {
          * @param socket the socket
          */
         drain: (socket: ServerWebSocket<WebSocketState>): void => {
-          socket.data.channel?.handleDrain()
+          socket.data.channel?.drained()
         },
         /**
          * Winds the channel down
          * @param socket the socket
          */
         close: (socket: ServerWebSocket<WebSocketState>): void => {
-          const channel = socket.data.channel
-          if (channel === null) return
-          children.delete(channel)
-          void channel.handleClose()
+          gate.release(socket.data.address)
+          socket.data.channel?.ended()
         },
       },
     })
+  }
+
+  /**
+   * Builds a socket's channel, runs setup and tells the pipeline the handshake is done
+   * @param socket the new socket
+   * @param initializer builds the pipeline
+   * @param children open channels
+   * @param topics shared with every channel
+   * @param pooled whether binary frames are reused
+   */
+  private open(
+    socket: ServerWebSocket<WebSocketState>,
+    initializer: ChannelSetup<WebSocketChannel>,
+    children: Set<WebSocketChannel>,
+    topics: WebSocketTopics,
+    pooled: boolean,
+  ): void {
+    const channel = new WebSocketChannel(
+      socket,
+      this.childSettings,
+      topics,
+      pooled,
+    )
+    socket.data.channel = channel
+    children.add(channel)
+    void channel.closed.then((): void => {
+      children.delete(channel)
+    })
+
+    channel.activate((): void => {
+      initializer(channel)
+    })
+    if (!channel.isActive) return
+
+    channel.pipeline.fireUserEventTriggered(
+      WebSocketBootstrap.handshakeOf(socket.data),
+    )
   }
 
   /**

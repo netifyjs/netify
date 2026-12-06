@@ -52,7 +52,7 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
   private readonly target: URL
 
   /**
-   * Subprotocols we ask for
+   * Subprotocols to ask for
    */
   private readonly subprotocols: readonly string[]
 
@@ -123,11 +123,11 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
    * Lets the channel go active, then sends the upgrade with a new key
    * @param context where the upgrade goes
    */
-  public override async channelActive(context: HandlerContext): Promise<void> {
-    await context.fireChannelActive()
+  public override channelActive(context: HandlerContext): void {
+    context.fireChannelActive()
 
     this.key = new WebSocketKey()
-    await context.writeAndFlush(this.request())
+    context.writeAndFlush(this.request())
   }
 
   /**
@@ -135,26 +135,23 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
    * @param context the handler's context
    * @param message usually a FullHttpResponse
    */
-  protected async readMessage(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  protected readMessage(context: HandlerContext, message: unknown): void {
     if (this.upgraded || !(message instanceof FullHttpResponse)) {
-      await context.fireChannelRead(message)
+      context.fireChannelRead(message)
       return
     }
 
     const reason = this.refusal(message)
     if (reason !== null) {
-      await context.close()
+      void context.close()
       throw new HandshakeError(reason)
     }
 
-    await this.upgrade(context, message)
+    this.upgrade(context, message)
   }
 
   /**
-   * GET with our key, version 13 and any extra headers
+   * GET with the key, version 13 and any extra headers
    */
   private request(): FullHttpRequest {
     const { pathname, search, host } = this.target
@@ -178,8 +175,8 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
   }
 
   /**
-   * Needs 101, the right Upgrade and Connection, a matching accept key and a subprotocol we offered
-   * @param response reply to our upgrade
+   * Needs 101, the right Upgrade and Connection, a matching accept key and a subprotocol that was offered
+   * @param response reply to the upgrade
    */
   private refusal(response: FullHttpResponse): string | null {
     const { headers } = response
@@ -208,10 +205,7 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
    * @param context the handler's context
    * @param response the accepted 101
    */
-  private async upgrade(
-    context: HandlerContext,
-    response: FullHttpResponse,
-  ): Promise<void> {
+  private upgrade(context: HandlerContext, response: FullHttpResponse): void {
     const subprotocol = response.headers.get('sec-websocket-protocol')?.trim()
 
     const upgrade = new WebSocketUpgrade(context.pipeline)
@@ -222,7 +216,7 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
          */
         expectMaskedFrames: false,
         /**
-         * Our payload cap
+         * Payload cap
          */
         maxFramePayloadLength: this.maxFramePayloadLength,
         /**
@@ -238,13 +232,13 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
       }),
     )
     this.upgraded = true
-    await context.fireUserEventTriggered(
+    context.fireUserEventTriggered(
       new WebSocketHandshakeComplete(
         `${this.target.pathname}${this.target.search}`,
         response.headers,
         subprotocol ?? null,
       ),
     )
-    await upgrade.release()
+    upgrade.release()
   }
 }

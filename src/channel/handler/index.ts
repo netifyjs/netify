@@ -1,6 +1,11 @@
 import type { HandlerContext } from '../context/index.ts'
 
 /**
+ * What an inbound method gives back, a promise only for async work
+ */
+export type Outcome = void | Promise<void>
+
+/**
  * Hooks every handler can have, inbound or outbound
  */
 export type LifecycleCallbacks = {
@@ -8,13 +13,13 @@ export type LifecycleCallbacks = {
    * Good place to set up timers or per-channel state
    * @param context the slot the handler was just given
    */
-  handlerAdded?(context: HandlerContext): void | Promise<void>
+  handlerAdded?(context: HandlerContext): void
 
   /**
    * Clean up anything handlerAdded started
    * @param context the slot that's going away
    */
-  handlerRemoved?(context: HandlerContext): void | Promise<void>
+  handlerRemoved?(context: HandlerContext): void
 }
 
 /**
@@ -25,52 +30,46 @@ export type InboundHandler<I = unknown> = {
    * The connection is up and ready to use
    * @param context pipeline position
    */
-  channelActive?(context: HandlerContext): void | Promise<void>
+  channelActive?(context: HandlerContext): Outcome
 
   /**
    * The connection has gone, no more reads or writes
    * @param context pipeline position
    */
-  channelInactive?(context: HandlerContext): void | Promise<void>
+  channelInactive?(context: HandlerContext): Outcome
 
   /**
    * Called once per message, bytes or whatever earlier decoders produced
    * @param context where to pass things on
    * @param message whatever came in
    */
-  channelRead?(context: HandlerContext, message: I): void | Promise<void>
+  channelRead?(context: HandlerContext, message: I): Outcome
 
   /**
    * Fires after the reads from one socket chunk are done
    * @param context where to pass things on
    */
-  channelReadComplete?(context: HandlerContext): void | Promise<void>
+  channelReadComplete?(context: HandlerContext): Outcome
 
   /**
    * Check channel.isWritable to see which way it went
    * @param context where to pass things on
    */
-  channelWritabilityChanged?(context: HandlerContext): void | Promise<void>
+  channelWritabilityChanged?(context: HandlerContext): Outcome
 
   /**
    * Catches custom events like idle notifications
    * @param context where to pass things on
    * @param event anything fired with fireUserEventTriggered
    */
-  userEventTriggered?(
-    context: HandlerContext,
-    event: unknown,
-  ): void | Promise<void>
+  userEventTriggered?(context: HandlerContext, event: unknown): Outcome
 
   /**
-   * Something upstream threw or rejected
-   * @param context where to pass the error on if you don't want it
+   * Something threw further down the line
+   * @param context where to pass things on
    * @param error whatever was thrown
    */
-  exceptionCaught?(
-    context: HandlerContext,
-    error: unknown,
-  ): void | Promise<void>
+  exceptionCaught?(context: HandlerContext, error: unknown): Outcome
 } & LifecycleCallbacks
 
 /**
@@ -78,44 +77,37 @@ export type InboundHandler<I = unknown> = {
  */
 export type OutboundHandler<O = unknown> = {
   /**
-   * Transform or inspect a message on its way out, then pass it on
-   * @param context where to pass the write on
-   * @param message what's being sent
+   * Turns a message into something the next handler takes
+   * @param context where to pass things on
+   * @param message what the app or a later handler wrote
    */
-  write?(context: HandlerContext, message: O): Promise<void>
+  write?(context: HandlerContext, message: O): void
 
   /**
-   * Takes sync writes directly, false to route them through write
-   * @param context where the write is going
-   * @param message what's being sent
+   * Asks for everything written so far to go out
+   * @param context where to pass things on
    */
-  writeSync?(context: HandlerContext, message: O): boolean
+  flush?(context: HandlerContext): void
 
   /**
-   * Asked to push queued writes out to the socket
-   * @param context where to pass the flush on
+   * Starts closing the connection
+   * @param context where to pass things on
    */
-  flush?(context: HandlerContext): Promise<void>
-
-  /**
-   * Asked to shut the connection down
-   * @param context where to pass the close on
-   */
-  close?(context: HandlerContext): Promise<void>
+  close?(context: HandlerContext): void
 } & LifecycleCallbacks
 
 /**
- * Anything you can add to a pipeline
+ * Anything that can sit in a pipeline
  */
 export type ChannelHandler = InboundHandler | OutboundHandler
 
 /**
- * For handlers that sit on both directions, like codecs
+ * A handler that sees both directions
  */
 export type DuplexHandler = InboundHandler & OutboundHandler
 
 /**
- * Method names like channelRead or exceptionCaught
+ * Names of the inbound events
  */
 export type InboundEvent = Exclude<
   keyof InboundHandler,
@@ -123,7 +115,7 @@ export type InboundEvent = Exclude<
 >
 
 /**
- * Method names like write, flush and close
+ * Names of the outbound events
  */
 export type OutboundEvent = Exclude<
   keyof OutboundHandler,

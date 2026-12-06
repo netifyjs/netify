@@ -15,14 +15,9 @@ describe('HttpClientCodec', (): void => {
       new HttpClientCodec(),
       new HttpObjectAggregator(64),
     )
-    await harness.ready
 
-    await harness.channel.writeAndFlush(
-      new FullHttpRequest(HttpMethod.HEAD, '/'),
-    )
-    await harness.channel.writeAndFlush(
-      new FullHttpRequest(HttpMethod.GET, '/'),
-    )
+    harness.channel.writeAndFlush(new FullHttpRequest(HttpMethod.HEAD, '/'))
+    harness.channel.writeAndFlush(new FullHttpRequest(HttpMethod.GET, '/'))
     await harness.feed(
       'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n',
       'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',

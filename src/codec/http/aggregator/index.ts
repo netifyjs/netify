@@ -1,5 +1,4 @@
 import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
-import { resolved } from '../../../channel/resolved/index.ts'
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { DecoderError } from '../../error/index.ts'
@@ -25,7 +24,7 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
   private readonly maxContentLength: number
 
   /**
-   * Head we're collecting a body for, or null
+   * Head whose body is being collected, or null
    */
   private message: HttpMessage | null
 
@@ -73,32 +72,38 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
    * @param context where full messages go
    * @param message whatever the decoder produced
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (this.refused) return resolved
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (this.refused) return
     if (
       message instanceof FullHttpRequest ||
       message instanceof FullHttpResponse
     ) {
-      return context.fireChannelRead(message)
+      context.fireChannelRead(message)
+      return
     }
-    if (message instanceof HttpMessage) return this.begin(context, message)
-    if (message instanceof HttpContent) return this.append(context, message)
 
-    return context.fireChannelRead(message)
+    if (message instanceof HttpMessage) {
+      this.begin(context, message)
+      return
+    }
+
+    if (message instanceof HttpContent) {
+      this.append(context, message)
+      return
+    }
+
+    context.fireChannelRead(message)
   }
 
   /**
-   * Throws away a half built message when the connection drops
+   * Throws away a half built message after the connection drops
    * @param context the handler's context
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.message = null
     this.content = null
 
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -106,26 +111,24 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
    * @param context used for 100 Continue and 413 replies
    * @param message head that has arrived
    */
-  private begin(context: HandlerContext, message: HttpMessage): Promise<void> {
+  private begin(context: HandlerContext, message: HttpMessage): void {
     this.discarding = false
     this.message = null
 
     const length = message.contentLength()
     if (length !== null && length > this.maxContentLength) {
-      return this.oversized(context, message, true)
+      this.oversized(context, message, true)
+      return
     }
 
     if (message instanceof HttpRequest && this.expectsContinue(message)) {
       message.headers.remove('expect')
-      context.writeAndFlushSync(
-        new FullHttpResponse(HttpResponseStatus.CONTINUE),
-      )
+      context.writeAndFlush(new FullHttpResponse(HttpResponseStatus.CONTINUE))
     }
 
     this.message = message
     this.content = null
     this.expected = length ?? 0
-    return resolved
   }
 
   /**
@@ -133,20 +136,25 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
    * @param context where the full message goes
    * @param content next piece of the body
    */
-  private append(context: HandlerContext, content: HttpContent): Promise<void> {
+  private append(context: HandlerContext, content: HttpContent): void {
     const last = content instanceof LastHttpContent
     if (this.discarding) {
       this.discarding = !last
-      return resolved
+      return
     }
 
     const message = this.message
-    if (message === null) return context.fireChannelRead(content)
+    if (message === null) {
+      context.fireChannelRead(content)
+      return
+    }
+
     const size =
       (this.content?.readableBytes ?? 0) + content.content.readableBytes
     if (size > this.maxContentLength) {
       this.message = null
-      return this.oversized(context, message, !last)
+      this.oversized(context, message, !last)
+      return
     }
 
     if (content.content.isReadable()) {
@@ -154,7 +162,7 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
       this.content.writeBytes(content.content)
     }
 
-    if (!(content instanceof LastHttpContent)) return resolved
+    if (!(content instanceof LastHttpContent)) return
 
     const full = this.complete(
       message,
@@ -163,12 +171,12 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
     )
     this.message = null
     this.content = null
-    return context.fireChannelRead(full)
+    context.fireChannelRead(full)
   }
 
   /**
    * Puts the full message together, swapping chunked encoding for a Content-Length
-   * @param message head we've been collecting for
+   * @param message head the body belongs to
    * @param content the whole body
    * @param trailers from the last chunk
    */
@@ -241,11 +249,11 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
    * @param message head of the oversized message
    * @param discard true if more body chunks are still on the way
    */
-  private async oversized(
+  private oversized(
     context: HandlerContext,
     message: HttpMessage,
     discard: boolean,
-  ): Promise<void> {
+  ): void {
     this.discarding = discard
     this.content = null
     if (!(message instanceof HttpRequest)) {
@@ -259,7 +267,7 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
     )
     response.setContentLength(0)
     response.headers.set('Connection', 'close')
-    await context.writeAndFlush(response)
-    await context.close()
+    context.writeAndFlush(response)
+    void context.close()
   }
 }

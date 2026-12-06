@@ -85,7 +85,7 @@ describe('HttpServerCodec', (): void => {
     await client.feed('NOT A RESPONSE\r\n\r\n')
 
     expect<string>(silent.transport.text()).toBe('')
-    expect<boolean>(silent.transport.ended).toBe(false)
+    expect<boolean>(silent.transport.ended).toBe(true)
     expect<string[]>(silent.errors()).toEqual(['Request line is invalid'])
     expect<string>(client.transport.text()).toBe('')
     expect<string[]>(client.errors()).toEqual(['Status line is invalid'])
@@ -100,11 +100,11 @@ describe('HttpServerCodec', (): void => {
     head.setContentLength(5)
 
     await done.feed('GET /one HTTP/1.1\r\n\r\n')
-    await done.channel.writeAndFlush(finished)
+    done.channel.writeAndFlush(finished)
     await done.feed('BROKEN\r\n\r\n')
     await half.feed('GET /one HTTP/1.1\r\n\r\n')
-    void half.channel.write(head)
-    await half.channel.flush()
+    half.channel.write(head)
+    half.channel.flush()
     await half.feed('BROKEN\r\n\r\n')
 
     expect<string>(done.transport.text()).toBe(

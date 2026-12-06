@@ -15,11 +15,8 @@ export class TextDecoderHandler extends InboundHandlerAdapter {
    * @param context where the result goes
    * @param message probably a buffer
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return context.fireChannelRead(
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    context.fireChannelRead(
       message instanceof ByteBuf ? message.toString() : message,
     )
   }
@@ -35,11 +32,8 @@ export class UpperHandler extends InboundHandlerAdapter {
    * @param context next handler along
    * @param message hopefully a string
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return context.fireChannelRead(
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    context.fireChannelRead(
       typeof message === 'string' ? message.toUpperCase() : message,
     )
   }
@@ -55,11 +49,8 @@ export class TextEncoderHandler extends OutboundHandlerAdapter {
    * @param context where to write next
    * @param message string to encode, or anything else to forward
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return context.write(
+  public override write(context: HandlerContext, message: unknown): void {
+    context.write(
       typeof message === 'string' ? ByteBuf.fromString(message) : message,
     )
   }
@@ -90,11 +81,8 @@ export class PrefixHandler extends OutboundHandlerAdapter {
    * @param context where to write next
    * @param message outgoing message
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return context.write(
+  public override write(context: HandlerContext, message: unknown): void {
+    context.write(
       typeof message === 'string' ? `${this.prefix}${message}` : message,
     )
   }
@@ -111,7 +99,7 @@ export class EchoHandler extends InboundHandlerAdapter {
    * @param message what to echo
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
-    void context.writeAndFlush(message)
+    context.writeAndFlush(message)
   }
 }
 

@@ -3,7 +3,11 @@ import { Packr } from 'msgpackr'
 import protobuf from 'protobufjs'
 
 import { ByteBuf } from '../../../src/buffer/index.ts'
-import { MessagePackCodec, ProtobufCodec } from '../../../src/codec/index.ts'
+import {
+  DecoderError,
+  MessagePackCodec,
+  ProtobufCodec,
+} from '../../../src/codec/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 /**
@@ -44,7 +48,8 @@ describe('ProtobufCodec', (): void => {
     new protobuf.Root().add(type)
     const harness = new Harness(new ProtobufCodec<Move>(type, isMove))
 
-    await harness.channel.writeAndFlush(move)
+    harness.channel.writeAndFlush(move)
+    await harness.channel.flushed()
     await harness.feed(Uint8Array.from(harness.transport.written()))
 
     expect<unknown>(harness.recorder.messages[0]).toMatchObject(move)
@@ -57,12 +62,24 @@ describe('MessagePackCodec', (): void => {
       new MessagePackCodec<Move>(new Packr({ useRecords: true }), isMove),
     )
 
-    await harness.channel.writeAndFlush(move)
+    harness.channel.writeAndFlush(move)
+    await harness.channel.flushed()
     const encoded = Uint8Array.from(harness.transport.written())
     await harness.feed(encoded)
-    await harness.channel.writeAndFlush(ByteBuf.fromString('raw'))
+    harness.channel.writeAndFlush(ByteBuf.fromString('raw'))
+    await harness.channel.flushed()
 
     expect<unknown[]>(harness.recorder.messages).toEqual([move])
     expect<string>(harness.transport.text().slice(-3)).toBe('raw')
+  })
+
+  test('refuses values of the wrong shape', async (): Promise<void> => {
+    const packer = new Packr({ useRecords: true })
+    const harness = new Harness(new MessagePackCodec<Move>(packer, isMove))
+
+    await harness.feed(packer.pack(['not', 'a', 'move']))
+
+    expect<unknown[]>(harness.recorder.messages).toEqual([])
+    expect<unknown>(harness.recorder.errors[0]).toBeInstanceOf(DecoderError)
   })
 })

@@ -20,7 +20,7 @@ export type WebSocketEncoderOptions = {
  */
 export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> {
   /**
-   * Adds a random mask key to each frame when set
+   * Whether each frame gets a random mask key
    */
   private readonly maskPayload: boolean
 
@@ -35,12 +35,12 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   }
 
   /**
-   * Pool of random bytes for mask keys, so we don't call into crypto every frame
+   * Pool of random bytes for mask keys
    */
   private static readonly entropy: Uint8Array = new Uint8Array(4096)
 
   /**
-   * Offset of the next fresh byte, starting full so the first call fills the pool
+   * Offset of the next fresh byte, past the end to start with
    */
   private static cursor = 4096
 
@@ -97,7 +97,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   }
 
   /**
-   * Hands out the offset of four fresh bytes in the pool, refilling it when it runs dry
+   * Offset of four fresh bytes in the pool
    */
   private static nextKey(): number {
     if (
@@ -122,36 +122,35 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   }
 
   /**
-   * Writes a small frame in place
-   * @param context where the write is going
+   * Bytes a small frame takes in place, or -1 for a large or invalid one
    * @param message frame going out
    */
-  public override writeSync(
-    context: HandlerContext,
-    message: unknown,
-  ): boolean {
-    if (!(message instanceof WebSocketFrame)) return false
-    if (!context.writesToSocket) return super.writeSync(context, message)
+  protected override measure(message: WebSocketFrame): number {
+    const length = message.content.readableBytes
+    if (length > 0xffff) return -1
+    if (message.isControl && (length > 125 || !message.finalFragment)) {
+      return -1
+    }
 
+    return 2 + (length < 126 ? 0 : 2) + (this.maskPayload ? 4 : 0) + length
+  }
+
+  /**
+   * Writes the header and payload of a measured frame in place
+   * @param message frame going out
+   * @param target the outbound slab
+   * @param offset where the frame starts
+   */
+  protected override encodeInto(
+    message: WebSocketFrame,
+    target: Uint8Array,
+    offset: number,
+  ): number {
     const content = message.content
     const length = content.readableBytes
-    const control = message.isControl
-    if (length > 0xffff || (control && length > 125)) {
-      return super.writeSync(context, message)
-    }
-
-    if (control && !message.finalFragment) {
-      return super.writeSync(context, message)
-    }
-
     const extended = length < 126 ? 0 : 2
-    const header = 2 + extended + (this.maskPayload ? 4 : 0)
-    const channel = context.channel
-    const offset = channel.reserve(header + length)
-    if (offset < 0) return super.writeSync(context, message)
-
-    const target = channel.stagingBuffer
     const mask = this.maskPayload ? 0x80 : 0
+
     target[offset] = (message.finalFragment ? 0x80 : 0) | message.opcode
     if (extended === 0) {
       target[offset + 1] = mask | length
@@ -162,8 +161,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     }
 
     this.stagePayload(content, target, offset + 2 + extended, length)
-    channel.commitStaged()
-    return true
+    return 2 + extended + (this.maskPayload ? 4 : 0) + length
   }
 
   /**

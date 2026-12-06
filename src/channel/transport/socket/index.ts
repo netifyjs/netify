@@ -2,45 +2,38 @@ import type { Transport } from '../index.ts'
 import type { Socket } from 'bun'
 
 /**
- * Thin wrapper that lets a Bun TCP or Unix socket act as a transport
+ * A Bun TCP or unix socket under a channel
  * @class
  */
 export class SocketTransport implements Transport {
   /**
-   * Always false, streams have no packet boundaries
-   */
-  public readonly datagram: boolean
-
-  /**
-   * The Bun socket everything is delegated to
+   * The Bun socket
    */
   private readonly socket: Socket<unknown>
 
   /**
-   * Wraps a socket Bun has already opened
-   * @param socket from Bun's open or connect callback
+   * @param socket the Bun socket
    */
   public constructor(socket: Socket<unknown>) {
     this.socket = socket
-    this.datagram = false
   }
 
   /**
-   * Straight from Bun, read on every access
+   * Peer IP
    */
   public get remoteAddress(): string {
     return this.socket.remoteAddress
   }
 
   /**
-   * Straight from Bun, read on every access
+   * Peer port
    */
   public get remotePort(): number {
     return this.socket.remotePort
   }
 
   /**
-   * Bun may take only part of it, the return value says how much
+   * Hands bytes to the socket
    * @param bytes what to send
    */
   public write(bytes: Uint8Array): number {
@@ -48,7 +41,7 @@ export class SocketTransport implements Transport {
   }
 
   /**
-   * Sends part of an array, Bun takes the offset and length as they are
+   * Hands part of an array to the socket
    * @param bytes the array
    * @param offset where to start
    * @param length how many bytes
@@ -58,21 +51,22 @@ export class SocketTransport implements Transport {
   }
 
   /**
-   * Asks Bun to close the socket
+   * Half-closes the socket
    */
   public end(): void {
     this.socket.end()
   }
 
   /**
-   * Stops Bun delivering data until resume
+   * Stops reading, the kernel holds back the peer
    */
-  public pause(): void {
+  public pause(): boolean {
     this.socket.pause()
+    return true
   }
 
   /**
-   * Lets data flow again after a pause
+   * Reads again
    */
   public resume(): void {
     this.socket.resume()

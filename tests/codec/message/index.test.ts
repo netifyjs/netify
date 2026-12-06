@@ -10,7 +10,6 @@ import {
   StringEncoder,
 } from '../../../src/codec/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
-import { caught } from '../../fixtures/rejection/index.ts'
 
 /**
  * Splits a string on spaces
@@ -74,12 +73,12 @@ class NumberEncoder extends MessageToMessageEncoder<number> {
 }
 
 describe('MessageToMessageDecoder', (): void => {
-  test('turns one message into many', async (): Promise<void> => {
+  test('turns one message into many', (): void => {
     const harness = new Harness(new WordDecoder())
 
-    await harness.channel.pipeline.fireChannelRead('one two')
-    await harness.channel.pipeline.fireChannelRead(7)
-    await harness.channel.pipeline.fireChannelRead('bad')
+    harness.channel.pipeline.fireChannelRead('one two')
+    harness.channel.pipeline.fireChannelRead(7)
+    harness.channel.pipeline.fireChannelRead('bad')
 
     expect<unknown[]>(harness.recorder.messages).toEqual(['one', 'two', 7])
     expect<string[]>(harness.errors()).toEqual(['Decoding failed'])
@@ -87,18 +86,7 @@ describe('MessageToMessageDecoder', (): void => {
 })
 
 describe('MessageToMessageEncoder', (): void => {
-  test('writes every encoded message, sync or not', async (): Promise<void> => {
-    const harness = new Harness(new NumberEncoder())
-
-    await harness.channel.writeAndFlush(5)
-    await harness.channel.writeAndFlush(12)
-    await harness.channel.writeAndFlush(Uint8Array.of(1))
-    const error = await caught(harness.channel.writeAndFlush(0))
-
-    expect<number[]>(harness.transport.written()).toEqual([5, 12, 12, 1])
-    expect<string>(error.message).toBe('Encoder wrote nothing')
-    expect<boolean>(error instanceof EncoderError).toBe(true)
-
+  test('writes every encoded message and reports failures', async (): Promise<void> => {
     const numbers = new Harness(new NumberEncoder())
     const texts = new Harness(new StringEncoder())
     const picky = new Harness(
@@ -123,16 +111,18 @@ describe('MessageToMessageEncoder', (): void => {
     )
 
     for (const message of [5, 12, Uint8Array.of(1), 0]) {
-      numbers.channel.writeSync(message)
+      numbers.channel.writeAndFlush(message)
     }
 
-    await numbers.channel.flush()
-    texts.channel.writeSync('café')
-    await texts.channel.flush()
-    picky.channel.writeSync('no')
+    texts.channel.writeAndFlush('café')
+    picky.channel.writeAndFlush('no')
+    await Promise.all([numbers.channel.flushed(), texts.channel.flushed()])
 
     expect<number[]>(numbers.transport.written()).toEqual([5, 12, 12, 1])
     expect<string[]>(numbers.errors()).toEqual(['Encoder wrote nothing'])
+    expect<boolean>(numbers.recorder.errors[0] instanceof EncoderError).toBe(
+      true,
+    )
     expect<string>(texts.transport.text()).toBe('café')
     expect<string[]>(picky.errors()).toEqual(['Encoding failed'])
     expect<boolean>(picky.recorder.errors[0] instanceof EncoderError).toBe(true)

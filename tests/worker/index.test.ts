@@ -14,6 +14,7 @@ import { caught } from '../fixtures/rejection/index.ts'
 const square = new URL('../fixtures/square/index.ts', import.meta.url).href
 const thread = new URL('../fixtures/thread/index.ts', import.meta.url).href
 const flaky = new URL('../fixtures/flaky/index.ts', import.meta.url).href
+const stall = new URL('../fixtures/stall/index.ts', import.meta.url).href
 const pools: WorkerPool<number, number>[] = []
 const groups: WorkerGroup[] = []
 
@@ -106,6 +107,33 @@ describe('WorkerPool', (): void => {
       running: 0,
       queued: 0,
       completed: 5,
+      failed: 1,
+      restarts: 1,
+    })
+  })
+
+  test('replaces a thread stuck on a job and keeps a long backlog moving', async (): Promise<void> => {
+    const pool = new WorkerPool<number, number>({
+      script: stall,
+      workers: 1,
+      jobTimeout: 200,
+      maxQueued: 10_000,
+    })
+    pools.push(pool)
+
+    const stuck = await caught(pool.run(-1))
+    const doubled = await Promise.all(
+      Array.from({ length: 5000 }, (_: unknown, index: number) =>
+        pool.run(index),
+      ),
+    )
+
+    expect<string>(stuck.message).toBe('Job timed out')
+    expect<number | undefined>(doubled[4999]).toBe(9998)
+    expect<WorkerPoolStats>(pool.stats).toEqual({
+      running: 0,
+      queued: 0,
+      completed: 5000,
       failed: 1,
       restarts: 1,
     })

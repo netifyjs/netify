@@ -45,46 +45,33 @@ describe('IdleStateHandler', (): void => {
     ).toEqual(['reader:true', 'reader:false'])
     expect<IdleStateEvent[]>(busy).toEqual([])
 
-    const slow: IdleStateEvent[] = []
     const stuck: IdleStateEvent[] = []
-    const reader = new Harness(new IdleStateHandler({ readerIdle: 30 }), {
-      /**
-       * Takes longer than the timeout
-       */
-      channelRead: async (): Promise<void> => {
-        await Bun.sleep(50)
-      },
-      /**
-       * Keeps idle events, drops the rest
-       * @param context not used
-       * @param event whatever was fired
-       */
-      userEventTriggered: (context: HandlerContext, event: unknown): void => {
-        if (event instanceof IdleStateEvent) slow.push(event)
-      },
-    })
-    const writer = new Harness(new IdleStateHandler({ writerIdle: 20 }), {
-      /**
-       * Keeps idle events, drops the rest
-       * @param context not used
-       * @param event whatever was fired
-       */
-      userEventTriggered: (context: HandlerContext, event: unknown): void => {
-        if (event instanceof IdleStateEvent) stuck.push(event)
-      },
-    })
-    await writer.ready
+    const flowing: IdleStateEvent[] = []
+    const watch = (events: IdleStateEvent[]): Harness =>
+      new Harness(new IdleStateHandler({ writerIdle: 20 }), {
+        /**
+         * Keeps idle events, drops the rest
+         * @param context not used
+         * @param event whatever was fired
+         */
+        userEventTriggered: (context: HandlerContext, event: unknown): void => {
+          if (event instanceof IdleStateEvent) events.push(event)
+        },
+      })
+    const unflushed = watch(stuck)
+    const flushed = watch(flowing)
 
     const writing = setInterval((): void => {
-      writer.channel.writeSync(Uint8Array.of(1))
+      unflushed.channel.write(Uint8Array.of(1))
+      flushed.channel.writeAndFlush(Uint8Array.of(1))
     }, 5)
-    await reader.feed([1], [2])
+    await Bun.sleep(60)
     clearInterval(writing)
-    expect<number>(writer.transport.written().length).toBe(0)
-    await Promise.all([reader.channel.close(), writer.channel.close()])
+    expect<number>(unflushed.transport.written().length).toBe(0)
+    await Promise.all([unflushed.channel.close(), flushed.channel.close()])
 
-    expect<IdleStateEvent[]>(slow).toEqual([])
     expect<number>(stuck.length).toBeGreaterThan(0)
+    expect<IdleStateEvent[]>(flowing).toEqual([])
 
     for (const timeout of [Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31]) {
       expect<() => IdleStateHandler>(

@@ -1,7 +1,7 @@
 import { ByteBuf } from '../../../../buffer/index.ts'
 
 /**
- * Anything we can turn into body bytes, strings go in as UTF-8
+ * Anything that can become body bytes, strings go in as UTF-8
  */
 export type ContentSource = ByteBuf | Uint8Array | string
 

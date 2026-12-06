@@ -29,32 +29,11 @@ export abstract class MessageToMessageEncoder<
    * @param context where the results get written
    * @param message anything heading out
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (!this.accepts(message)) return context.write(message)
-
-    const out = this.spare ?? []
-    this.spare = null
-    try {
-      const failure = this.fill(context, message, out)
-      if (failure !== null) return Promise.reject(failure)
-
-      return MessageToMessageEncoder.send<O>(context, out)
-    } finally {
-      out.length = 0
-      this.spare = out
+  public override write(context: HandlerContext, message: unknown): void {
+    if (!this.accepts(message)) {
+      context.write(message)
+      return
     }
-  }
-
-  /**
-   * Encodes and writes without a promise, false for other messages
-   * @param context where the results get written
-   * @param message anything heading out
-   */
-  public writeSync(context: HandlerContext, message: unknown): boolean {
-    if (!this.accepts(message)) return false
 
     const out = this.spare ?? []
     this.spare = null
@@ -62,13 +41,11 @@ export abstract class MessageToMessageEncoder<
       const failure = this.fill(context, message, out)
       if (failure !== null) throw failure
 
-      for (const encoded of out) context.writeSync(encoded)
+      for (const encoded of out) context.write(encoded)
     } finally {
       out.length = 0
       this.spare = out
     }
-
-    return true
   }
 
   /**
@@ -91,30 +68,6 @@ export abstract class MessageToMessageEncoder<
     }
 
     return out.length === 0 ? new EncoderError('Encoder wrote nothing') : null
-  }
-
-  /**
-   * Writes every result
-   * @param context where the results get written
-   * @param out what encode produced
-   */
-  private static send<O>(
-    context: HandlerContext,
-    out: readonly O[],
-  ): Promise<void> {
-    if (out.length === 1) return context.write(out[0])
-
-    return MessageToMessageEncoder.all(
-      out.map((encoded: O): Promise<void> => context.write(encoded)),
-    )
-  }
-
-  /**
-   * Settles after every write
-   * @param writes one promise per result
-   */
-  private static async all(writes: Promise<void>[]): Promise<void> {
-    await Promise.all<Promise<void>[]>(writes)
   }
 
   /**

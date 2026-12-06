@@ -5,6 +5,7 @@ import { join } from 'node:path'
 
 import { Cluster } from '../../src/cluster/index.ts'
 import { ShardLink, ShardMap } from '../../src/shard/index.ts'
+import { type LogEntry, MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
 
 const port = 24000 + Math.floor(Math.random() * 1000)
@@ -430,6 +431,93 @@ describe('ShardLink', (): void => {
        */
       recursive: true,
     })
+  })
+
+  test('keeps frames whole and in step at every size, sealed or not', async (): Promise<void> => {
+    const base = 31000 + Math.floor(Math.random() * 1000)
+    const sizes = [1, 1018, 1019, 1020, 4096, 70_000, 600_000, 3]
+
+    for (const secret of [undefined, 'hush']) {
+      const peers = [
+        { hostname: '127.0.0.1', port: base },
+        { hostname: '127.0.0.1', port: base + 1 },
+      ]
+      const options = secret === undefined ? { insecure: true } : { secret }
+      const first = await ShardLink.open({ id: 0, peers, ...options })
+      const second = await ShardLink.open({ id: 1, peers, ...options })
+      const heard: number[] = []
+      second.onBytes('blob', (bytes: Uint8Array): void => {
+        heard.push(
+          bytes.every((value: number): boolean => value === 7)
+            ? bytes.length
+            : -1,
+        )
+      })
+
+      for (const size of sizes) {
+        first.sendBytes(1, 'blob', new Uint8Array(size).fill(7))
+      }
+
+      while (heard.length < sizes.length) await Bun.sleep(5)
+
+      expect<number[]>(heard).toEqual(sizes)
+      await Promise.all([first.close(), second.close()])
+    }
+  })
+
+  test('logs a throwing listener and still delivers the rest of the batch', async (): Promise<void> => {
+    const base = 32000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const logger = new MemoryLogger()
+    const first = await ShardLink.open({ id: 0, peers })
+    const second = await ShardLink.open({ id: 1, peers, logger })
+    const heard: string[] = []
+    second
+      .on('note', (data: unknown): void => {
+        if (data === 'bad') throw new Error('Listener broke')
+        heard.push(String(data))
+      })
+      .handle('add', (data: unknown): number => Number(data) + 1)
+
+    first.send(1, 'note', 'one')
+    first.send(1, 'note', 'bad')
+    const answer = first.request<number>(1, 'add', 1)
+    first.send(1, 'note', 'two')
+
+    expect<number>(await answer).toBe(2)
+    while (heard.length < 2) await Bun.sleep(5)
+
+    expect<string[]>(heard).toEqual(['one', 'two'])
+    expect<string[]>(
+      logger.entries.map((entry: LogEntry): string => entry.message),
+    ).toEqual(['Shard listener failed'])
+    await Promise.all([first.close(), second.close()])
+  })
+
+  test('sends what was queued before it closes', async (): Promise<void> => {
+    const base = 33000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const first = await ShardLink.open({ id: 0, peers })
+    const second = await ShardLink.open({ id: 1, peers })
+    const heard: string[] = []
+    second.on('note', (data: unknown): void => {
+      heard.push(String(data))
+    })
+    await first.request<number>(1, 'missing', null).catch((): null => null)
+
+    first.send(1, 'note', 'last')
+    first.sendBytes(1, 'blob', new Uint8Array(4))
+    await first.close()
+    while (heard.length === 0) await Bun.sleep(5)
+
+    expect<string[]>(heard).toEqual(['last'])
+    await second.close()
   })
 
   test('keeps working after a rolling reload', async (): Promise<void> => {

@@ -84,14 +84,9 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
   private readonly initialBytesToStrip: number
 
   /**
-   * Endianness used when reading the length
+   * Endianness of the length field
    */
   private readonly endian: Endian
-
-  /**
-   * Rest of an oversized frame we're still skipping over
-   */
-  private discardRemaining: number
 
   /**
    * Offset plus field width
@@ -115,7 +110,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
       ),
     )
 
-    const reason = LengthFieldBasedFrameDecoder.refusal(options)
+    const reason = this.refusal(options)
     if (reason !== null) throw new RangeError(reason)
 
     this.maxFrameLength = options.maxFrameLength
@@ -125,7 +120,6 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     this.joinFrames = options.joinFrames ?? false
     this.initialBytesToStrip = options.initialBytesToStrip ?? 0
     this.endian = options.endian ?? 'big'
-    this.discardRemaining = 0
     this.headerLength = this.lengthFieldOffset + this.lengthFieldLength
     this.fast = LengthFieldBasedFrameDecoder.layout(
       this.lengthFieldLength,
@@ -152,7 +146,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
    * Catches bad field sizes, offsets and limits up front
    * @param options what the caller passed in
    */
-  private static refusal(options: LengthFieldOptions): string | null {
+  private refusal(options: LengthFieldOptions): string | null {
     const offset = options.lengthFieldOffset ?? 0
     const strip = options.initialBytesToStrip ?? 0
 
@@ -193,7 +187,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     input: ByteBuf,
     out: ByteBuf[],
   ): void {
-    if (this.discardRemaining > 0 || this.fast === 0) {
+    if (this.fast === 0) {
       this.decodeOne(input, out)
       return
     }
@@ -313,11 +307,6 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
    * @param out where finished frames go
    */
   private decodeOne(input: ByteBuf, out: ByteBuf[]): void {
-    if (this.discardRemaining > 0) {
-      this.discard(input)
-      return
-    }
-
     const headerLength = this.headerLength
     const readable = input.readableBytes
     if (readable < headerLength) return
@@ -330,8 +319,6 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     }
 
     if (frameLength > this.maxFrameLength) {
-      this.discardRemaining = frameLength
-      this.discard(input)
       throw new DecoderError('Frame is too large')
     }
 
@@ -355,16 +342,5 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     if (this.fast === 0) return Number(input.getUint64(index, this.endian))
 
     return this.lengthAt(input.array, input.arrayOffset + index)
-  }
-
-  /**
-   * Skips as much of the oversized frame as has arrived
-   * @param input bytes to skip through
-   */
-  private discard(input: ByteBuf): void {
-    const size = Math.min(this.discardRemaining, input.readableBytes)
-
-    input.skipBytes(size)
-    this.discardRemaining -= size
   }
 }

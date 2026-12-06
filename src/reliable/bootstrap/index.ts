@@ -1,5 +1,5 @@
 import type { ChannelOptions } from '../../channel/index.ts'
-import type { ChannelSetup } from '../../channel/initializer/index.ts'
+import type { ChannelSetup } from '../../channel/setup/index.ts'
 import {
   DatagramBootstrap,
   type DatagramBindOptions,
@@ -146,9 +146,9 @@ export class ReliableBootstrap {
 
     return new DatagramBootstrap()
       .options(this.channelSettings)
-      .handler((channel: DatagramChannel): void | Promise<void> => {
+      .handler((channel: DatagramChannel): void => {
         channel.pipeline.addLast<ReliableHandler>('reliable', handler)
-        return setup?.(channel)
+        setup?.(channel)
       })
   }
 }

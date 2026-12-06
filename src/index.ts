@@ -3,6 +3,7 @@ export {
   Dispatcher,
   ReconnectingClient,
   ServerBootstrap,
+  ServerChannel,
 } from './bootstrap/index.ts'
 export type {
   BindOptions,
@@ -16,6 +17,7 @@ export type {
   DispatcherEvents,
   ReconnectEvents,
   ReconnectOptions,
+  ServerAddress,
   SocketData,
   SocketOptions,
 } from './bootstrap/index.ts'
@@ -32,18 +34,17 @@ export {
   AttributeMap,
   Channel,
   ChannelGroup,
-  ChannelInitializer,
   DuplexHandlerAdapter,
+  FlushScheduler,
   HandlerContext,
   InboundHandlerAdapter,
   OutboundHandlerAdapter,
   Pipeline,
   QueueFullError,
-  ServerChannel,
   ShutdownEvent,
   SimpleInboundHandler,
-  pending,
-  resolved,
+  SocketTransport,
+  StreamOutbound,
 } from './channel/index.ts'
 export type {
   ChannelHandler,
@@ -52,15 +53,23 @@ export type {
   ChannelMatcher,
   ChannelOptions,
   ChannelSetup,
-  GroupFailure,
-  GroupResult,
+  Flushable,
   LifecycleCallbacks,
+  Outbound,
+  OutboundEvents,
+  OutboundFactory,
   OutboundHandler,
-  ServerAddress,
+  OutboundLimits,
+  Outcome,
   Transport,
 } from './channel/index.ts'
 export { ConsoleLogger } from './logger/index.ts'
-export type { LogFields, Logger } from './logger/index.ts'
+export type {
+  ConsoleLoggerOptions,
+  LogFields,
+  LogLevel,
+  Logger,
+} from './logger/index.ts'
 export {
   ByteToMessageDecoder,
   DecoderError,
@@ -198,7 +207,7 @@ export type {
   WebSocketOpcodeValue,
   WebSocketServerOptions,
 } from './codec/index.ts'
-export { Cluster } from './cluster/index.ts'
+export { Cluster, RestartPolicy } from './cluster/index.ts'
 export type {
   ClusterOptions,
   ClusterStats,

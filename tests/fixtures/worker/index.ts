@@ -16,8 +16,8 @@ class Greeter extends InboundHandlerAdapter {
    * Sends the worker id as soon as the client connects
    * @param context used to send the greeting
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
-    return context.writeAndFlush(
+  public override channelActive(context: HandlerContext): void {
+    context.writeAndFlush(
       ByteBuf.fromString(`worker ${String(Cluster.workerId)}\n`),
     )
   }

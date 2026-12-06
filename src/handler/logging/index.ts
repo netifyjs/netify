@@ -1,7 +1,6 @@
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
 import { ByteBuf } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
-import type {} from '../../channel/handler/index.ts'
 import type { LogFields, Logger } from '../../logger/index.ts'
 
 /**
@@ -15,7 +14,7 @@ export class LoggingHandler extends DuplexHandlerAdapter {
   private static readonly preview: number = 64
 
   /**
-   * Our own logger if given, otherwise we borrow the pipeline's
+   * Its own logger, or null for the pipeline's
    */
   private readonly logger: Logger | null
 
@@ -69,18 +68,18 @@ export class LoggingHandler extends DuplexHandlerAdapter {
    * Logs it, then carries on
    * @param context where the event carries on
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
+  public override channelActive(context: HandlerContext): void {
     this.log(context, {}, 'Channel became active')
-    return context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Logs it, then carries on
    * @param context where the event carries on
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.log(context, {}, 'Channel became inactive')
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -88,40 +87,35 @@ export class LoggingHandler extends DuplexHandlerAdapter {
    * @param context where the read carries on
    * @param message whatever came in
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     this.log(
       context,
       { message: LoggingHandler.describe(message) },
       'Message was read',
     )
-    return context.fireChannelRead(message)
+    context.fireChannelRead(message)
   }
 
   /**
    * Logs it, then carries on
    * @param context where the event carries on
    */
-  public override channelReadComplete(context: HandlerContext): Promise<void> {
+  public override channelReadComplete(context: HandlerContext): void {
     this.log(context, {}, 'Read batch completed')
-    return context.fireChannelReadComplete()
+    context.fireChannelReadComplete()
   }
 
   /**
    * Includes the new writable state in the log line
    * @param context where the event carries on
    */
-  public override channelWritabilityChanged(
-    context: HandlerContext,
-  ): Promise<void> {
+  public override channelWritabilityChanged(context: HandlerContext): void {
     this.log(
       context,
       { writable: context.channel.isWritable },
       'Writability changed',
     )
-    return context.fireChannelWritabilityChanged()
+    context.fireChannelWritabilityChanged()
   }
 
   /**
@@ -132,13 +126,13 @@ export class LoggingHandler extends DuplexHandlerAdapter {
   public override userEventTriggered(
     context: HandlerContext,
     event: unknown,
-  ): Promise<void> {
+  ): void {
     this.log(
       context,
       { event: LoggingHandler.describe(event) },
       'User event fired',
     )
-    return context.fireUserEventTriggered(event)
+    context.fireUserEventTriggered(event)
   }
 
   /**
@@ -149,9 +143,9 @@ export class LoggingHandler extends DuplexHandlerAdapter {
   public override exceptionCaught(
     context: HandlerContext,
     error: unknown,
-  ): Promise<void> {
+  ): void {
     this.log(context, { err: error }, 'Error was caught')
-    return context.fireExceptionCaught(error)
+    context.fireExceptionCaught(error)
   }
 
   /**
@@ -159,34 +153,31 @@ export class LoggingHandler extends DuplexHandlerAdapter {
    * @param context where the write carries on
    * @param message what's being sent
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override write(context: HandlerContext, message: unknown): void {
     this.log(
       context,
       { message: LoggingHandler.describe(message) },
       'Message was written',
     )
-    return context.write(message)
+    context.write(message)
   }
 
   /**
    * Logs it, then carries on
    * @param context where the flush carries on
    */
-  public override flush(context: HandlerContext): Promise<void> {
+  public override flush(context: HandlerContext): void {
     this.log(context, {}, 'Channel was flushed')
-    return context.flush()
+    context.flush()
   }
 
   /**
    * Logs it, then carries on
    * @param context where the close carries on
    */
-  public override close(context: HandlerContext): Promise<void> {
+  public override close(context: HandlerContext): void {
     this.log(context, {}, 'Channel is closing')
-    return context.close()
+    void context.close()
   }
 
   /**

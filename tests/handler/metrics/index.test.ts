@@ -13,6 +13,7 @@ describe('MetricsHandler', (): void => {
     await first.feed('hello')
     await second.feed('hi')
     await second.channel.close()
+    await first.channel.flushed()
     const snapshot = metrics.snapshot()
     const quiet = metrics.snapshot()
 
@@ -30,12 +31,10 @@ describe('MetricsHandler', (): void => {
     const moving = new MetricsHandler()
     const late = new Harness()
     const early = new Harness(moving)
-    await Promise.all([late.ready, early.ready])
-
     late.channel.pipeline.addFirst<MetricsHandler>('metrics', moving)
     await late.feed('hello')
     await early.feed('hi')
-    early.channel.pipeline.remove<MetricsHandler>('handler0')
+    early.channel.pipeline.remove('handler0')
     const moved = moving.snapshot()
 
     expect<number>(moved.connections).toBe(1)

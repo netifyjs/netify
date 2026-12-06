@@ -4,6 +4,8 @@ import { connect as dial } from 'node:net'
 import {
   ChannelGroup,
   InboundHandlerAdapter,
+  ShutdownEvent,
+  type ChannelOptions,
   type HandlerContext,
 } from '../../src/channel/index.ts'
 import {
@@ -20,7 +22,6 @@ import {
   type WebSocketServer,
 } from '../../src/serve/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
-import { caught } from '../fixtures/rejection/index.ts'
 
 const servers: WebSocketServer[] = []
 
@@ -65,6 +66,31 @@ class RoomHandler extends InboundHandlerAdapter {
   public retains: boolean
 
   /**
+   * Whether to pause reads on the first message and never resume
+   */
+  public stalls: boolean
+
+  /**
+   * Whether to close on a shutdown event
+   */
+  public leaves: boolean
+
+  /**
+   * Text of messages that reached the pipeline
+   */
+  public readonly texts: string[]
+
+  /**
+   * Errors that reached the pipeline
+   */
+  public readonly errors: unknown[]
+
+  /**
+   * Shutdown events seen
+   */
+  public shutdowns: number
+
+  /**
    * Starts empty
    */
   public constructor() {
@@ -77,11 +103,28 @@ class RoomHandler extends InboundHandlerAdapter {
     this.writability = []
     this.frames = []
     this.retains = false
+    this.stalls = false
+    this.leaves = false
+    this.texts = []
+    this.errors = []
+    this.shutdowns = 0
+  }
+
+  /**
+   * Keeps the error
+   * @param _context not used
+   * @param error what went wrong
+   */
+  public override exceptionCaught(
+    _context: HandlerContext,
+    error: unknown,
+  ): void {
+    this.errors.push(error)
   }
 
   /**
    * Notes each writability change
-   * @param context gives us the channel
+   * @param context holds the channel
    */
   public override channelWritabilityChanged(context: HandlerContext): void {
     this.writability.push(context.channel.isWritable)
@@ -93,35 +136,43 @@ class RoomHandler extends InboundHandlerAdapter {
    * @param message a frame
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
+    if (this.stalls && !context.channel.isReadPaused) {
+      context.channel.pauseReads()
+    }
+
     if (message instanceof PingWebSocketFrame) {
       this.pings += 1
     } else if (
       message instanceof TextWebSocketFrame &&
       message.text() === 'flood'
     ) {
-      for (let index = 0; index < 50; index++) {
-        const bytes = new Uint8Array(65536)
-        bytes[0] = index
-        context.writeSync(bytes)
-      }
+      for (const index of range(50)) context.write(numbered(index, 65536))
+      context.flush()
     } else if (message instanceof TextWebSocketFrame) {
-      context.writeSync(new TextWebSocketFrame(`echo: ${message.text()}`))
+      this.texts.push(message.text())
+      context.writeAndFlush(new TextWebSocketFrame(`echo: ${message.text()}`))
     } else if (message instanceof BinaryWebSocketFrame) {
       if (this.retains) message.content.retain()
       this.frames.push(message)
-      context.writeSync(message.content)
+      context.writeAndFlush(message.content)
     }
   }
 
   /**
    * Joins the room once the handshake is done
-   * @param context gives us the channel
+   * @param context holds the channel
    * @param event any user event
    */
   public override userEventTriggered(
     context: HandlerContext,
     event: unknown,
   ): void {
+    if (event instanceof ShutdownEvent) {
+      this.shutdowns += 1
+      if (this.leaves) void context.close()
+      return
+    }
+
     if (!(event instanceof WebSocketHandshakeComplete)) return
 
     this.uris.push(event.uri)
@@ -138,15 +189,17 @@ class RoomHandler extends InboundHandlerAdapter {
  * @param handler shared by every channel
  * @param options extra server settings
  * @param logger collects what the server logs
+ * @param child extra channel settings
  */
 const start = async (
   handler: RoomHandler,
   options: WebSocketBootstrapOptions = {},
   logger: MemoryLogger = new MemoryLogger(),
+  child: ChannelOptions = {},
 ): Promise<WebSocketServer> => {
   const server = await new WebSocketBootstrap()
     .options({ ...options, path: '/game' })
-    .childOptions({ logger })
+    .childOptions({ ...child, logger })
     .childHandler((channel: WebSocketChannel): void => {
       channel.pipeline.addLast<RoomHandler>('room', handler)
     })
@@ -206,7 +259,7 @@ const range = (count: number): number[] =>
   Array.from({ length: count }, (_: unknown, index: number): number => index)
 
 /**
- * Waits until the check passes
+ * Waits for the check to pass
  * @param check what to wait for
  */
 const until = async (check: () => boolean): Promise<void> => {
@@ -339,6 +392,22 @@ describe('WebSocketBootstrap', (): void => {
       'refused',
     ])
     expect<(string | null)[]>(limited.protocols).toEqual(['alpha'])
+
+    const perAddress = await start(new RoomHandler(), {
+      maxConnectionsPerAddress: 1,
+    })
+    const held = await connect(perAddress.port)
+    const turnedAway = await fetch(
+      `http://127.0.0.1:${String(perAddress.port)}/game`,
+      { headers: { upgrade: 'websocket', connection: 'upgrade' } },
+    )
+    held.socket.close()
+    await until((): boolean => perAddress.connections === 0)
+    await Bun.sleep(20)
+    const again = await connect(perAddress.port)
+    again.socket.close()
+
+    expect<number>(turnedAway.status).toBe(429)
   })
 
   test('reuses binary frames nobody kept', async (): Promise<void> => {
@@ -369,18 +438,17 @@ describe('WebSocketBootstrap', (): void => {
 
     const lined = await start(new RoomHandler())
     const other = await connect(lined.port)
-    await until((): boolean => lined.channels.size === 1)
-    const [channel] = [...lined.channels]
+    await until((): boolean => lined.connections === 1)
+    const [channel] = lined.channels
     if (channel === undefined) throw new Error('No channel')
     const group = new ChannelGroup().add(channel)
 
-    for (const index of range(50)) channel.writeSync(numbered(index, 65536))
-    group.broadcastSync(new Uint8Array(0))
-    group.broadcastSync(numbered(200, 1))
-    channel.writeEncodedSync(numbered(201, 1))
-    await group.broadcast(numbered(202, 1))
-    await channel.writeAndFlushEncoded(numbered(203, 1))
-    await until((): boolean => other.received.length === 55)
+    for (const index of range(50)) channel.write(numbered(index, 65536))
+    channel.flush()
+    group.broadcast(new Uint8Array(0))
+    group.broadcast(numbered(200, 1))
+    channel.send(numbered(201, 1))
+    await until((): boolean => other.received.length === 53)
     other.socket.close()
 
     expect<number[]>(firstBytes(other.received)).toEqual([
@@ -388,8 +456,6 @@ describe('WebSocketBootstrap', (): void => {
       -1,
       200,
       201,
-      202,
-      203,
     ])
   })
 
@@ -397,14 +463,15 @@ describe('WebSocketBootstrap', (): void => {
     const server = await start(new RoomHandler(), { backpressureLimit: 1024 })
     const { received } = await connect(server.port)
     await until((): boolean => server.subscriberCount('room') === 1)
-    const [channel] = [...server.channels]
+    const [channel] = server.channels
     if (channel === undefined) throw new Error('No channel')
 
-    for (const index of range(50)) channel.writeSync(numbered(index, 65536))
+    for (const index of range(50)) channel.write(numbered(index, 65536))
+    channel.flush()
     server.publish('room', numbered(100, 1))
     const writable = channel.isWritable
     const subscribers = server.subscriberCount('room')
-    channel.writeSync(numbered(101, 1))
+    channel.writeAndFlush(numbered(101, 1))
     server.publish('room', numbered(102, 1))
     await until((): boolean => received.length === 53)
     server.publish('room', numbered(103, 1))
@@ -422,60 +489,80 @@ describe('WebSocketBootstrap', (): void => {
     ])
   })
 
-  test('sends a turn of writes together, in order and copied', async (): Promise<void> => {
+  test('sends flushed writes before a publish and never copies them', async (): Promise<void> => {
     const server = await start(new RoomHandler())
     const { received } = await connect(server.port)
-    await until((): boolean => server.channels.size === 1)
-    const [channel] = [...server.channels]
+    await until((): boolean => server.subscriberCount('room') === 1)
+    const [channel] = server.channels
     if (channel === undefined) throw new Error('No channel')
-    const scratch = new Uint8Array(4)
 
-    for (const index of range(20)) {
-      scratch[0] = index
-      channel.writeSync(scratch)
-    }
-
+    for (const index of range(20)) channel.writeAndFlush(Uint8Array.of(index))
     const held = channel.pendingBytes
-    await until((): boolean => received.length === 20)
+    server.publish('room', Uint8Array.of(20))
+    channel.writeAndFlush(Uint8Array.of(21))
+    await until((): boolean => received.length === 22)
 
-    expect<number>(held).toBe(80)
-    expect<number[]>(firstBytes(received)).toEqual(range(20))
+    expect<number>(held).toBe(20)
+    expect<number[]>(firstBytes(received)).toEqual(range(22))
     expect<number>(channel.pendingBytes).toBe(0)
+  })
 
-    channel.writeSync(Uint8Array.of(20))
-    server.publish('room', Uint8Array.of(21))
-    channel.writeSync(Uint8Array.of(22))
-    await until((): boolean => received.length === 23)
+  test('pauses the socket while reads are paused', async (): Promise<void> => {
+    const handler = new RoomHandler()
+    handler.stalls = true
+    const server = await start(handler, {}, new MemoryLogger(), {
+      maxBacklogBytes: 1024 * 1024,
+    })
+    const { socket } = await connect(server.port)
+    await until((): boolean => server.connections === 1)
+    const [channel] = server.channels
+    if (channel === undefined) throw new Error('No channel')
 
-    expect<number[]>(firstBytes(received).slice(20)).toEqual([20, 21, 22])
+    for (const index of range(400))
+      socket.send(`${String(index)}${'x'.repeat(16384)}`)
+    await Bun.sleep(200)
+    const during = handler.texts.length
+    const active = channel.isActive
+    handler.stalls = false
+    channel.resumeReads()
+    await until((): boolean => handler.texts.length === 400)
+    socket.close()
+
+    expect<number>(during).toBe(1)
+    expect<boolean>(active).toBe(true)
+    expect<string[]>(
+      handler.texts.map((text: string): string => text.replaceAll('x', '')),
+    ).toEqual(range(400).map(String))
   })
 
   test('sends what is queued before closing and cuts a stalled socket', async (): Promise<void> => {
     const server = await start(new RoomHandler())
     const { socket, received } = await connect(server.port)
-    await until((): boolean => server.channels.size === 1)
-    const [channel] = [...server.channels]
+    await until((): boolean => server.connections === 1)
+    const [channel] = server.channels
     if (channel === undefined) throw new Error('No channel')
     let code = 0
     socket.onclose = (event: CloseEvent): void => {
       code = event.code
     }
 
-    for (const index of range(50)) channel.writeSync(numbered(index, 65536))
+    for (const index of range(50)) channel.write(numbered(index, 65536))
+    channel.flush()
     const queued = channel.pendingBytes
     await server.close()
-    const late = await caught(channel.writeAndFlush(numbered(99, 1)))
+    channel.writeAndFlush(numbered(99, 1))
     await until((): boolean => code !== 0)
 
     expect<number>(queued).toBeGreaterThan(0)
     expect<number[]>(firstBytes(received)).toEqual(range(50))
     expect<number>(code).toBe(1000)
-    expect<string>(late.message).toBe('Channel is closed')
 
-    const stuck = await start(new RoomHandler(), {
-      closeTimeout: 200,
-      backpressureLimit: 1024 * 1024,
-    })
+    const stuck = await start(
+      new RoomHandler(),
+      { backpressureLimit: 1024 * 1024 },
+      new MemoryLogger(),
+      { closeTimeout: 200, maxPendingBytes: 32 * 1024 * 1024 },
+    )
     const stalled = dial(stuck.port, '127.0.0.1', (): void => {
       stalled.write(
         'GET /game HTTP/1.1\r\nHost: game\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
@@ -484,20 +571,43 @@ describe('WebSocketBootstrap', (): void => {
     stalled.once('data', (): void => {
       stalled.pause()
     })
-    await until((): boolean => stuck.channels.size === 1)
-    const [cut] = [...stuck.channels]
+    await until((): boolean => stuck.connections === 1)
+    const [cut] = stuck.channels
     if (cut === undefined) throw new Error('No channel')
 
-    for (const index of range(200)) cut.writeSync(numbered(index, 65536))
+    for (const index of range(200)) cut.write(numbered(index, 65536))
+    cut.flush()
     const stalledBytes = cut.pendingBytes
     const started = performance.now()
     await cut.close()
-    await cut.drained
     const took = performance.now() - started
     stalled.destroy()
 
     expect<number>(stalledBytes).toBeGreaterThan(0)
     expect<number>(took).toBeGreaterThan(150)
     expect<number>(took).toBeLessThan(2000)
+  })
+
+  test('tells channels about a graceful shutdown and closes the rest at the deadline', async (): Promise<void> => {
+    const leaving = new RoomHandler()
+    leaving.leaves = true
+    const staying = new RoomHandler()
+    const polite = await start(leaving)
+    const stubborn = await start(staying)
+    await connect(polite.port)
+    await connect(stubborn.port)
+    await until(
+      (): boolean => polite.connections === 1 && stubborn.connections === 1,
+    )
+
+    const started = performance.now()
+    await polite.shutdownGracefully(5000)
+    const quick = performance.now() - started
+    await stubborn.shutdownGracefully(100)
+
+    expect<number>(quick).toBeLessThan(1000)
+    expect<number[]>([leaving.shutdowns, staying.shutdowns]).toEqual([1, 1])
+    expect<number[]>([polite.connections, stubborn.connections]).toEqual([0, 0])
+    expect<boolean>(polite.isOpen).toBe(false)
   })
 })

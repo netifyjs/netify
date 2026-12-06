@@ -1,5 +1,5 @@
 /**
- * Fired on every channel when its server starts a graceful shutdown
+ * Fired on every channel of a server that's shutting down gracefully
  * @class
  */
 export class ShutdownEvent {
@@ -10,7 +10,7 @@ export class ShutdownEvent {
 
   /**
    * Sets the deadline
-   * @param deadline when open channels get closed
+   * @param deadline time open channels get closed at
    */
   public constructor(deadline: number) {
     this.deadline = deadline

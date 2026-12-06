@@ -9,11 +9,13 @@ import { ServerBootstrap } from '../../bootstrap/server/index.ts'
 import { ByteBuf } from '../../buffer/index.ts'
 import type { Channel } from '../../channel/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
+import type { Outcome } from '../../channel/handler/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
-import type { ServerChannel } from '../../channel/server/index.ts'
+import type { ServerChannel } from '../../bootstrap/listener/index.ts'
 import { Cluster } from '../../cluster/index.ts'
 import { LengthFieldBasedFrameDecoder } from '../../codec/length/index.ts'
 import { LengthFieldPrepender } from '../../codec/prepender/index.ts'
+import { ConsoleLogger, type Logger } from '../../logger/index.ts'
 import type { ShardMessage } from '../envelope/index.ts'
 import { LinkCipher } from '../cipher/index.ts'
 import { LinkHandshake } from '../handshake/index.ts'
@@ -148,6 +150,11 @@ export type ShardLinkOptions = {
    * Allows remote links without a secret
    */
   readonly insecure?: boolean
+
+  /**
+   * Where listener failures go, the console by default
+   */
+  readonly logger?: Logger
 }
 
 /**
@@ -448,7 +455,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
    * Starts the handshake clock
    * @param context the new connection
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
+  public override channelActive(context: HandlerContext): Outcome {
     if (!this.trusted) {
       this.timer = setTimeout((): void => {
         this.refuse(context, 'Link was refused')
@@ -456,17 +463,16 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
       this.timer.unref()
     }
 
-    return context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Stops the clock
    * @param context the closed connection
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): Outcome {
     this.settle()
-
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -507,7 +513,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
       }
 
       if (handshake === null) {
-        context.writeAndFlushSync(LinkHandshake.welcome())
+        context.writeAndFlush(LinkHandshake.welcome())
         this.trusted = true
         this.settle()
         return
@@ -515,7 +521,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
 
       this.dialled = dialled
       this.answered = LinkHandshake.nonce()
-      context.writeAndFlushSync(handshake.challenge(dialled, this.answered))
+      context.writeAndFlush(handshake.challenge(dialled, this.answered))
       return
     }
 
@@ -540,7 +546,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   private refuse(context: HandlerContext, reason: string): void {
     this.settle()
     this.refused()
-    context.writeAndFlushSync(LinkHandshake.refusal(reason))
+    context.writeAndFlush(LinkHandshake.refusal(reason))
     void context.close()
   }
 
@@ -621,7 +627,7 @@ class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
   }
 
   /**
-   * Checks the listener's answer and sends our proof
+   * Checks the listener's answer and sends this side's proof
    * @param context the connection
    * @param frame the listener's answer
    */
@@ -662,7 +668,7 @@ class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
     const answered = handshake.readChallenge(bytes, this.dialled)
     if (answered === null) return undefined
 
-    context.writeAndFlushSync(handshake.proof(this.dialled, answered))
+    context.writeAndFlush(handshake.proof(this.dialled, answered))
     return this.sealed ? handshake.cipher(this.dialled, answered) : null
   }
 }
@@ -918,6 +924,11 @@ export class ShardLink {
   private readonly tally: Tally
 
   /**
+   * Hears about listeners that threw and batches that made no sense
+   */
+  private readonly logger: Logger
+
+  /**
    * Last request id used
    */
   private nextId: number
@@ -965,6 +976,7 @@ export class ShardLink {
     this.instance = crypto.randomUUID()
     this.handshake = ShardLink.handshakeFor(options)
     this.insecure = options.insecure ?? false
+    this.logger = options.logger ?? new ConsoleLogger()
     this.tally = {
       sent: 0,
       received: 0,
@@ -1366,7 +1378,9 @@ export class ShardLink {
       return
     }
 
-    const messages = deserialize(body) as ShardMessage[]
+    const messages = this.batchOf(body)
+    if (messages === null) return
+
     for (const message of messages) this.deliver(message)
   }
 
@@ -1380,7 +1394,7 @@ export class ShardLink {
 
     switch (message.kind) {
       case 'send':
-        this.listeners.get(message.topic)?.(message.data, message.from)
+        this.hear(message)
         return
       case 'request':
         void this.answer(message)
@@ -1391,10 +1405,77 @@ export class ShardLink {
   }
 
   /**
+   * Reads a batch of messages out of a frame, or null
+   * @param body the frame without its kind
+   */
+  private batchOf(body: Uint8Array): readonly ShardMessage[] | null {
+    let batch: unknown
+    try {
+      batch = deserialize(body)
+    } catch (error) {
+      this.logger.warn({ err: error }, 'Shard batch is invalid')
+      return null
+    }
+
+    if (ShardLink.isBatch(batch)) return batch
+
+    this.logger.warn({}, 'Shard batch is invalid')
+    return null
+  }
+
+  /**
+   * Whether something decoded is a list of messages
+   * @param value what came out of the frame
+   */
+  private static isBatch(value: unknown): value is ShardMessage[] {
+    return (
+      Array.isArray(value) &&
+      value.every((item: unknown): boolean => ShardLink.isMessage(item))
+    )
+  }
+
+  /**
+   * Whether something decoded looks like a message
+   * @param value one entry of a batch
+   */
+  private static isMessage(value: unknown): value is ShardMessage {
+    if (typeof value !== 'object' || value === null) return false
+    if (!('kind' in value && 'from' in value && 'to' in value)) return false
+    if (!('topic' in value && 'id' in value && 'error' in value)) return false
+
+    const kind = value.kind
+    return (
+      (kind === 'send' || kind === 'request' || kind === 'reply') &&
+      Number.isInteger(value.from) &&
+      Number.isInteger(value.to) &&
+      Number.isInteger(value.id) &&
+      typeof value.topic === 'string' &&
+      (value.error === null || typeof value.error === 'string')
+    )
+  }
+
+  /**
+   * Runs a topic's listener, logging whatever it throws
+   * @param message what came in
+   */
+  private hear(message: ShardMessage): void {
+    try {
+      this.listeners.get(message.topic)?.(message.data, message.from)
+    } catch (error) {
+      this.logger.warn(
+        { err: error, topic: message.topic, from: message.from },
+        'Shard listener failed',
+      )
+    }
+  }
+
+  /**
    * Stops listening, drops connections and fails every waiting request
    */
   public async close(): Promise<void> {
     if (this.closed) return
+
+    this.flusher()
     this.closed = true
 
     for (const id of [...this.waiting.keys()]) {
@@ -1815,7 +1896,8 @@ export class ShardLink {
   private emit(peer: Peer, kind: number, body: Uint8Array): boolean {
     const channel = peer.channel
     if (channel !== null) {
-      return ShardLink.write(channel, peer.cipher, kind, body)
+      ShardLink.write(channel, peer.cipher, kind, body)
+      return true
     }
 
     peer.parked.push({ kind, body })
@@ -1824,7 +1906,7 @@ export class ShardLink {
   }
 
   /**
-   * Queues one frame on a channel, true if the body was copied
+   * Queues one frame on a channel as a single write
    * @param channel where it goes
    * @param cipher seals the frame, or null
    * @param kind messages or relayed records
@@ -1835,7 +1917,7 @@ export class ShardLink {
     cipher: LinkCipher | null,
     kind: number,
     body: Uint8Array,
-  ): boolean {
+  ): void {
     const lead =
       kind === ShardLink.relayKind ? ShardLink.relayLead : ShardLink.messageLead
     const payload = cipher === null ? body : cipher.seal(body, lead)
@@ -1843,24 +1925,17 @@ export class ShardLink {
     const size = payload.length + marked
 
     const offset = size < ShardLink.stagedBelow ? channel.reserve(size + 4) : -1
-    const target =
-      offset < 0 ? new Uint8Array(4 + marked) : channel.stagingBuffer
+    const target = offset < 0 ? new Uint8Array(size + 4) : channel.stagingBuffer
     const at = Math.max(0, offset)
     target[at] = size >>> 24
     target[at + 1] = (size >>> 16) & 0xff
     target[at + 2] = (size >>> 8) & 0xff
     target[at + 3] = size & 0xff
     if (marked === 1) target[at + 4] = kind
-
-    if (offset < 0) {
-      channel.writeEncodedSync(target)
-      channel.writeEncodedSync(payload)
-      return cipher !== null
-    }
-
     ByteBuf.copyBytes(payload, 0, target, at + 4 + marked, payload.length)
-    channel.commitStaged()
-    return true
+
+    if (offset < 0) channel.send(target)
+    else channel.commit()
   }
 
   /**
@@ -1890,14 +1965,12 @@ export class ShardLink {
       this.tally.received += 1
       const route =
         this.routes.size === 0 ? null : this.routeAt(body, at + 2, named)
-      if (route !== null) {
-        route.listener(body.slice(start, start + size), from)
-      } else {
-        relayer?.(
-          this.topicAt(body, at + 2, named),
-          body.slice(start, start + size),
-          from,
-        )
+      const payload = body.slice(start, start + size)
+      try {
+        if (route !== null) route.listener(payload, from)
+        else relayer?.(this.topicAt(body, at + 2, named), payload, from)
+      } catch (error) {
+        this.logger.warn({ err: error, from }, 'Shard listener failed')
       }
 
       at = start + size
@@ -1943,7 +2016,7 @@ export class ShardLink {
 
     this.frameMessages(peer)
     this.frameRelay(peer)
-    channel.flushEncoded()
+    channel.flush()
   }
 
   /**
@@ -1988,6 +2061,12 @@ export class ShardLink {
       .handler((channel: Channel): void => {
         this.frame(channel)
       })
+      .options({
+        /**
+         * Room well past the backlog the link sheds at
+         */
+        maxPendingBytes: this.maxBacklog * 2 + this.maxMessageSize,
+      })
       .connect(address)
       .then(
         (channel: Channel): void => {
@@ -2029,7 +2108,7 @@ export class ShardLink {
       },
     )
     channel.pipeline.addLast<ShardDialler>('handshake', dialler)
-    channel.writeAndFlushSync(dialler.hello)
+    channel.writeAndFlush(dialler.hello)
   }
 
   /**

@@ -78,11 +78,6 @@ export class Gateway {
   private readonly channels: Map<Channel, Set<string>>
 
   /**
-   * Channels written to since the last flush
-   */
-  private readonly touched: Set<Channel>
-
-  /**
    * Every other shard
    */
   private readonly others: readonly number[]
@@ -113,11 +108,6 @@ export class Gateway {
   private timer: Timer | null
 
   /**
-   * Flushes every touched channel once, bound for queueMicrotask
-   */
-  private readonly flusher: () => void
-
-  /**
    * Closed yet
    */
   private closed: boolean
@@ -142,7 +132,6 @@ export class Gateway {
     this.link = link
     this.topics = new Map<string, Set<Channel>>()
     this.channels = new Map<Channel, Set<string>>()
-    this.touched = new Set<Channel>()
     this.others = Array.from(
       { length: link.count },
       (_: unknown, shard: number): number => shard,
@@ -154,10 +143,6 @@ export class Gateway {
     this.lost = (shard: number): void => {
       this.remote.delete(shard)
       this.owe(shard)
-    }
-    this.flusher = (): void => {
-      for (const channel of this.touched) channel.flushEncoded()
-      this.touched.clear()
     }
 
     this.closed = false
@@ -413,12 +398,7 @@ export class Gateway {
     const members = this.topics.get(topic)
     if (members === undefined) return 0
 
-    if (this.touched.size === 0) queueMicrotask(this.flusher)
-
-    for (const channel of members) {
-      channel.writeEncodedSync(bytes)
-      this.touched.add(channel)
-    }
+    for (const channel of members) channel.send(bytes)
 
     this.delivered += members.size
     return members.size

@@ -81,27 +81,24 @@ export class HttpClientCodec extends DuplexHandlerAdapter {
    * @param context where responses go
    * @param message raw bytes, usually
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    return this.decoder.channelRead(context, message)
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    this.decoder.channelRead(context, message)
   }
 
   /**
-   * Lets the decoder finish up when the connection drops
+   * Lets the decoder finish up after the connection drops
    * @param context the handler's context
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
-    return this.decoder.channelInactive(context)
+  public override channelInactive(context: HandlerContext): void {
+    this.decoder.channelInactive(context)
   }
 
   /**
    * Forwards leftover bytes, handy after an upgrade
    * @param context where the leftovers go
    */
-  public handlerRemoved(context: HandlerContext): Promise<void> {
-    return this.decoder.handlerRemoved(context)
+  public handlerRemoved(context: HandlerContext): void {
+    this.decoder.handlerRemoved(context)
   }
 
   /**
@@ -109,12 +106,9 @@ export class HttpClientCodec extends DuplexHandlerAdapter {
    * @param context where the bytes go
    * @param message a request head, body chunk or full request
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override write(context: HandlerContext, message: unknown): void {
     if (message instanceof HttpRequest) this.methods.push(message.method)
 
-    return this.encoder.write(context, message)
+    this.encoder.write(context, message)
   }
 }

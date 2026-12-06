@@ -37,7 +37,7 @@ export abstract class HttpMessage {
   }
 
   /**
-   * Writes a Connection header only when it differs from the default
+   * Writes a Connection header that differs from the default
    * @param keepAlive true to keep the connection open
    */
   public setKeepAlive(keepAlive: boolean): this {
@@ -51,7 +51,7 @@ export abstract class HttpMessage {
   }
 
   /**
-   * Content-Length as a number, or null when missing or malformed
+   * Content-Length as a number, or null
    */
   public contentLength(): number | null {
     const value = this.headers.get('content-length')?.trim() ?? ''
@@ -71,7 +71,7 @@ export abstract class HttpMessage {
   }
 
   /**
-   * True when chunked is the last transfer coding
+   * Whether chunked is the last transfer coding
    */
   public isChunked(): boolean {
     return this.headers.tokens('transfer-encoding').at(-1) === 'chunked'

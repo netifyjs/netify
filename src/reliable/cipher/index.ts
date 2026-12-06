@@ -150,7 +150,7 @@ export class PacketCipher {
    * @param own local key pair
    * @param theirs their 32 byte public key
    * @param salt binds the keys to this session
-   * @param client whether we're the client end
+   * @param client whether this is the client end
    */
   public static derive(
     own: KeyPair,

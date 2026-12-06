@@ -1,14 +1,16 @@
 import { ByteBuf } from '../buffer/index.ts'
 import { AttributeMap } from './attribute/index.ts'
-import { OutboundBuffer } from './outbound/index.ts'
+import {
+  type Outbound,
+  type OutboundFactory,
+  StreamOutbound,
+} from './outbound/index.ts'
 import { Pipeline } from './pipeline/index.ts'
-import { HeadHandler } from './pipeline/head/index.ts'
-import type { ChannelSetup } from './initializer/index.ts'
-import { EventQueue } from './queue/index.ts'
-import { pending, protect, resolved } from './resolved/index.ts'
+import { HeadHandler, type Sink } from './pipeline/head/index.ts'
+import type { ChannelSetup } from './setup/index.ts'
+import { FlushScheduler } from './flush/index.ts'
 import type { Transport } from './transport/index.ts'
 import { ConsoleLogger, type Logger } from '../logger/index.ts'
-import type { PacketAddress } from '../datagram/packet/index.ts'
 
 export { AttributeKey, AttributeMap } from './attribute/index.ts'
 export { HandlerContext } from './context/index.ts'
@@ -17,43 +19,36 @@ export {
   InboundHandlerAdapter,
   OutboundHandlerAdapter,
 } from './handler/index.ts'
-export { ChannelInitializer } from './initializer/index.ts'
-export type { ChannelSetup } from './initializer/index.ts'
+export type { ChannelSetup } from './setup/index.ts'
 export { ChannelGroup } from './group/index.ts'
-export type {
-  ChannelMatcher,
-  GroupFailure,
-  GroupResult,
-} from './group/index.ts'
+export type { ChannelMatcher } from './group/index.ts'
 export type {
   ChannelHandler,
   DuplexHandler,
   InboundHandler,
   LifecycleCallbacks,
   OutboundHandler,
+  Outcome,
 } from './handler/index.ts'
-export { OutboundBuffer } from './outbound/index.ts'
+export { StreamOutbound } from './outbound/index.ts'
+export type {
+  Outbound,
+  OutboundEvents,
+  OutboundFactory,
+  OutboundLimits,
+} from './outbound/index.ts'
 export { QueueFullError } from './outbound/error/index.ts'
-export type { OutboundOptions } from './outbound/index.ts'
-export {
-  HeadHandler,
-  Pipeline,
-  TailHandler,
-  WriteTracker,
-} from './pipeline/index.ts'
-export type { Sink } from './pipeline/index.ts'
-export { EventQueue } from './queue/index.ts'
-export type { QueueEvents } from './queue/index.ts'
-export { pending, resolved } from './resolved/index.ts'
-export { ServerChannel } from './server/index.ts'
+export { FlushScheduler } from './flush/index.ts'
+export type { Flushable } from './flush/index.ts'
+export { HeadHandler, Pipeline, TailHandler } from './pipeline/index.ts'
+export type { Sink } from './pipeline/head/index.ts'
 export { ShutdownEvent } from './shutdown/index.ts'
 export { SimpleInboundHandler } from './simple/index.ts'
-export type { ServerAddress } from './server/index.ts'
 export { SocketTransport } from './transport/index.ts'
 export type { Transport } from './transport/index.ts'
 
 /**
- * Per-channel settings, all optional
+ * Knobs for one connection
  */
 export type ChannelOptions = {
   /**
@@ -72,7 +67,7 @@ export type ChannelOptions = {
   readonly lowWaterMark?: number
 
   /**
-   * Hard cap on queued outbound bytes, writes past it fail, 64 MiB by default
+   * Queued outbound bytes that get a slow reader cut off, 4 MiB by default
    */
   readonly maxPendingBytes?: number
 
@@ -80,635 +75,650 @@ export type ChannelOptions = {
    * Milliseconds flushed writes wait to go out together, off by default
    */
   readonly flushDelay?: number
+
+  /**
+   * Inbound bytes held while reads are paused on a socket that can't stop, 1 MiB by default
+   */
+  readonly maxBacklogBytes?: number
+
+  /**
+   * Milliseconds a close waits for queued bytes to go out, 5 seconds by default
+   */
+  readonly closeTimeout?: number
+
+  /**
+   * Builds the outbound side, a stream buffer by default
+   */
+  readonly outbound?: OutboundFactory
 }
 
 /**
- * One connection, with its own pipeline and an event queue that keeps things in order
+ * A read held back while reads are paused
+ */
+type Held = {
+  /**
+   * What came in
+   */
+  readonly message: unknown
+
+  /**
+   * Bytes it counts for
+   */
+  readonly size: number
+
+  /**
+   * Picks up an earlier read where it stopped, or null
+   */
+  readonly resume: (() => void) | null
+}
+
+/**
+ * One connection, with its own pipeline
  * @class
  */
 export class Channel {
   /**
-   * 64 KiB, used when highWaterMark isn't given
+   * Default high water mark of 64 KiB
    */
   public static readonly defaultHighWaterMark: number = 64 * 1024
 
   /**
-   * 32 KiB, used when lowWaterMark isn't given
+   * Default low water mark of 32 KiB
    */
   public static readonly defaultLowWaterMark: number = 32 * 1024
 
   /**
-   * 64 MiB of queued writes before they start failing
+   * Default cap of 4 MiB on bytes waiting to go out
    */
-  public static readonly defaultMaxPendingBytes: number = 64 * 1024 * 1024
+  public static readonly defaultMaxPendingBytes: number = 4 * 1024 * 1024
 
   /**
-   * Counter for ids, process-wide
+   * Default cap of 1 MiB on held reads
+   */
+  public static readonly defaultMaxBacklogBytes: number = 1024 * 1024
+
+  /**
+   * Default of 5 seconds to finish a close
+   */
+  public static readonly defaultCloseTimeout: number = 5000
+
+  /**
+   * Next id handed out
    */
   private static nextId = 1
 
   /**
-   * Unique within this process, handy in logs
+   * Unique within the process, handy in logs
    */
   public readonly id: number
 
   /**
-   * Where you add your handlers
+   * The handlers
    */
   public readonly pipeline: Pipeline
 
   /**
-   * Per-connection state handlers can share, like a session or user id
+   * Per-connection state handlers share
    */
   public readonly attributes: AttributeMap
 
   /**
-   * Resolves once the socket's gone and channelInactive has finished
+   * Settles once the channel is closed and channelInactive ran
    */
   public readonly closed: Promise<void>
 
   /**
-   * TCP, Unix or UDP socket underneath
+   * Socket underneath
    */
   private readonly transport: Transport
 
   /**
-   * Holds writes until the socket takes them
+   * Where outgoing bytes wait
    */
-  private readonly outbound: OutboundBuffer
+  private readonly outbound: Outbound
 
   /**
-   * Keeps inbound events and executed tasks strictly in order
-   */
-  private readonly queue: EventQueue
-
-  /**
-   * Resolver behind closed
+   * Resolves closed
    */
   private readonly closing: PromiseWithResolvers<undefined>
 
   /**
-   * Bound once up front so handleData doesn't make a closure per chunk
+   * Inbound bytes held while paused, at most
    */
-  private readonly readBytes: (bytes: Uint8Array) => Promise<void>
+  private readonly maxBacklogBytes: number
 
   /**
-   * Same trick as readBytes, for UDP packets
+   * Milliseconds a close waits for queued bytes
    */
-  private readonly readMessage: (message: unknown) => Promise<void>
+  private readonly closeTimeout: number
 
   /**
-   * Bound once for the read without read complete
+   * Reads held back while paused, from first onwards
    */
-  private readonly readOnly: (message: unknown) => Promise<void>
+  private backlog: Held[]
 
   /**
-   * Bound once for the deferred read complete
+   * Index of the oldest held read
    */
-  private readonly completeRead: () => void
+  private first: number
 
   /**
-   * Bound once so the queue can run read complete without a closure
+   * Bytes held back
    */
-  private readonly fireReadComplete: () => Promise<void>
+  private backlogBytes: number
 
   /**
-   * True while a read complete is waiting for the loop turn to end
+   * People waiting on writable()
    */
-  private completing: boolean
+  private writableWaiters: PromiseWithResolvers<undefined>[]
 
   /**
-   * Bytes read from the socket so far
+   * Bytes read so far
    */
   private received: number
 
   /**
-   * True from channelActive until the socket closes
+   * How many pauseReads calls are still open
+   */
+  private pauses: number
+
+  /**
+   * Whether a read is being handled right now
+   */
+  private reading: boolean
+
+  /**
+   * Whether channelActive fired and channelInactive hasn't
    */
   private active: boolean
 
   /**
-   * Set once on close, nothing new gets in after that
+   * Whether a close was asked for
+   */
+  private shutting: boolean
+
+  /**
+   * Whether the channel is closed for good
    */
   private finished: boolean
 
   /**
-   * Usually built by a bootstrap, activate has to be called before it's live
-   * @param transport socket to drive
-   * @param options logger and water marks
+   * Writability the pipeline last heard about
+   */
+  private reported: boolean
+
+  /**
+   * @param transport socket underneath
+   * @param options limits, logger and outbound side
    */
   public constructor(transport: Transport, options: ChannelOptions = {}) {
     const logger = options.logger ?? new ConsoleLogger()
+    const build = options.outbound ?? StreamOutbound.of
 
     this.id = Channel.nextId++
     this.transport = transport
-    this.active = false
-    this.finished = false
-    this.received = 0
+    this.attributes = new AttributeMap()
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
-    this.attributes = new AttributeMap()
-    this.readBytes = (bytes: Uint8Array): Promise<void> =>
-      this.read(ByteBuf.wrap(bytes))
-    this.readMessage = (message: unknown): Promise<void> => this.read(message)
-    this.readOnly = (message: unknown): Promise<void> =>
-      this.pipeline.fireChannelRead(message)
-    this.completing = false
-    this.fireReadComplete = (): Promise<void> => {
-      const outbound = this.outbound
-      outbound.completing = true
-      try {
-        return this.pipeline.fireChannelReadComplete()
-      } finally {
-        outbound.completing = false
-        outbound.settle()
-      }
-    }
-    this.completeRead = (): void => {
-      this.completing = false
-      if (this.finished) return
-
-      void this.queue.runWith(this.fireReadComplete, undefined)
-      this.outbound.bursting = false
-      this.outbound.settle()
-    }
-    this.queue = new EventQueue({
-      /**
-       * Handlers are behind, so stop reading until they catch up
-       */
-      onBusy: (): void => {
-        transport.pause()
+    this.maxBacklogBytes =
+      options.maxBacklogBytes ?? Channel.defaultMaxBacklogBytes
+    this.closeTimeout = options.closeTimeout ?? Channel.defaultCloseTimeout
+    this.backlog = []
+    this.first = 0
+    this.backlogBytes = 0
+    this.writableWaiters = []
+    this.received = 0
+    this.pauses = 0
+    this.reading = false
+    this.active = false
+    this.shutting = false
+    this.finished = false
+    this.reported = true
+    this.outbound = build(
+      transport,
+      {
+        highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
+        lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
+        maxPendingBytes:
+          options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
+        flushDelay: options.flushDelay ?? 0,
       },
-      /**
-       * Backlog's cleared, start reading again
-       */
-      onIdle: (): void => {
-        transport.resume()
-      },
-    })
-    this.outbound = new OutboundBuffer(transport, {
-      /**
-       * Falls back to 64 KiB
-       */
-      highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
-      /**
-       * Falls back to 32 KiB
-       */
-      lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
-      /**
-       * Hard cap on queued bytes
-       */
-      maxPendingBytes:
-        options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
-      /**
-       * Off unless asked for
-       */
-      flushDelay: options.flushDelay ?? 0,
-      /**
-       * Goes through the queue so it lands in order with other events
-       */
-      onWritabilityChanged: (): void => {
-        void this.execute((): Promise<void> =>
-          this.pipeline.fireChannelWritabilityChanged(),
-        )
-      },
-      /**
-       * No promise to reject, so it ends up in exceptionCaught instead
-       */
-      onSyncRefused: (error: Error): void => {
-        void this.handleError(error)
-      },
-    })
-    this.pipeline = new Pipeline(
-      this,
-      new HeadHandler({
-        /**
-         * Copied from the transport
-         */
-        datagram: transport.datagram,
-        /**
-         * Into the outbound buffer, not the socket yet
-         */
-        send: (
-          bytes: Uint8Array,
-          recipient: PacketAddress | null,
-        ): Promise<void> => this.send(bytes, recipient, this.pipeline.syncing),
-        /**
-         * Tells the tracker first so late writes still get flushed
-         */
-        flush: (): Promise<void> => {
-          this.pipeline.tracker.requestFlush()
-          return this.outbound.flush()
+      {
+        writability: (): void => {
+          this.writabilityChanged()
         },
-        /**
-         * Ends the socket and winds the channel down
-         */
-        close: (): Promise<void> => this.shutdown(),
-      }),
-      logger,
+        failed: (error: Error): void => {
+          this.writeFailed(error)
+        },
+      },
     )
+
+    const sink: Sink = {
+      write: (message: unknown): void => {
+        this.outbound.write(message)
+      },
+      flush: (): void => {
+        this.outbound.flush()
+      },
+      close: (): void => {
+        this.shutdown()
+      },
+    }
+    this.pipeline = new Pipeline(this, new HeadHandler(sink), logger)
   }
 
   /**
-   * True once set up and connected, false again after close
+   * Whether channelActive fired and the channel isn't closed yet
    */
   public get isActive(): boolean {
     return this.active
   }
 
   /**
-   * False while too much is queued to write, so hold off until it flips back
+   * False while queued bytes sit above the high water mark
    */
   public get isWritable(): boolean {
     return this.outbound.isWritable
   }
 
   /**
-   * Bytes read from the socket since it opened
+   * Whether reads are paused
+   */
+  public get isReadPaused(): boolean {
+    return this.pauses > 0
+  }
+
+  /**
+   * Bytes read so far
    */
   public get bytesRead(): number {
     return this.received
   }
 
   /**
-   * Bytes the socket has taken since it opened
+   * Bytes the socket has taken so far
    */
   public get bytesWritten(): number {
     return this.outbound.writtenBytes
   }
 
   /**
-   * Bytes still waiting for the socket
+   * Bytes waiting to go out
    */
   public get pendingBytes(): number {
     return this.outbound.pendingBytes
   }
 
   /**
-   * Peer IP, empty for an unconnected UDP socket
+   * Peer IP
    */
   public get remoteAddress(): string {
     return this.transport.remoteAddress
   }
 
   /**
-   * Peer port, 0 for an unconnected UDP socket
+   * Peer port
    */
   public get remotePort(): number {
     return this.transport.remotePort
   }
 
   /**
-   * Runs something in line with inbound events, errors go to exceptionCaught
-   * @param task work that must not overlap with handlers
-   */
-  public execute(task: () => void | Promise<void>): Promise<void> {
-    return this.queue.run((): void | Promise<void> => this.guard(task))
-  }
-
-  /**
-   * Runs setup and fires channelActive, all before the first read is let through
-   * @param setup adds the handlers, or null if they're already there
-   */
-  public activate(setup: ChannelSetup | null = null): Promise<void> {
-    return this.queue.run(async (): Promise<void> => {
-      if (!this.canActivate()) return
-
-      if (setup !== null) await setup(this)
-      await this.pipeline.settle()
-      if (!this.canActivate()) return
-
-      this.active = true
-      await this.pipeline.fireChannelActive()
-    })
-  }
-
-  /**
-   * Goes through every outbound handler but waits for a flush to hit the socket
-   * @param message anything your encoders understand
-   */
-  public write(message: unknown): Promise<void> {
-    return this.pipeline.write(message)
-  }
-
-  /**
-   * Cheaper write for when you won't await it
-   * @param message anything your encoders understand
-   */
-  public writeSync(message: unknown): void {
-    this.pipeline.writeSync(message)
-  }
-
-  /**
-   * Writes and flushes without a promise
-   * @param message anything your encoders understand
-   */
-  public writeAndFlushSync(message: unknown): void {
-    this.pipeline.writeAndFlushSync(message)
-  }
-
-  /**
-   * Sends whatever's been written so far
-   */
-  public flush(): Promise<void> {
-    return this.pipeline.flush()
-  }
-
-  /**
-   * The one you'll want most of the time
-   * @param message anything your encoders understand
-   */
-  public writeAndFlush(message: unknown): Promise<void> {
-    return this.pipeline.writeAndFlush(message)
-  }
-
-  /**
-   * Fast path for bytes you've already encoded, no handler sees them
-   * @param bytes ready for the wire
-   */
-  public writeEncoded(bytes: Uint8Array | ByteBuf): Promise<void> {
-    return this.send(
-      bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
-      null,
-      false,
-    )
-  }
-
-  /**
-   * Queues encoded bytes without a flush or a promise
-   * @param bytes already encoded, nothing in the pipeline touches them
-   */
-  public writeEncodedSync(bytes: Uint8Array | ByteBuf): void {
-    if (
-      bytes instanceof ByteBuf &&
-      this.outbound.borrow(
-        bytes.array,
-        bytes.arrayOffset + bytes.readerIndex,
-        bytes.readableBytes,
-      )
-    ) {
-      return
-    }
-
-    void this.outbound.add(
-      bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
-      null,
-      true,
-    )
-  }
-
-  /**
-   * Sends encoded bytes without a promise
-   * @param bytes already encoded, nothing in the pipeline touches them
-   */
-  public writeAndFlushEncodedSync(bytes: Uint8Array | ByteBuf): void {
-    if (
-      !(bytes instanceof ByteBuf) ||
-      !this.outbound.borrow(
-        bytes.array,
-        bytes.arrayOffset + bytes.readerIndex,
-        bytes.readableBytes,
-      )
-    ) {
-      void this.outbound.add(
-        bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
-        null,
-        true,
-      )
-    }
-
-    void this.outbound.flush()
-  }
-
-  /**
-   * Sends the queued encoded writes
-   */
-  public flushEncoded(): void {
-    void this.outbound.flush()
-  }
-
-  /**
-   * writeEncoded plus a flush, what ChannelGroup.broadcast uses
-   * @param bytes ready for the wire
-   */
-  public writeAndFlushEncoded(bytes: Uint8Array | ByteBuf): Promise<void> {
-    const promise = this.writeEncoded(bytes)
-
-    void this.flush()
-    return promise
-  }
-
-  /**
-   * Gives outbound handlers a look before the socket is ended
-   */
-  public close(): Promise<void> {
-    return this.pipeline.close()
-  }
-
-  /**
-   * Bun's data callback lands here, dropped once we're closed
-   * @param bytes one chunk straight off the socket
-   */
-  public handleData(bytes: Uint8Array): Promise<void> {
-    if (this.finished) return resolved
-
-    this.received += bytes.length
-    return this.queue.runWith(this.readBytes, bytes)
-  }
-
-  /**
-   * Same as handleData for things that are already messages, like UDP packets
-   * @param message passed into the pipeline as it is
-   * @param size bytes it took on the wire
-   */
-  public handleMessage(message: unknown, size = 0): Promise<void> {
-    if (this.finished) return resolved
-
-    this.received += size
-    return this.queue.runWith(this.readMessage, message)
-  }
-
-  /**
-   * Reads a message now and fires one read complete after the loop turn
-   * @param message passed into the pipeline as it is
-   * @param size bytes it took on the wire
-   */
-  public handleBurst(message: unknown, size = 0): Promise<void> {
-    if (this.finished) return resolved
-
-    this.received += size
-    if (!this.completing) {
-      this.completing = true
-      this.outbound.bursting = true
-      setImmediate(this.completeRead)
-    }
-
-    return this.queue.runWith(this.readOnly, message)
-  }
-
-  /**
-   * Socket has room again, so try the queued writes
-   */
-  public handleDrain(): void {
-    this.outbound.drain()
-  }
-
-  /**
-   * The socket is gone, wind everything down
-   */
-  public handleClose(): Promise<void> {
-    return this.finish()
-  }
-
-  /**
-   * Socket errors go through the queue to exceptionCaught
-   * @param error from Bun or the outbound buffer
-   */
-  public handleError(error: unknown): Promise<void> {
-    return this.execute((): Promise<void> =>
-      this.pipeline.fireExceptionCaught(error),
-    )
-  }
-
-  /**
-   * Reports a failed sync write
-   * @param error why the write failed
-   */
-  public handleWriteFailure(error: unknown): void {
-    if (this.finished) return
-
-    void this.handleError(error)
-  }
-
-  /**
-   * Turns a throw or rejection into exceptionCaught instead of a lost error
-   * @param task what execute was given
-   */
-  private guard(task: () => void | Promise<void>): void | Promise<void> {
-    let result: void | Promise<void>
-    try {
-      result = task()
-    } catch (error) {
-      return this.pipeline.fireExceptionCaught(error)
-    }
-
-    const waiting = pending(result)
-    if (waiting === null) return resolved
-    return waiting.catch((error: unknown): Promise<void> =>
-      this.pipeline.fireExceptionCaught(error),
-    )
-  }
-
-  /**
-   * channelRead then channelReadComplete, skipping the extra await when it can
-   * @param message bytes or a packet from the transport
-   */
-  private read(message: unknown): Promise<void> {
-    const outbound = this.outbound
-    OutboundBuffer.enter()
-    try {
-      let reading: Promise<void>
-      outbound.reading = true
-      try {
-        reading = this.pipeline.fireChannelRead(message)
-      } finally {
-        outbound.reading = false
-      }
-
-      if (reading !== resolved) {
-        outbound.settle()
-        return reading.then(this.fireReadComplete)
-      }
-
-      return this.fireReadComplete()
-    } finally {
-      OutboundBuffer.leave()
-    }
-  }
-
-  /**
-   * Checked again after setup, since the socket can close while it runs
-   */
-  private canActivate(): boolean {
-    return !this.active && !this.finished
-  }
-
-  /**
-   * Where reserve hands out room, valid until the next reserve
+   * Array that reserved room points into
    */
   public get stagingBuffer(): Uint8Array {
     return this.outbound.stagingBuffer
   }
 
   /**
-   * Makes room for a small sync write straight in the outbound buffer, returns the offset into stagingBuffer or -1
-   * @param size bytes about to be written
+   * Builds the pipeline and fires channelActive
+   * @param setup builds the pipeline, or null
+   */
+  public activate(setup: ChannelSetup | null = null): void {
+    if (this.active || this.finished) return
+
+    try {
+      setup?.(this)
+    } catch (error) {
+      this.pipeline.fireExceptionCaught(error)
+      void this.close()
+      return
+    }
+
+    if (this.shutting) return
+
+    this.active = true
+    this.pipeline.fireChannelActive()
+  }
+
+  /**
+   * Writes from the app end of the pipeline
+   * @param message what to send
+   */
+  public write(message: unknown): void {
+    this.pipeline.write(message)
+  }
+
+  /**
+   * Asks for everything written so far to go out
+   */
+  public flush(): void {
+    this.pipeline.flush()
+  }
+
+  /**
+   * Writes and flushes
+   * @param message what to send
+   */
+  public writeAndFlush(message: unknown): void {
+    this.pipeline.writeAndFlush(message)
+  }
+
+  /**
+   * Sends bytes that are already encoded straight to the socket end and flushes
+   * @param bytes whole frames, never changed afterwards
+   */
+  public send(bytes: Uint8Array | ByteBuf): void {
+    if (this.finished) return
+
+    try {
+      this.outbound.write(bytes)
+    } catch (error) {
+      this.pipeline.fireExceptionCaught(error)
+      return
+    }
+
+    this.outbound.flush()
+  }
+
+  /**
+   * Settles once everything written so far is on the socket
+   */
+  public flushed(): Promise<void> {
+    return this.outbound.flushed()
+  }
+
+  /**
+   * Settles once the channel is below its high water mark
+   */
+  public writable(): Promise<void> {
+    if (this.finished) return Promise.reject(new Error('Channel is closed'))
+    if (this.outbound.isWritable) return Promise.resolve()
+
+    const waiter = Promise.withResolvers<undefined>()
+    this.writableWaiters.push(waiter)
+    return waiter.promise
+  }
+
+  /**
+   * Closes through the pipeline and settles once the channel is closed
+   */
+  public close(): Promise<void> {
+    return this.pipeline.close()
+  }
+
+  /**
+   * Drops anything queued and ends the socket now
+   */
+  public abort(): Promise<void> {
+    this.hangUp()
+    return this.closed
+  }
+
+  /**
+   * Makes room to encode into directly and says where it starts, or -1
+   * @param size bytes wanted
    */
   public reserve(size: number): number {
     return this.outbound.reserve(size)
   }
 
   /**
-   * Finishes a staged write, flushing if a flush is waiting on it
-   * @param unused bytes at the end of the reservation that were not written
+   * Queues what was encoded into reserved room
+   * @param unused bytes of the room left over
    */
-  public commitStaged(unused = 0): void {
+  public commit(unused = 0): void {
     this.outbound.commit(unused)
-    if (this.pipeline.tracker.flushCarried) {
-      const flushing = this.outbound.flush()
-      if (flushing !== resolved) void protect(flushing)
+  }
+
+  /**
+   * Holds reads back, counted against resumeReads
+   */
+  public pauseReads(): void {
+    this.pauses += 1
+    if (this.pauses === 1) this.transport.pause()
+  }
+
+  /**
+   * Undoes one pauseReads, handing over held reads once none are left
+   */
+  public resumeReads(): void {
+    if (this.pauses === 0) return
+
+    this.pauses -= 1
+    if (this.pauses > 0 || this.finished) return
+
+    this.transport.resume()
+    this.release()
+  }
+
+  /**
+   * Runs the rest of a read that stopped for a pause before any read held since
+   * @param resume carries the read on
+   */
+  public deferRead(resume: () => void): void {
+    if (this.finished) return
+
+    this.backlog.splice(this.first, 0, { message: null, size: 0, resume })
+    if (this.pauses === 0 && !this.reading) this.release()
+  }
+
+  /**
+   * Hands bytes from a stream socket to the pipeline
+   * @param bytes what arrived
+   */
+  public receiveBytes(bytes: Uint8Array): void {
+    this.receive(ByteBuf.wrap(bytes), bytes.length)
+  }
+
+  /**
+   * Hands one message from the socket to the pipeline
+   * @param message what arrived
+   * @param size bytes it counts for
+   */
+  public receive(message: unknown, size: number): void {
+    if (this.finished) return
+
+    this.received += size
+    if (this.pauses > 0 || this.reading) {
+      this.hold(message, size)
+      return
     }
+
+    this.read(message, null)
   }
 
   /**
-   * Queues bytes for the socket and flushes if a flush is waiting on them
-   * @param bytes encoded bytes
-   * @param recipient UDP target, or null
-   * @param discard nobody's waiting on it
+   * Carries on writing after the socket emptied
    */
-  private send(
-    bytes: Uint8Array,
-    recipient: PacketAddress | null,
-    discard: boolean,
-  ): Promise<void> {
-    const promise = this.outbound.add(bytes, recipient, discard)
+  public drained(): void {
+    this.outbound.drain()
+  }
 
-    if (this.pipeline.tracker.flushCarried) {
-      const flushing = this.outbound.flush()
-      if (flushing !== resolved) void protect(flushing)
+  /**
+   * Hands a socket error to the pipeline
+   * @param error what the socket reported
+   */
+  public failed(error: unknown): void {
+    if (this.finished) return
+
+    this.pipeline.fireExceptionCaught(error)
+  }
+
+  /**
+   * Notes that the socket closed
+   */
+  public ended(): void {
+    this.finish()
+  }
+
+  /**
+   * Runs one read through the pipeline
+   * @param message what arrived
+   * @param resume carries an earlier read on instead, or null
+   */
+  private read(message: unknown, resume: (() => void) | null): void {
+    const outbound = this.outbound
+
+    this.reading = true
+    FlushScheduler.shared.enter()
+    outbound.reading(true)
+    try {
+      if (resume === null) this.pipeline.fireChannelRead(message)
+      else resume()
+      if (!this.finished) this.pipeline.fireChannelReadComplete()
+    } finally {
+      outbound.reading(false)
+      FlushScheduler.shared.leave()
+      this.reading = false
     }
 
-    return promise
+    if (this.first < this.backlog.length && this.pauses === 0) this.release()
   }
 
   /**
-   * What close turns into at the head, resolves without waiting for closed
+   * Keeps a read back for later, closing if too much piles up
+   * @param message what arrived
+   * @param size bytes it counts for
    */
-  private shutdown(): Promise<void> {
-    if (this.transport.datagram) this.outbound.drain()
-    else this.outbound.release()
+  private hold(message: unknown, size: number): void {
+    if (this.backlogBytes + size > this.maxBacklogBytes) {
+      this.pipeline.fireExceptionCaught(new Error('Read backlog is full'))
+      this.hangUp()
+      return
+    }
 
-    if (!this.finished) this.transport.end()
-
-    void this.finish()
-    return Promise.resolve()
+    this.backlog.push({ message, size, resume: null })
+    this.backlogBytes += size
   }
 
   /**
-   * Safe to call more than once, rejects pending writes and fires channelInactive if we were active
+   * Hands held reads to the pipeline while it isn't paused
    */
-  private finish(): Promise<void> {
-    if (this.finished) return this.closed
-    this.finished = true
+  private release(): void {
+    while (
+      this.first < this.backlog.length &&
+      this.pauses === 0 &&
+      !this.reading &&
+      !this.finished
+    ) {
+      const held = this.backlog[this.first]
+      this.first += 1
+      if (held === undefined) continue
+
+      this.backlogBytes -= held.size
+      this.read(held.message, held.resume)
+    }
+
+    if (this.first < this.backlog.length) return
+
+    this.backlog = []
+    this.first = 0
+  }
+
+  /**
+   * Tells the pipeline and anyone waiting that writability changed
+   */
+  private writabilityChanged(): void {
+    queueMicrotask((): void => {
+      if (this.finished) return
+
+      const writable = this.outbound.isWritable
+      if (writable !== this.reported) {
+        this.reported = writable
+        this.pipeline.fireChannelWritabilityChanged()
+      }
+
+      if (!writable) return
+
+      for (const waiter of this.writableWaiters.splice(0)) {
+        waiter.resolve(undefined)
+      }
+    })
+  }
+
+  /**
+   * Stops writing after a refused write and cuts the connection
+   * @param error what went wrong
+   */
+  private writeFailed(error: Error): void {
+    this.outbound.fail(error)
+    queueMicrotask((): void => {
+      if (this.finished) return
+
+      this.pipeline.fireExceptionCaught(error)
+      this.hangUp()
+    })
+  }
+
+  /**
+   * Stops reading, sends what's queued, then ends the socket
+   */
+  private shutdown(): void {
+    if (this.shutting || this.finished) return
+
+    this.shutting = true
+    this.transport.pause()
+    this.outbound.flush()
+    this.outbound.send()
+    if (this.outbound.pendingBytes === 0) {
+      this.hangUp()
+      return
+    }
+
+    const timer = setTimeout((): void => {
+      this.hangUp()
+    }, this.closeTimeout)
+    void this.outbound.flushed().then(
+      (): void => {
+        clearTimeout(timer)
+        this.hangUp()
+      },
+      (): void => {
+        clearTimeout(timer)
+        this.hangUp()
+      },
+    )
+  }
+
+  /**
+   * Ends the socket and closes the channel without waiting
+   */
+  private hangUp(): void {
+    if (this.finished) return
+
+    this.transport.end()
+    this.finish()
+  }
+
+  /**
+   * Closes the channel for good and fires channelInactive
+   */
+  private finish(): void {
+    if (this.finished) return
 
     const wasActive = this.active
+    const error = new Error('Channel is closed')
+    this.finished = true
+    this.shutting = true
     this.active = false
-    this.outbound.fail(new Error('Channel is closed'))
-    void this.execute(async (): Promise<void> => {
-      if (wasActive) await this.pipeline.fireChannelInactive()
-    }).finally((): void => {
-      this.closing.resolve(undefined)
-    })
-    return this.closed
+    this.backlog = []
+    this.first = 0
+    this.backlogBytes = 0
+    this.outbound.fail(error)
+    for (const waiter of this.writableWaiters.splice(0)) waiter.reject(error)
+
+    if (wasActive) this.pipeline.fireChannelInactive()
+    this.closing.resolve(undefined)
   }
 }

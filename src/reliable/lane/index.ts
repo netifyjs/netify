@@ -145,6 +145,16 @@ export class Lane {
   private static readonly startSize: number = 16
 
   /**
+   * Bytes each queued message counts for on top of its payload
+   */
+  public static readonly messageOverhead: number = 64
+
+  /**
+   * Used slots at the front of the queue before it's trimmed
+   */
+  private static readonly trimAfter: number = 1024
+
+  /**
    * Delivery guarantee
    */
   public readonly delivery: Delivery
@@ -155,9 +165,14 @@ export class Lane {
   public readonly reliable: boolean
 
   /**
-   * Waiting to go out
+   * Waiting to go out, from first onwards
    */
-  public readonly queue: Outgoing[]
+  private queue: (Outgoing | undefined)[]
+
+  /**
+   * Where the oldest waiting message sits in queue
+   */
+  private first: number
 
   /**
    * Unacked messages in a ring by id
@@ -170,7 +185,7 @@ export class Lane {
   private flightCount: number
 
   /**
-   * Bytes sitting in queue and inFlight
+   * Bytes sitting in queue and inFlight, overhead included
    */
   public queuedBytes: number
 
@@ -180,7 +195,7 @@ export class Lane {
   private nextId: number
 
   /**
-   * Ordered lanes, id we're waiting to deliver next
+   * Ordered lanes, id due for delivery next
    */
   private nextDeliver: number
 
@@ -265,6 +280,7 @@ export class Lane {
       options.delivery === 'reliable-ordered' ||
       options.delivery === 'reliable-unordered'
     this.queue = []
+    this.first = 0
     const size = this.reliable ? Math.min(Lane.startSize, limits.window) : 1
 
     this.flightCount = 0
@@ -325,6 +341,50 @@ export class Lane {
     }
 
     return wider
+  }
+
+  /**
+   * Messages waiting to go out
+   */
+  public get waiting(): number {
+    return this.queue.length - this.first
+  }
+
+  /**
+   * Oldest message waiting to go out, or undefined
+   */
+  public peek(): Outgoing | undefined {
+    return this.queue[this.first]
+  }
+
+  /**
+   * Takes the oldest waiting message off the queue
+   */
+  public dequeue(): void {
+    if (this.first >= this.queue.length) return
+
+    this.queue[this.first] = undefined
+    this.first += 1
+    if (this.first === this.queue.length) {
+      this.queue.length = 0
+      this.first = 0
+      return
+    }
+
+    if (this.first < Lane.trimAfter || this.first * 2 < this.queue.length) {
+      return
+    }
+
+    this.queue = this.queue.slice(this.first)
+    this.first = 0
+  }
+
+  /**
+   * Stops counting a message that left for good toward the queued bytes
+   * @param message one that went out unreliably or was acked
+   */
+  public retire(message: Outgoing): void {
+    this.queuedBytes -= message.payload.length + Lane.messageOverhead
   }
 
   /**
@@ -412,7 +472,7 @@ export class Lane {
         acked: false,
       })
       this.nextId = (this.nextId + 1) & 0xffff
-      this.queuedBytes += payload.length
+      this.queuedBytes += payload.length + Lane.messageOverhead
     }
   }
 
@@ -427,7 +487,7 @@ export class Lane {
     const mask = this.inFlight.length - 1
     this.inFlight[message.id & mask] = undefined
     this.flightCount -= 1
-    this.queuedBytes -= message.payload.length
+    this.retire(message)
     if (message.id !== this.oldest) return true
 
     let head: Outgoing | undefined

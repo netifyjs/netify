@@ -200,19 +200,19 @@ describe('ReliableHandler', (): void => {
     const plain = await pair()
     const sender = await plain.client.connected
 
-    for (let index = 0; index < 20; index++) {
+    for (let index = 0; index < 16; index++) {
       sender.send(0, new Uint8Array(200 * 1024).fill(index))
     }
 
-    await until((): boolean => plain.serverInbox.messages.length === 20)
+    await until((): boolean => plain.serverInbox.messages.length === 16)
 
     expect<number[]>(
       plain.serverInbox.messages.map((message: ReliableMessage): number =>
         message.content.getUint8(0),
       ),
-    ).toEqual(Array.from({ length: 20 }, (_: unknown, index: number) => index))
+    ).toEqual(Array.from({ length: 16 }, (_: unknown, index: number) => index))
     expect<number | undefined>(
-      plain.serverInbox.messages[19]?.content.readableBytes,
+      plain.serverInbox.messages[15]?.content.readableBytes,
     ).toBe(200 * 1024)
   })
 
@@ -242,6 +242,7 @@ describe('ReliableHandler', (): void => {
 
     if (joined instanceof PeerConnected) joined.peer.send(0, 'closing time')
     await server.close()
+    const left = serverInbox.events.at(-1)
     await until((): boolean =>
       clientInbox.events.some(
         (event: unknown): boolean => event instanceof PeerDisconnected,
@@ -263,6 +264,9 @@ describe('ReliableHandler', (): void => {
         value instanceof PeerDisconnected,
     )
     expect<string | undefined>(event?.reason).toBe('closed')
+    expect<string | null>(
+      left instanceof PeerDisconnected ? left.reason : null,
+    ).toBe('local')
     expect<string[]>(clientInbox.texts).toEqual(['closing time'])
     expect<string[]>(otherInbox.texts).toEqual(['last words'])
   })

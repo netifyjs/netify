@@ -30,7 +30,7 @@ export class ByteBufPool {
   }
 
   /**
-   * A free buffer, or null when there are none
+   * A free buffer, or null
    */
   public take(): ByteBuf | null {
     return this.free.pop() ?? null

@@ -63,11 +63,11 @@ export class BinaryCodec<T> extends DuplexHandlerAdapter {
    * @param context where messages go
    * @param message a frame from the framer
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): void | Promise<void> {
-    if (!(message instanceof ByteBuf)) return context.fireChannelRead(message)
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof ByteBuf)) {
+      context.fireChannelRead(message)
+      return
+    }
 
     let decoded: T
     try {
@@ -76,37 +76,19 @@ export class BinaryCodec<T> extends DuplexHandlerAdapter {
       throw new DecoderError('Decoding failed', { cause })
     }
 
-    return context.fireChannelRead(decoded)
+    context.fireChannelRead(decoded)
   }
 
   /**
-   * Encodes our messages, lets everything else through
+   * Encodes its own messages and lets everything else through
    * @param context where bytes go
    * @param message whatever is being written
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (!this.takes(message)) return context.write(message)
-
-    let bytes: Uint8Array
-    try {
-      bytes = this.encoder(message)
-    } catch (cause) {
-      return Promise.reject(new EncoderError('Encoding failed', { cause }))
+  public override write(context: HandlerContext, message: unknown): void {
+    if (!this.takes(message)) {
+      context.write(message)
+      return
     }
-
-    return context.write(bytes)
-  }
-
-  /**
-   * Encodes and writes without a promise, false for other messages
-   * @param context where bytes go
-   * @param message whatever is going out
-   */
-  public writeSync(context: HandlerContext, message: unknown): boolean {
-    if (!this.takes(message)) return false
 
     let bytes: Uint8Array
     try {
@@ -115,7 +97,6 @@ export class BinaryCodec<T> extends DuplexHandlerAdapter {
       throw new EncoderError('Encoding failed', { cause })
     }
 
-    context.writeSync(bytes)
-    return true
+    context.write(bytes)
   }
 }

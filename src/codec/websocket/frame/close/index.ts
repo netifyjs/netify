@@ -9,7 +9,7 @@ import { WebSocketOpcode } from '../opcode/index.ts'
  */
 export class CloseWebSocketFrame extends WebSocketFrame {
   /**
-   * Close code, or null when the peer sent none
+   * Close code, or null
    */
   public readonly statusCode: number | null
 

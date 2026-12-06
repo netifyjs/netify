@@ -4,7 +4,7 @@
  */
 export class HttpResponseStatus {
   /**
-   * Default phrases for the codes we know about
+   * Default phrases for the known codes
    */
   private static readonly phrases: Map<number, string> = new Map<
     number,
@@ -164,7 +164,7 @@ export class HttpResponseStatus {
   }
 
   /**
-   * Builds a status, filling in the usual phrase when none is given
+   * Builds a status, with the usual phrase by default
    * @param code three digit code
    * @param reasonPhrase overrides the default phrase
    */

@@ -1,4 +1,7 @@
 import { ConsoleLogger } from '../logger/index.ts'
+import { RestartPolicy } from './restart/index.ts'
+
+export { RestartPolicy } from './restart/index.ts'
 
 /**
  * What to run and how many copies
@@ -96,24 +99,9 @@ export class Cluster {
   private static readonly readyMessage: string = 'netify:ready'
 
   /**
-   * A worker that lives this long counts as started
-   */
-  private static readonly stableAfter: number = 10_000
-
-  /**
    * Uptime after ready that counts as started
    */
   private static readonly settledAfter: number = 250
-
-  /**
-   * Wait before the second quick restart
-   */
-  private static readonly firstBackoff: number = 250
-
-  /**
-   * Longest wait between restarts
-   */
-  private static readonly maxBackoff: number = 10_000
 
   /**
    * Kept for respawning workers later
@@ -156,14 +144,9 @@ export class Cluster {
   private readonly readied: Map<Worker, number>
 
   /**
-   * Quick crashes in a row, per slot
+   * Backoff for crashed workers
    */
-  private readonly crashes: number[]
-
-  /**
-   * Restarts waiting out their backoff, per slot
-   */
-  private readonly pending: (Timer | null)[]
+  private readonly policy: RestartPolicy
 
   /**
    * Cleared by stop
@@ -196,8 +179,7 @@ export class Cluster {
     this.readiness = new Map<Worker, PromiseWithResolvers<boolean>>()
     this.births = new Map<Worker, number>()
     this.readied = new Map<Worker, number>()
-    this.crashes = Array.from({ length: this.count }, (): number => 0)
-    this.pending = Array.from({ length: this.count }, (): null => null)
+    this.policy = new RestartPolicy(this.count, true)
     this.running = false
     this.reloading = false
     this.restarts = 0
@@ -336,11 +318,7 @@ export class Cluster {
   public async stop(): Promise<void> {
     this.running = false
 
-    for (const timer of this.pending) {
-      if (timer !== null) clearTimeout(timer)
-    }
-
-    this.pending.fill(null)
+    this.policy.cancel()
 
     const children = [...this.readiness.keys()]
     this.processes.fill(null)
@@ -447,7 +425,7 @@ export class Cluster {
         }
       },
       /**
-       * Brings it back unless we're stopping or restarts are off
+       * Brings it back unless the cluster is stopping or restarts are off
        */
       onExit: (): void => {
         this.readiness.get(child)?.resolve(false)
@@ -478,7 +456,7 @@ export class Cluster {
     if (readied !== undefined) return now - readied >= Cluster.settledAfter
 
     const born = this.births.get(child)
-    return born === undefined || now - born >= Cluster.stableAfter
+    return born === undefined || now - born >= RestartPolicy.stableAfter
   }
 
   /**
@@ -487,28 +465,12 @@ export class Cluster {
    * @param started whether it lived long enough
    */
   private restart(index: number, started: boolean): void {
-    const crashes = started ? 0 : (this.crashes[index] ?? 0) + 1
-    this.crashes[index] = crashes
     this.restarts += 1
-
-    const delay =
-      crashes <= 1
-        ? 0
-        : Math.min(
-            Cluster.maxBackoff,
-            Cluster.firstBackoff * 2 ** (crashes - 2),
-          )
-    if (delay === 0) {
-      this.processes[index] = this.spawn(index)
-      return
-    }
-
-    this.pending[index] = setTimeout((): void => {
-      this.pending[index] = null
+    this.policy.restart(index, started, (): void => {
       if (this.running && this.processes[index] === null) {
         this.processes[index] = this.spawn(index)
       }
-    }, delay)
+    })
   }
 
   /**

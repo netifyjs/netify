@@ -22,7 +22,7 @@ export class WebSocketCloseStatus {
     new WebSocketCloseStatus(1002, 'Protocol error')
 
   /**
-   * 1003, got a kind of data we can't take
+   * 1003, got a kind of data that can't be taken
    */
   public static readonly UNSUPPORTED_DATA: WebSocketCloseStatus =
     new WebSocketCloseStatus(1003, 'Data is unsupported')
@@ -40,7 +40,7 @@ export class WebSocketCloseStatus {
     new WebSocketCloseStatus(1008, 'Policy is violated')
 
   /**
-   * 1009, message over our size limit
+   * 1009, message over the size limit
    */
   public static readonly MESSAGE_TOO_BIG: WebSocketCloseStatus =
     new WebSocketCloseStatus(1009, 'Message is too big')
@@ -52,7 +52,7 @@ export class WebSocketCloseStatus {
     new WebSocketCloseStatus(1010, 'Extension is required')
 
   /**
-   * 1011, something broke on our side
+   * 1011, something broke on this side
    */
   public static readonly INTERNAL_ERROR: WebSocketCloseStatus =
     new WebSocketCloseStatus(1011, 'Internal error')

@@ -1,5 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 
+import { ByteBuf } from '../../../src/buffer/index.ts'
 import {
   DelimiterBasedFrameDecoder,
   FixedLengthFrameDecoder,
@@ -20,7 +21,7 @@ describe('FixedLengthFrameDecoder', (): void => {
 })
 
 describe('DelimiterBasedFrameDecoder', (): void => {
-  test('splits at delimiters across reads and drops big frames', async (): Promise<void> => {
+  test('splits at delimiters across reads and refuses big frames', async (): Promise<void> => {
     const harness = new Harness(
       new DelimiterBasedFrameDecoder({
         maxFrameLength: 16,
@@ -35,14 +36,12 @@ describe('DelimiterBasedFrameDecoder', (): void => {
     )
 
     await harness.feed('one\0tw', 'o\0\0th,ree')
-    await small.feed('toolong', 'stillgoing\0ok\0', 'toolong\0fine\0')
+    await small.feed('ok\0toolong', 'stillgoing\0fine\0')
 
     expect<string[]>(harness.texts()).toEqual(['one', 'two', '', 'th'])
-    expect<string[]>(small.texts()).toEqual(['ok', 'fine'])
-    expect<string[]>(small.errors()).toEqual([
-      'Frame is too large',
-      'Frame is too large',
-    ])
+    expect<string[]>(small.texts()).toEqual(['ok'])
+    expect<string[]>(small.errors()).toEqual(['Frame is too large'])
+    expect<boolean>(small.channel.isActive).toBe(false)
 
     /**
      * A CRLF decoder with a four byte cap
@@ -62,8 +61,28 @@ describe('DelimiterBasedFrameDecoder', (): void => {
 
     expect<string[]>(full.texts()).toEqual(['abcd', 'ok'])
     expect<string[]>(full.errors()).toEqual([])
-    expect<string[]>(long.texts()).toEqual(['ok'])
+    expect<string[]>(long.texts()).toEqual([])
     expect<string[]>(long.errors()).toEqual(['Frame is too large'])
+  })
+
+  test('searches only the new bytes of a frame in pieces', async (): Promise<void> => {
+    const harness = new Harness(
+      new DelimiterBasedFrameDecoder({
+        maxFrameLength: 4096,
+        delimiters: [Uint8Array.of(13, 10)],
+      }),
+    )
+    const search = spyOn(ByteBuf.prototype, 'indexOf')
+
+    for (let index = 0; index < 1000; index++) await harness.feed('a')
+    const starts = search.mock.calls.map(
+      (call: Parameters<ByteBuf['indexOf']>): number => call[1] ?? 0,
+    )
+    search.mockRestore()
+    await harness.feed('\r\n')
+
+    expect<number>(starts.at(-1) ?? 0).toBeGreaterThanOrEqual(990)
+    expect<number>(harness.texts()[0]?.length ?? 0).toBe(1000)
   })
 })
 

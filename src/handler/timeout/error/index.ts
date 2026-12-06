@@ -1,5 +1,5 @@
 /**
- * Thrown down the pipeline when the peer goes quiet for too long
+ * Thrown down the pipeline after the peer goes quiet for too long
  * @class
  */
 export class ReadTimeoutError extends Error {
@@ -14,7 +14,7 @@ export class ReadTimeoutError extends Error {
 }
 
 /**
- * Thrown down the pipeline when a write hangs past its deadline
+ * Thrown down the pipeline for a write that hangs past its deadline
  * @class
  */
 export class WriteTimeoutError extends Error {

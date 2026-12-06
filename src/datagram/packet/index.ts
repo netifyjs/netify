@@ -26,12 +26,12 @@ export class DatagramPacket {
   public readonly content: ByteBuf
 
   /**
-   * Destination, null means send to whoever we're connected to
+   * Destination, or null for the connected peer
    */
   public readonly recipient: PacketAddress | null
 
   /**
-   * Filled in for packets we received, null on ones we build
+   * Origin of a received packet, or null
    */
   public readonly sender: PacketAddress | null
 

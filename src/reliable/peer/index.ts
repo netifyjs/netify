@@ -48,7 +48,7 @@ export type PeerOptions = {
   readonly lanes: readonly LaneOptions[]
 
   /**
-   * Biggest packet we'll send
+   * Biggest packet it sends
    */
   readonly mtu: number
 
@@ -83,7 +83,7 @@ export type PeerOptions = {
   readonly congestion: boolean
 
   /**
-   * Bytes per second we'll send it, 0 for no limit
+   * Most bytes per second sent to it, 0 for no limit
    */
   readonly maxSendRate: number
 
@@ -420,12 +420,12 @@ export class ReliablePeer {
   private readonly receivedSequences: Int32Array
 
   /**
-   * Newest sequence we've had from it
+   * Newest sequence had from it
    */
   private remoteSequence: number
 
   /**
-   * Which of the 32 before remoteSequence we've had
+   * Which of the 32 before remoteSequence came in
    */
   private receivedBits: number
 
@@ -435,7 +435,7 @@ export class ReliablePeer {
   private readonly strays: number[]
 
   /**
-   * Whether we've had any data packet yet
+   * Whether any data packet came in yet
    */
   private hasRemote: boolean
 
@@ -889,7 +889,9 @@ export class ReliablePeer {
       return 'Message is too large'
     }
 
-    if (lane.queuedBytes + bytes.length > this.options.maxQueuedBytes) {
+    const pieces = Math.max(1, Math.ceil(bytes.length / this.payloadSize))
+    const cost = bytes.length + pieces * Lane.messageOverhead
+    if (lane.queuedBytes + cost > this.options.maxQueuedBytes) {
       return 'Send queue is full'
     }
 
@@ -977,7 +979,7 @@ export class ReliablePeer {
     let queued = 0
     let inFlight = 0
     for (const lane of this.lanes) {
-      queued += lane.queue.length
+      queued += lane.waiting
       inFlight += lane.flights
     }
 
@@ -1004,7 +1006,7 @@ export class ReliablePeer {
     const limit = this.congestionWindow
     const open = this.flightBytes < this.flightLimit
     for (const lane of this.lanes) {
-      if (lane.queue.length === 0) continue
+      if (lane.waiting === 0) continue
       if (!lane.reliable || (open && lane.hasRoom(limit))) return true
     }
 
@@ -1017,7 +1019,7 @@ export class ReliablePeer {
   public get quietUntil(): number {
     if (this.ackPending || this.failed || this.closing) return 0
 
-    for (const lane of this.lanes) if (lane.queue.length > 0) return 0
+    for (const lane of this.lanes) if (lane.waiting > 0) return 0
 
     return Math.min(this.nextResendAt, this.lastSentAt + this.options.keepalive)
   }
@@ -1030,7 +1032,7 @@ export class ReliablePeer {
     if (this.ackPending || now >= this.nextResendAt) return true
     if (now - this.lastSentAt >= this.options.keepalive) return true
 
-    for (const lane of this.lanes) if (lane.queue.length > 0) return true
+    for (const lane of this.lanes) if (lane.waiting > 0) return true
     return false
   }
 
@@ -1786,13 +1788,14 @@ export class ReliablePeer {
    * @param out gets each finished packet
    */
   private fresh(lane: Lane, now: number, out: Uint8Array[]): void {
-    const queue = lane.queue
-    if (queue.length === 0) return
-
     const limited = this.options.maxSendRate !== 0
     const limit = this.congestionWindow
     let taken = 0
-    for (const message of queue) {
+    for (
+      let message = lane.peek();
+      message !== undefined;
+      message = lane.peek()
+    ) {
       if (limited && this.tokens <= 0) break
       if (lane.reliable) {
         if (this.flightBytes >= this.flightLimit) {
@@ -1804,9 +1807,10 @@ export class ReliablePeer {
         lane.launch(message)
         this.flightBytes += message.payload.length + messageHeaderSize
       } else {
-        lane.queuedBytes -= message.payload.length
+        lane.retire(message)
       }
 
+      lane.dequeue()
       this.append(message, lane.reliable, now, out)
       taken += 1
     }
@@ -1814,9 +1818,6 @@ export class ReliablePeer {
     if (lane.reliable && taken > 0) {
       this.nextResendAt = Math.min(this.nextResendAt, now + this.timeout)
     }
-
-    if (taken === queue.length) queue.length = 0
-    else queue.splice(0, taken)
   }
 
   /**

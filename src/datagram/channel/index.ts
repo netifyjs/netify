@@ -1,5 +1,6 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
+import { DatagramOutbound } from '../outbound/index.ts'
 import type { PacketAddress } from '../packet/index.ts'
 import type { DatagramTransport } from '../transport/index.ts'
 
@@ -9,7 +10,7 @@ import type { DatagramTransport } from '../transport/index.ts'
  */
 export class DatagramChannel extends Channel {
   /**
-   * Kept with its concrete type so we can reach the UDP socket
+   * The UDP transport underneath
    */
   private readonly udpTransport: DatagramTransport
 
@@ -19,13 +20,21 @@ export class DatagramChannel extends Channel {
    * @param options same knobs as any other channel
    */
   public constructor(transport: DatagramTransport, options: ChannelOptions) {
-    super(transport, options)
+    super(transport, { ...options, outbound: DatagramOutbound.of })
 
     this.udpTransport = transport
+    transport.bind(this)
   }
 
   /**
-   * Where we're bound, read fresh from the socket
+   * Packets thrown away on a full queue or a failed send
+   */
+  public get droppedPackets(): number {
+    return this.udpTransport.dropped
+  }
+
+  /**
+   * Local address, read fresh from the socket
    */
   public get localAddress(): PacketAddress {
     return {
@@ -65,7 +74,7 @@ export class DatagramChannel extends Channel {
   }
 
   /**
-   * Caps how many routers our packets can pass through
+   * Caps how many routers a packet can pass through
    * @param ttl hop limit for outgoing packets
    */
   public setTtl(ttl: number): this {

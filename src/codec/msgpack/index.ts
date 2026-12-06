@@ -1,3 +1,4 @@
+import { DecoderError } from '../error/index.ts'
 import { BinaryCodec } from '../binary/index.ts'
 
 /**
@@ -26,10 +27,12 @@ export class MessagePackCodec<T> extends BinaryCodec<T> {
    * Builds the codec around a packer
    * @param packer usually new Packr({ useRecords: true })
    * @param accepts picks the outbound messages to encode
+   * @param valid checks what comes off the wire, accepts by default
    */
   public constructor(
     packer: MessagePacker,
     accepts: (message: unknown) => message is T,
+    valid: (value: unknown) => value is T = accepts,
   ) {
     super({
       /**
@@ -38,10 +41,15 @@ export class MessagePackCodec<T> extends BinaryCodec<T> {
        */
       encode: (message: T): Uint8Array => packer.pack(message as never),
       /**
-       * Unpacks straight off the frame, trusting the type you gave the codec
+       * Unpacks straight off the frame and checks the shape
        * @param bytes one frame
        */
-      decode: (bytes: Uint8Array): T => packer.unpack(bytes) as T,
+      decode: (bytes: Uint8Array): T => {
+        const value = packer.unpack(bytes)
+        if (!valid(value)) throw new DecoderError('Message is malformed')
+
+        return value
+      },
       /**
        * Which writes are ours
        */

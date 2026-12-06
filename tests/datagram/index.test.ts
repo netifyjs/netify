@@ -14,7 +14,6 @@ import {
   type PacketAddress,
 } from '../../src/datagram/index.ts'
 import { type LogEntry, MemoryLogger } from '../fixtures/logger/index.ts'
-import { caught } from '../fixtures/rejection/index.ts'
 
 const hostname = '127.0.0.1'
 const channels: Channel[] = []
@@ -50,16 +49,24 @@ class PacketCollector {
   }
 
   /**
-   * Keeps packets, after a nap if asked
-   * @param context not used
+   * Keeps packets, holding later reads back during a nap if asked
+   * @param context gives the channel to pause
    * @param message should be a DatagramPacket
    */
   public async channelRead(
     context: HandlerContext,
     message: unknown,
   ): Promise<void> {
-    if (this.delay > 0) await Bun.sleep(this.delay)
-    if (message instanceof DatagramPacket) this.packets.push(message)
+    if (!(message instanceof DatagramPacket)) return
+    if (this.delay === 0) {
+      this.packets.push(message)
+      return
+    }
+
+    context.channel.pauseReads()
+    await Bun.sleep(this.delay)
+    this.packets.push(message)
+    context.channel.resumeReads()
   }
 
   /**
@@ -115,13 +122,11 @@ const bindEcho = (): Promise<DatagramChannel> =>
      * @param context used to send the reply
      * @param message a packet
      */
-    channelRead: (
-      context: HandlerContext,
-      message: DatagramPacket,
-    ): Promise<void> =>
+    channelRead: (context: HandlerContext, message: DatagramPacket): void => {
       context.writeAndFlush(
         message.reply(message.content.toString().toUpperCase()),
-      ),
+      )
+    },
   })
 
 afterEach(async (): Promise<void> => {
@@ -151,8 +156,8 @@ describe('DatagramBootstrap', (): void => {
     const dead: PacketAddress = { hostname, port: gone.port }
     gone.close()
 
-    await client.writeAndFlush(new DatagramPacket('ping', target))
-    await peer.writeAndFlush(ByteBuf.fromString('hello'))
+    client.writeAndFlush(new DatagramPacket('ping', target))
+    peer.writeAndFlush(ByteBuf.fromString('hello'))
     await Promise.all([bound.waitFor(1), connected.waitFor(1)])
     const sent: number[] = []
     for (let round = 0; round < 3; round++) {
@@ -182,7 +187,7 @@ describe('DatagramBootstrap', (): void => {
     expect<boolean>(peer.isConnected).toBe(true)
   })
 
-  test('keeps order behind a slow handler', async (): Promise<void> => {
+  test('keeps order behind a handler that pauses reads', async (): Promise<void> => {
     const slow = new PacketCollector(1)
     const server = await bind(slow)
     const client = await bind(new PacketCollector())
@@ -192,26 +197,54 @@ describe('DatagramBootstrap', (): void => {
     )
 
     for (const label of labels) {
-      void client.write(new DatagramPacket(label, server.localAddress))
+      client.write(new DatagramPacket(label, server.localAddress))
     }
 
-    await client.flush()
+    client.flush()
     await slow.waitFor(labels.length)
 
     expect<string[]>(slow.texts()).toEqual(labels)
   })
 
-  test('refuses a packet with no recipient', async (): Promise<void> => {
+  test('refuses a packet with no recipient or a message it cannot send', async (): Promise<void> => {
     const collector = new PacketCollector()
     const client = await bind(collector)
 
-    const error = await caught(client.writeAndFlush(ByteBuf.fromString('x')))
-    client.writeAndFlushSync(ByteBuf.fromString('y'))
-    await client.execute((): undefined => undefined)
+    client.writeAndFlush(ByteBuf.fromString('x'))
+    client.writeAndFlush({ text: 'y' })
 
-    expect<string>(error.message).toBe('Write was refused')
     expect<boolean>(client.isActive).toBe(true)
-    expect<string[]>(collector.errors).toEqual(['Write was refused'])
+    expect<string[]>(collector.errors).toEqual([
+      'Recipient is missing',
+      'Message type is not supported',
+    ])
+  })
+
+  test('drops and counts packets past maxPendingBytes', async (): Promise<void> => {
+    const server = new PacketCollector()
+    const target = (await bind(server)).localAddress
+    const client = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger(), maxPendingBytes: 100 })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<PacketCollector>(
+          'collector',
+          new PacketCollector(),
+        )
+      })
+      .bind({ hostname })
+    channels.push(client)
+
+    for (const label of ['a', 'b', 'c']) {
+      client.write(new DatagramPacket(label.repeat(40), target))
+    }
+
+    client.flush()
+    await client.flushed()
+    await server.waitFor(2)
+
+    expect<number>(client.droppedPackets).toBe(1)
+    expect<boolean>(client.isActive).toBe(true)
+    expect<string[]>(server.texts()).toEqual(['a'.repeat(40), 'b'.repeat(40)])
   })
 
   test('connects to an IPv6 peer with no local address given', async (): Promise<void> => {
@@ -233,7 +266,7 @@ describe('DatagramBootstrap', (): void => {
       .connect({ remoteHostname: '::1', remotePort: server.localAddress.port })
     channels.push(peer)
 
-    await peer.writeAndFlush(ByteBuf.fromString('hello'))
+    peer.writeAndFlush(ByteBuf.fromString('hello'))
     await heard.waitFor(1)
 
     expect<string[]>(heard.texts()).toEqual(['hello'])

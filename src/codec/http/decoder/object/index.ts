@@ -47,7 +47,7 @@ type DecoderState =
   | 'bad'
 
 /**
- * How we'll know where the body ends
+ * How the end of the body is found
  */
 type BodyMode = 'none' | 'fixed' | 'chunked' | 'close'
 
@@ -138,7 +138,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   public constructor(options: HttpDecoderOptions = {}) {
     super()
 
-    const reason = HttpObjectDecoder.refusal(options)
+    const reason = this.refusal(options)
     if (reason !== null) throw new RangeError(reason)
 
     this.maxInitialLineLength =
@@ -163,7 +163,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * Each limit has to be a positive whole number
    * @param options what the caller passed in
    */
-  private static refusal(options: HttpDecoderOptions): string | null {
+  private refusal(options: HttpDecoderOptions): string | null {
     const limits = [
       options.maxInitialLineLength,
       options.maxHeaderSize,
@@ -179,22 +179,20 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   }
 
   /**
-   * Wraps up a read until close body when the connection drops
+   * Wraps up a body that runs to the close
    * @param context where the last chunk or error goes
    */
-  public override async channelInactive(
-    context: HandlerContext,
-  ): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     if (this.pendingBytes === 0) {
       const ending = this.ending()
       if (ending instanceof DecoderError) {
-        await context.fireExceptionCaught(ending)
+        context.fireExceptionCaught(ending)
       } else if (ending !== null) {
-        await context.fireChannelRead(ending)
+        context.fireChannelRead(ending)
       }
     }
 
-    await super.channelInactive(context)
+    super.channelInactive(context)
   }
 
   /**
@@ -204,7 +202,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   protected abstract createMessage(line: string): HttpMessage
 
   /**
-   * True when the head rules a body out, like a 204
+   * Whether the head rules a body out, like a 204
    * @param message head that has come in
    */
   protected abstract isContentAlwaysEmpty(message: HttpMessage): boolean
@@ -268,7 +266,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   }
 
   /**
-   * Last chunk for a read until close body, an error if we were mid message, or null
+   * Last chunk of a body that runs to the close, an error mid message, or null
    */
   private ending(): LastHttpContent | DecoderError | null {
     switch (this.state) {
@@ -515,7 +513,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   }
 
   /**
-   * Chunked beats Content-Length, and responses with neither read until close
+   * Chunked beats Content-Length, and responses with neither run to the close
    * @param message head to look at
    */
   private bodyMode(message: HttpMessage): BodyMode {
@@ -761,7 +759,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * Reads up to LF, dropping an optional CR, or null if the line isn't complete
    * @param input bytes gathered so far
    * @param limit line length cap, not counting the ending
-   * @param error message to throw when it's over the cap
+   * @param error message for going over the cap
    * @param status reply for an overlong line, or null
    */
   private readLine(

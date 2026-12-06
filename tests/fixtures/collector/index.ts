@@ -20,12 +20,12 @@ type Waiter = {
 }
 
 /**
- * Piles up incoming bytes and notes when the channel goes away
+ * Piles up incoming bytes and notes the channel going away
  * @class
  */
 export class Collector extends InboundHandlerAdapter {
   /**
-   * Resolves when the channel goes away
+   * Settles once the channel goes away
    */
   public readonly inactive: Promise<void>
 
@@ -88,12 +88,9 @@ export class Collector extends InboundHandlerAdapter {
    * @param context used to pass non-buffers along
    * @param message whatever came off the wire
    */
-  public override async channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     if (!(message instanceof ByteBuf)) {
-      await context.fireChannelRead(message)
+      context.fireChannelRead(message)
       return
     }
 

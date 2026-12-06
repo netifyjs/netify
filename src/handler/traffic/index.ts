@@ -38,11 +38,6 @@ type Held = {
    * Release time from performance.now()
    */
   readonly due: number
-
-  /**
-   * Settles the caller's promise
-   */
-  readonly result: PromiseWithResolvers<undefined>
 }
 
 /**
@@ -50,7 +45,7 @@ type Held = {
  */
 type Lane = {
   /**
-   * Where held reads and writes carry on
+   * Where held writes carry on
    */
   readonly context: HandlerContext
 
@@ -70,14 +65,14 @@ type Lane = {
   timer: Timer | null
 
   /**
+   * Timer that resumes reads, or null
+   */
+  resume: Timer | null
+
+  /**
    * A flush is owed
    */
   flush: boolean
-
-  /**
-   * Ends a read delay early, or null
-   */
-  wake: (() => void) | null
 }
 
 /**
@@ -91,7 +86,7 @@ export class TokenBucket {
   public readonly limit: number
 
   /**
-   * Bytes that can go now, negative when in debt
+   * Bytes that can go now, negative in debt
    */
   private tokens: number
 
@@ -138,11 +133,6 @@ export class TokenBucket {
  * @class
  */
 export class TrafficShapingHandler extends DuplexHandlerAdapter {
-  /**
-   * Read delay check interval in ms
-   */
-  private static readonly poll: number = 100
-
   /**
    * The read bucket
    */
@@ -214,30 +204,30 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
 
     lane.timer = null
     this.forward(lane, lane.held.length)
-    lane.wake?.()
+    this.wake(lane)
   }
 
   /**
-   * Fails held writes and stops the timers
+   * Drops held writes and stops the timers
    * @param context channel going away
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     const lane = this.lanes.get(context.channel)
     if (lane !== undefined) this.drop(lane)
 
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
-   * Holds the message until the read rate allows it
+   * Passes the message on and pauses reads to keep under the read rate
    * @param context the channel's context
    * @param message the message
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (this.reads.limit === 0) return context.fireChannelRead(message)
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (this.reads.limit === 0) {
+      context.fireChannelRead(message)
+      return
+    }
 
     const lane = this.lanes.get(context.channel) ?? this.open(context)
     const total = context.channel.bytesRead
@@ -245,47 +235,45 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
     lane.seen = total
 
     const wait = this.delay(this.reads.take(bytes))
-    if (wait === 0) return context.fireChannelRead(message)
+    if (wait > 0 && lane.resume === null) this.suspend(lane, wait)
 
-    return this.pause(lane, wait).then((): Promise<void> =>
-      context.fireChannelRead(message),
-    )
+    context.fireChannelRead(message)
   }
 
   /**
-   * Holds the write until the write rate allows it
+   * Holds the write back for the write rate
    * @param context the channel's context
    * @param message the message
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (this.writes.limit === 0) return context.write(message)
+  public override write(context: HandlerContext, message: unknown): void {
+    if (this.writes.limit === 0) {
+      context.write(message)
+      return
+    }
 
     const wait = this.delay(
       this.writes.take(TrafficShapingHandler.sizeOf(message)),
     )
-    if (wait === 0 && this.waiting === 0) return context.write(message)
-
     const lane = this.lanes.get(context.channel)
     if (wait === 0 && (lane === undefined || lane.held.length === 0)) {
-      return context.write(message)
+      context.write(message)
+      return
     }
 
-    return this.hold(lane ?? this.open(context), message, wait)
+    this.hold(lane ?? this.open(context), message, wait)
   }
 
   /**
-   * Passes the flush on
+   * Flushes now and again once held writes go out
    * @param context the channel's context
    */
-  public override flush(context: HandlerContext): Promise<void> {
-    if (this.waiting === 0) return context.flush()
+  public override flush(context: HandlerContext): void {
+    if (this.waiting > 0) {
+      const lane = this.lanes.get(context.channel)
+      if (lane !== undefined && lane.held.length > 0) lane.flush = true
+    }
 
-    const lane = this.lanes.get(context.channel)
-    if (lane !== undefined && lane.held.length > 0) lane.flush = true
-    return context.flush()
+    context.flush()
   }
 
   /**
@@ -298,8 +286,8 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
       held: [],
       seen: 0,
       timer: null,
+      resume: null,
       flush: false,
-      wake: null,
     }
 
     this.lanes.set(context.channel, lane)
@@ -312,17 +300,14 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
    * @param message the message
    * @param wait milliseconds the bucket asked for
    */
-  private hold(lane: Lane, message: unknown, wait: number): Promise<void> {
+  private hold(lane: Lane, message: unknown, wait: number): void {
     if (message instanceof ByteBuf) message.detach()
 
     const last = lane.held[lane.held.length - 1]
     const due = Math.max(performance.now() + wait, last?.due ?? 0)
-    const result = Promise.withResolvers<undefined>()
-    lane.held.push({ message, due, result })
+    lane.held.push({ message, due })
     this.waiting += 1
     if (lane.timer === null) this.arm(lane, wait)
-
-    return result.promise
   }
 
   /**
@@ -333,7 +318,11 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
   private arm(lane: Lane, delay: number): void {
     lane.timer = setTimeout((): void => {
       lane.timer = null
-      this.release(lane)
+      try {
+        this.release(lane)
+      } catch (error) {
+        lane.context.pipeline.fireExceptionCaught(error)
+      }
     }, delay)
   }
 
@@ -350,44 +339,41 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
       count += 1
     }
 
+    const next = lane.held[count]
+    if (next !== undefined) this.arm(lane, Math.max(1, next.due - now))
+
     this.forward(lane, count)
-
-    const next = lane.held[0]
-    if (next !== undefined) {
-      this.arm(lane, Math.max(1, next.due - now))
-      return
-    }
-
-    if (this.reads.limit === 0) this.lanes.delete(lane.context.channel)
+    if (next === undefined) this.retire(lane)
   }
 
   /**
-   * Passes the oldest held writes on
+   * Passes the oldest held writes on, then one flush
    * @param lane the channel's state
    * @param count how many to send
    */
   private forward(lane: Lane, count: number): void {
     const context = lane.context
     const entries = lane.held.splice(0, count)
+    const flush = lane.flush
     this.waiting -= entries.length
-
-    for (const entry of entries) {
-      context.write(entry.message).then(
-        (): void => {
-          entry.result.resolve(undefined)
-        },
-        (error: unknown): void => {
-          entry.result.reject(error)
-        },
-      )
-    }
-
-    if (lane.flush && entries.length > 0) void context.flush()
     if (lane.held.length === 0) lane.flush = false
+
+    for (const entry of entries) context.write(entry.message)
+
+    if (flush && entries.length > 0) context.flush()
   }
 
   /**
-   * Fails everything still held
+   * Stops tracking a lane with nothing left to do
+   * @param lane the channel's state
+   */
+  private retire(lane: Lane): void {
+    if (lane.held.length > 0 || lane.resume !== null) return
+    if (this.reads.limit === 0) this.lanes.delete(lane.context.channel)
+  }
+
+  /**
+   * Forgets everything still held
    * @param lane the channel's state
    */
   private drop(lane: Lane): void {
@@ -396,42 +382,32 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
 
     lane.timer = null
     this.waiting -= lane.held.length
-    for (const entry of lane.held.splice(0)) {
-      entry.result.reject(new Error('Channel is closed'))
-    }
-
-    lane.wake?.()
+    lane.held.length = 0
+    this.wake(lane)
   }
 
   /**
-   * Waits out a read delay
+   * Pauses the channel's reads for a while
    * @param lane the channel's state
    * @param wait how long in ms
    */
-  private pause(lane: Lane, wait: number): Promise<void> {
-    const result = Promise.withResolvers<undefined>()
-    const until = performance.now() + wait
+  private suspend(lane: Lane, wait: number): void {
+    lane.context.channel.pauseReads()
+    lane.resume = setTimeout((): void => {
+      this.wake(lane)
+    }, wait)
+  }
 
-    let timer: Timer | null = null
-    const done = (): void => {
-      if (timer !== null) clearTimeout(timer)
+  /**
+   * Resumes reads paused by this handler
+   * @param lane the channel's state
+   */
+  private wake(lane: Lane): void {
+    if (lane.resume === null) return
 
-      lane.wake = null
-      result.resolve(undefined)
-    }
-    const tick = (): void => {
-      const left = until - performance.now()
-      if (left <= 0 || !lane.context.channel.isActive) {
-        done()
-        return
-      }
-
-      timer = setTimeout(tick, Math.min(left, TrafficShapingHandler.poll))
-    }
-
-    lane.wake = done
-    tick()
-    return result.promise
+    clearTimeout(lane.resume)
+    lane.resume = null
+    lane.context.channel.resumeReads()
   }
 
   /**

@@ -33,7 +33,7 @@ type TextSource = {
  */
 export class ByteBuf {
   /**
-   * Starting size for allocate when you don't pass one
+   * Default starting size for allocate
    */
   public static readonly defaultCapacity: number = 256
 
@@ -84,7 +84,7 @@ export class ByteBuf {
     .toString
 
   /**
-   * One decoder for every buffer, only used for whole strings
+   * One decoder for whole strings in every buffer
    */
   private static readonly decoder: TextDecoder = new TextDecoder('utf-8', {
     /**
@@ -94,7 +94,7 @@ export class ByteBuf {
   })
 
   /**
-   * Underlying bytes, swapped for a bigger array when we grow
+   * Underlying bytes, swapped for a bigger array on growth
    */
   private storage: Uint8Array
 
@@ -432,7 +432,7 @@ export class ByteBuf {
   }
 
   /**
-   * At least doubles the array when it has to grow, throws past maxCapacity
+   * Grows the array by at least double, throwing past maxCapacity
    * @param size bytes about to be written
    */
   public ensureWritable(size: number): this {
@@ -1147,7 +1147,7 @@ export class ByteBuf {
    * Appends bytes from an array or another buffer
    * @param source array or buffer to copy from
    * @param index where in source to start, or undefined to drain its readable bytes
-   * @param length how many bytes when index is given
+   * @param length how many bytes from index
    */
   public writeBytes(
     source: Uint8Array | ByteBuf,

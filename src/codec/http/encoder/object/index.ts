@@ -22,9 +22,14 @@ export abstract class HttpObjectEncoder<
   M extends HttpMessage,
 > extends MessageToByteEncoder<M | HttpContent> {
   /**
-   * Tracks whether we're mid message
+   * Whether a message is half written
    */
   private state: EncoderState
+
+  /**
+   * Head text worked out by measure, or null
+   */
+  private head: string | null
 
   /**
    * Starts out waiting for a head
@@ -33,6 +38,7 @@ export abstract class HttpObjectEncoder<
     super()
 
     this.state = 'initial'
+    this.head = null
   }
 
   /**
@@ -91,7 +97,7 @@ export abstract class HttpObjectEncoder<
   }
 
   /**
-   * Writes the body raw or as chunks, ending the message when trailers come along
+   * Writes the body raw or as chunks, and trailers end the message
    * @param out buffer being written to
    * @param content body bytes to write
    * @param source where the bytes came from, used to find trailers
@@ -125,32 +131,54 @@ export abstract class HttpObjectEncoder<
   }
 
   /**
-   * Writes a whole message straight into the outbound buffer, false when it can't
-   * @param context where the write is going
-   * @param message the message
+   * Bytes a whole plain message takes in place, or -1 for anything else
+   * @param message head, chunk or full message
    */
-  public stage(context: HandlerContext, message: unknown): boolean {
-    if (this.state !== 'initial') return false
-    if (!(
-      message instanceof FullHttpRequest || message instanceof FullHttpResponse
-    )) {
-      return false
+  protected override measure(message: M | HttpContent): number {
+    this.head = null
+    if (this.state !== 'initial') return -1
+    if (
+      !(message instanceof FullHttpRequest) &&
+      !(message instanceof FullHttpResponse)
+    ) {
+      return -1
     }
-    if (!this.acceptsMessage(message) || message.isChunked()) return false
+
+    if (!this.acceptsMessage(message) || message.isChunked()) return -1
 
     const head = `${this.initialLine(message)}\r\n${message.headers.serialize()}\r\n`
-    if (!HttpObjectEncoder.isAscii(head)) return false
+    if (!HttpObjectEncoder.isAscii(head)) return -1
 
-    const body = message.content
-    const channel = context.channel
-    const offset = channel.reserve(head.length + body.readableBytes)
-    if (offset < 0) return false
+    this.head = head
+    return head.length + message.content.readableBytes
+  }
 
-    const target = channel.stagingBuffer
+  /**
+   * Writes the measured head and the body in place
+   * @param message the full message
+   * @param target where it goes
+   * @param offset where it starts
+   */
+  protected override encodeInto(
+    message: M | HttpContent,
+    target: Uint8Array,
+    offset: number,
+  ): number {
+    const head = this.head
+    this.head = null
+    if (head === null) throw new EncoderError('Message was not measured')
+    if (
+      !(message instanceof FullHttpRequest) &&
+      !(message instanceof FullHttpResponse)
+    ) {
+      throw new EncoderError('Message is not whole')
+    }
+
     for (let index = 0; index < head.length; index++) {
       target[offset + index] = head.charCodeAt(index)
     }
 
+    const body = message.content
     ByteBuf.copyBytes(
       body.array,
       body.arrayOffset + body.readerIndex,
@@ -158,8 +186,7 @@ export abstract class HttpObjectEncoder<
       offset + head.length,
       body.readableBytes,
     )
-    channel.commitStaged()
-    return true
+    return head.length + body.readableBytes
   }
 
   /**

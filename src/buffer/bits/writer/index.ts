@@ -31,7 +31,7 @@ export class BitWriter {
   }
 
   /**
-   * Adds a field, only the low bits of the value are kept
+   * Adds a field from the low bits of the value
    * @param value the field, as an unsigned integer
    * @param bits how wide the field is, 1 to 32
    */

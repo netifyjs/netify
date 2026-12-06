@@ -6,11 +6,7 @@ import {
   type SocketOptions,
 } from '../dispatcher/index.ts'
 import type { Channel } from '../../channel/index.ts'
-import type { ChannelHandler } from '../../channel/handler/index.ts'
-import {
-  ChannelInitializer,
-  type ChannelSetup,
-} from '../../channel/initializer/index.ts'
+import type { ChannelSetup } from '../../channel/setup/index.ts'
 
 /**
  * Connect over TCP
@@ -58,9 +54,9 @@ export type ClientOptions = {
  */
 export class Bootstrap {
   /**
-   * Null until handler is called, connect refuses to run without it
+   * Builds the channel's pipeline, or null
    */
-  private initializer: ChannelInitializer | null
+  private initializer: ChannelSetup | null
 
   /**
    * Settings each connection gets
@@ -76,23 +72,11 @@ export class Bootstrap {
   }
 
   /**
-   * Adds this handler to each connection, usually a ChannelInitializer
-   * @param handler an initializer, or any handler that's safe to share
+   * Builds each connection's pipeline
+   * @param setup adds the handlers
    */
-  public handler<T extends ChannelHandler>(handler: T): this
-
-  /**
-   * Runs this against each connection to build its pipeline
-   * @param setup adds the handlers, may be async
-   */
-  public handler(setup: ChannelSetup): this
-
-  /**
-   * Remembers how to set up each connection
-   * @param handler an initializer, a handler or a setup function
-   */
-  public handler(handler: ChannelHandler | ChannelSetup): this {
-    this.initializer = ChannelInitializer.of<Channel>(handler)
+  public handler(setup: ChannelSetup): this {
+    this.initializer = setup
     return this
   }
 
@@ -115,27 +99,22 @@ export class Bootstrap {
 
     const opening = Promise.withResolvers<Channel>()
     void opening.promise.catch((): undefined => undefined)
-    const dispatcher = new Dispatcher(
-      (channel: Channel): void | Promise<void> =>
-        initializer.initialize(channel),
-      this.settings,
-      {
-        /**
-         * Hands the live channel back to connect
-         * @param channel the new connection
-         */
-        opened: (channel: Channel): void => {
-          opening.resolve(channel)
-        },
-        /**
-         * Turns a socket or setup failure into a rejected connect
-         * @param cause what went wrong
-         */
-        failed: (cause: Error): void => {
-          opening.reject(new Error('Connection failed', { cause }))
-        },
+    const dispatcher = new Dispatcher(initializer, this.settings, {
+      /**
+       * Hands the live channel back to connect
+       * @param channel the new connection
+       */
+      opened: (channel: Channel): void => {
+        opening.resolve(channel)
       },
-    )
+      /**
+       * Turns a socket or setup failure into a rejected connect
+       * @param cause what went wrong
+       */
+      failed: (cause: Error): void => {
+        opening.reject(new Error('Connection failed', { cause }))
+      },
+    })
 
     try {
       await this.open(address, dispatcher)
@@ -147,7 +126,7 @@ export class Bootstrap {
   }
 
   /**
-   * Calls Bun.connect for whichever kind of address we got
+   * Calls Bun.connect for a TCP or Unix address
    * @param address TCP host and port, or a Unix socket path
    * @param dispatcher turns socket callbacks into channel events
    */

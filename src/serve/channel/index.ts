@@ -2,15 +2,10 @@ import type { ServerWebSocket } from 'bun'
 
 import { ByteBuf, ByteBufPool } from '../../buffer/index.ts'
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
-import { QueueFullError } from '../../channel/outbound/error/index.ts'
-import { resolved } from '../../channel/resolved/index.ts'
 import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.ts'
-import {
-  WebSocketOutbox,
-  type OutgoingMessage,
-  type SendResult,
-} from '../outbox/index.ts'
-import { WebSocketTopics } from '../topics/index.ts'
+import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
+import { WebSocketOutbound } from '../outbound/index.ts'
+import type { WebSocketTopics } from '../topics/index.ts'
 import { WebSocketTransport, type WebSocketState } from '../transport/index.ts'
 
 /**
@@ -29,22 +24,12 @@ export class WebSocketChannel extends Channel {
   private readonly socket: ServerWebSocket<WebSocketState>
 
   /**
-   * Set while Bun is holding sends back, cleared once the outbox empties
+   * Where messages wait for Bun
    */
-  private blocked: boolean
+  private readonly sender: WebSocketOutbound
 
   /**
-   * Holds sends in order while Bun is backed up
-   */
-  private readonly outbox: WebSocketOutbox
-
-  /**
-   * Topics this channel is on
-   */
-  private readonly subscribed: Set<string>
-
-  /**
-   * Looks after topics while Bun holds this socket back
+   * Topic bookkeeping shared across the server
    */
   private readonly topics: WebSocketTopics
 
@@ -59,104 +44,29 @@ export class WebSocketChannel extends Channel {
   private spare: BinaryWebSocketFrame | null
 
   /**
-   * Settles on the native close
-   */
-  private readonly gone: PromiseWithResolvers<undefined>
-
-  /**
-   * Resolves after the socket closes
-   */
-  public readonly drained: Promise<undefined>
-
-  /**
    * Normally built by WebSocketBootstrap
    * @param socket the native socket
    * @param options same knobs as any other channel
-   * @param pooled whether binary frames are reused
-   * @param closeTimeout drain time in ms
    * @param topics shared by every channel on the server
+   * @param pooled whether binary frames are reused
    */
   public constructor(
     socket: ServerWebSocket<WebSocketState>,
     options: ChannelOptions,
+    topics: WebSocketTopics,
     pooled = true,
-    closeTimeout: number = WebSocketOutbox.defaultCloseTimeout,
-    topics: WebSocketTopics = new WebSocketTopics(),
   ) {
-    const transport = new WebSocketTransport(socket)
-    super(transport, options)
+    const transport = new WebSocketTransport(socket, topics)
+    super(transport, { ...options, outbound: WebSocketOutbound.of })
+
+    const outbound = transport.outbound
+    if (outbound === null) throw new Error('Outbound is missing')
 
     this.socket = socket
-    this.pooled = pooled
-    this.subscribed = new Set<string>()
+    this.sender = outbound
     this.topics = topics
+    this.pooled = pooled
     this.spare = null
-    this.blocked = false
-    this.gone = Promise.withResolvers<undefined>()
-    this.drained = this.gone.promise
-    this.outbox = new WebSocketOutbox(
-      socket,
-      options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
-      {
-        /**
-         * Bun pushed back
-         */
-        blocked: (): void => {
-          this.setBlocked(true)
-        },
-        /**
-         * Everything waiting has gone
-         */
-        cleared: (): void => {
-          this.setBlocked(false)
-        },
-      },
-      closeTimeout,
-    )
-    transport.bind(this.outbox)
-  }
-
-  /**
-   * Hands a binary message to the pipeline in a reused frame when it can
-   * @param bytes the message
-   */
-  public handleBinary(bytes: Uint8Array): void {
-    if (!this.pooled) {
-      void this.handleMessage(
-        new BinaryWebSocketFrame(ByteBuf.wrap(bytes)),
-        bytes.length,
-      )
-      return
-    }
-
-    const frame =
-      this.spare ??
-      new BinaryWebSocketFrame(ByteBuf.forPool(WebSocketChannel.discard))
-    this.spare = null
-    ByteBuf.wrapInto(bytes, frame.content)
-
-    const result = this.handleMessage(frame, bytes.length)
-    if (result === resolved) {
-      this.recycle(frame)
-      return
-    }
-
-    void result.then(
-      (): void => {
-        this.recycle(frame)
-      },
-      (): void => {
-        this.recycle(frame)
-      },
-    )
-  }
-
-  /**
-   * Keeps the frame for the next message unless someone retained its content
-   * @param frame the delivered frame
-   */
-  private recycle(frame: BinaryWebSocketFrame): void {
-    if (frame.content.release() && !ByteBuf.debugFrames) this.spare = frame
   }
 
   /**
@@ -164,27 +74,6 @@ export class WebSocketChannel extends Channel {
    */
   public get data(): unknown {
     return this.socket.data.data
-  }
-
-  /**
-   * False while Bun is holding sends back for this socket
-   */
-  public override get isWritable(): boolean {
-    return !this.blocked && super.isWritable
-  }
-
-  /**
-   * Bytes the channel and Bun have taken since it opened
-   */
-  public override get bytesWritten(): number {
-    return super.bytesWritten + this.outbox.writtenBytes
-  }
-
-  /**
-   * Bytes waiting in netify for Bun to take
-   */
-  public override get pendingBytes(): number {
-    return super.pendingBytes + this.outbox.pendingBytes
   }
 
   /**
@@ -198,105 +87,35 @@ export class WebSocketChannel extends Channel {
    * Bytes Bun is still holding for this socket
    */
   public get bufferedAmount(): number {
-    return this.socket.getBufferedAmount()
+    return this.sender.bufferedAmount
   }
 
   /**
-   * Tells the outbox whether Bun is inside this socket's message callback
-   * @param value true on the way in, false on the way out
+   * Hands a text message to the pipeline
+   * @param text the message
    */
-  public set receiving(value: boolean) {
-    this.outbox.receiving = value
+  public receiveText(text: string): void {
+    this.receive(new TextWebSocketFrame(text), Buffer.byteLength(text))
   }
 
   /**
-   * Sends now, or queues in order if Bun is backed up, the writer calls this
-   * @param message what to send
+   * Hands a binary message to the pipeline, in a reused frame if it can
+   * @param bytes the message
    */
-  public sendNative(message: OutgoingMessage): SendResult {
-    return this.outbox.send(message)
-  }
-
-  /**
-   * sendNative for binary, with nothing to allocate on the way
-   * @param bytes what to send
-   */
-  public sendBinary(bytes: Uint8Array): SendResult {
-    return this.outbox.sendBinary(bytes)
-  }
-
-  /**
-   * Bytes waiting on a flush
-   */
-  public get unflushedBytes(): number {
-    return super.pendingBytes
-  }
-
-  /**
-   * Sends encoded bytes as one binary message
-   * @param bytes ready for the wire
-   */
-  public override writeEncoded(bytes: Uint8Array | ByteBuf): Promise<void> {
-    const result = this.outbox.sendBinary(
-      bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
-    )
-    if (result === 'full') {
-      return Promise.reject(new QueueFullError())
+  public receiveBinary(bytes: Uint8Array): void {
+    if (!this.pooled || this.isReadPaused) {
+      this.receive(new BinaryWebSocketFrame(ByteBuf.wrap(bytes)), bytes.length)
+      return
     }
 
-    return result === 'closed'
-      ? Promise.reject(new Error('Channel is closed'))
-      : resolved
-  }
+    const frame =
+      this.spare ??
+      new BinaryWebSocketFrame(ByteBuf.forPool(WebSocketChannel.discard))
+    this.spare = null
+    ByteBuf.wrapInto(bytes, frame.content)
 
-  /**
-   * Sends encoded bytes without a promise
-   * @param bytes ready for the wire
-   */
-  public override writeEncodedSync(bytes: Uint8Array | ByteBuf): void {
-    const result = this.outbox.sendBinary(
-      bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
-    )
-    if (result !== 'full') return
-
-    void this.handleError(new Error('Write queue is full'))
-  }
-
-  /**
-   * Writes and flushes encoded bytes
-   * @param bytes ready for the wire
-   */
-  public override writeAndFlushEncoded(
-    bytes: Uint8Array | ByteBuf,
-  ): Promise<void> {
-    return this.writeEncoded(bytes)
-  }
-
-  /**
-   * Writes and flushes without a promise
-   * @param bytes ready for the wire
-   */
-  public override writeAndFlushEncodedSync(bytes: Uint8Array | ByteBuf): void {
-    this.writeEncodedSync(bytes)
-  }
-
-  /**
-   * Bun has room again, so send what's waiting
-   */
-  public override handleDrain(): void {
-    this.outbox.drain()
-    super.handleDrain()
-  }
-
-  /**
-   * Cleans up after the socket closes
-   */
-  public override handleClose(): Promise<void> {
-    this.outbox.disarm()
-    this.gone.resolve(undefined)
-    if (this.blocked) this.unpark()
-
-    return super.handleClose()
+    this.receive(frame, bytes.length)
+    if (frame.content.release() && !ByteBuf.debugFrames) this.spare = frame
   }
 
   /**
@@ -304,11 +123,7 @@ export class WebSocketChannel extends Channel {
    * @param topic the topic
    */
   public subscribe(topic: string): boolean {
-    this.subscribed.add(topic)
-    if (!this.blocked) return this.socket.subscribe(topic)
-
-    this.topics.park(topic, this)
-    return true
+    return this.sender.subscribe(topic)
   }
 
   /**
@@ -316,11 +131,7 @@ export class WebSocketChannel extends Channel {
    * @param topic the topic
    */
   public unsubscribe(topic: string): boolean {
-    this.subscribed.delete(topic)
-    if (!this.blocked) return this.socket.unsubscribe(topic)
-
-    this.topics.unpark(topic, this)
-    return true
+    return this.sender.unsubscribe(topic)
   }
 
   /**
@@ -328,11 +139,11 @@ export class WebSocketChannel extends Channel {
    * @param topic the topic
    */
   public isSubscribed(topic: string): boolean {
-    return this.subscribed.has(topic)
+    return this.sender.isSubscribed(topic)
   }
 
   /**
-   * Sends to everyone else on a topic, fanned out natively
+   * Sends to everyone else on a topic, encoded once and fanned out natively
    * @param topic the topic
    * @param content bytes go as binary, strings as text
    */
@@ -342,45 +153,7 @@ export class WebSocketChannel extends Channel {
   ): number {
     const message =
       content instanceof ByteBuf ? content.toUint8Array() : content
-    WebSocketOutbox.release()
-    this.topics.deliver(topic, message, this)
 
-    return this.socket.publish(topic, message)
-  }
-
-  /**
-   * Moves this channel's topics off Bun
-   */
-  private park(): void {
-    for (const topic of this.subscribed) {
-      this.socket.unsubscribe(topic)
-      this.topics.park(topic, this)
-    }
-  }
-
-  /**
-   * Hands this channel's topics back to Bun
-   */
-  private unpark(): void {
-    const open = this.socket.readyState === 1
-    for (const topic of this.subscribed) {
-      this.topics.unpark(topic, this)
-      if (open) this.socket.subscribe(topic)
-    }
-  }
-
-  /**
-   * Records the backed up state and tells the pipeline when it changes
-   * @param blocked whether Bun is holding sends back
-   */
-  private setBlocked(blocked: boolean): void {
-    if (this.blocked === blocked) return
-    this.blocked = blocked
-    if (blocked) this.park()
-    else this.unpark()
-
-    void this.execute((): Promise<void> =>
-      this.pipeline.fireChannelWritabilityChanged(),
-    )
+    return this.topics.publish(this.socket, topic, message, this.sender)
   }
 }

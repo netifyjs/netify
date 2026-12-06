@@ -1,7 +1,6 @@
 import type { Channel } from '../../channel/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
-import { resolved } from '../../channel/resolved/index.ts'
 
 /**
  * Settings for MetricsHandler
@@ -213,44 +212,40 @@ export class MetricsHandler extends InboundHandlerAdapter<unknown> {
    * Counts a new channel
    * @param context the channel's context
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
+  public override channelActive(context: HandlerContext): void {
     this.join(context.channel)
 
-    return context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Moves a closed channel's bytes into the totals
    * @param context the channel's context
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     if (this.leave(context.channel)) this.closed += 1
 
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
-   * Counts the message and times the handlers after this one when asked to
+   * Counts the message and can time the handlers after this one
    * @param context the channel's context
    * @param message the message
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     this.messages += 1
-    if (!this.timing) return context.fireChannelRead(message)
-
-    const start = performance.now()
-    const result = context.fireChannelRead(message)
-    if (result === resolved) {
-      this.record(start)
-      return result
+    if (!this.timing) {
+      context.fireChannelRead(message)
+      return
     }
 
-    return result.finally((): void => {
+    const start = performance.now()
+    try {
+      context.fireChannelRead(message)
+    } finally {
       this.record(start)
-    })
+    }
   }
 
   /**
@@ -321,7 +316,7 @@ export class MetricsHandler extends InboundHandlerAdapter<unknown> {
 
   /**
    * Adds one timed message
-   * @param start when it began
+   * @param start time it began
    */
   private record(start: number): void {
     const micros = (performance.now() - start) * 1000

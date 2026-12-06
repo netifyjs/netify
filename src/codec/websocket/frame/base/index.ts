@@ -1,7 +1,7 @@
 import { ByteBuf } from '../../../../buffer/index.ts'
 
 /**
- * Anything we can turn into a payload, strings go in as UTF-8
+ * Anything that can become a payload, strings go in as UTF-8
  */
 export type FrameSource = ByteBuf | Uint8Array | string
 

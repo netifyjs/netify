@@ -1,5 +1,7 @@
 import type { Transferable } from 'bun'
 
+import { RestartPolicy } from '../../cluster/restart/index.ts'
+
 /**
  * Settings for a pool of worker threads
  */
@@ -18,6 +20,11 @@ export type WorkerPoolOptions = {
    * Jobs the pool holds at once, running or waiting, extras fail straight away
    */
   readonly maxQueued?: number
+
+  /**
+   * Milliseconds a thread gets for each job it's handed before it's replaced, off by default
+   */
+  readonly jobTimeout?: number
 }
 
 /**
@@ -118,6 +125,11 @@ type Job<O> = {
    * Which worker has it
    */
   readonly worker: number
+
+  /**
+   * Gives up on the thread, or null
+   */
+  readonly timer: Timer | null
 }
 
 /**
@@ -136,14 +148,9 @@ export class WorkerPool<I, O> {
   private static readonly pipelined: number = 2
 
   /**
-   * Wait before a thread's second quick restart
+   * Waiting slots used up before the backlog is trimmed
    */
-  private static readonly firstBackoff: number = 250
-
-  /**
-   * Longest wait between restarts
-   */
-  private static readonly maxBackoff: number = 10_000
+  private static readonly trimAfter: number = 1024
 
   /**
    * What each thread runs
@@ -156,14 +163,14 @@ export class WorkerPool<I, O> {
   private readonly workers: (Worker | null)[]
 
   /**
-   * Deaths in a row, per thread
+   * Backoff for threads that keep dying
    */
-  private readonly failures: number[]
+  private readonly policy: RestartPolicy
 
   /**
-   * Pending restart timers, per thread
+   * Milliseconds a thread gets per job, or zero
    */
-  private readonly pending: (Timer | null)[]
+  private readonly jobTimeout: number
 
   /**
    * Jobs in flight per worker
@@ -226,10 +233,10 @@ export class WorkerPool<I, O> {
    */
   public constructor(options: WorkerPoolOptions) {
     const count = options.workers ?? navigator.hardwareConcurrency
-    if (!Number.isInteger(count) || count < 1) {
-      throw new RangeError('Worker count is invalid')
-    }
+    const reason = WorkerPool.refusal(count, options)
+    if (reason !== null) throw new RangeError(reason)
 
+    this.jobTimeout = options.jobTimeout ?? 0
     this.maxQueued = options.maxQueued ?? WorkerPool.defaultMaxQueued
     this.jobs = new Map<number, Job<O>>()
     this.backlog = []
@@ -242,12 +249,30 @@ export class WorkerPool<I, O> {
     this.restarts = 0
     this.script = options.script
     this.load = Array.from({ length: count }, (): number => 0)
-    this.failures = Array.from({ length: count }, (): number => 0)
-    this.pending = Array.from({ length: count }, (): null => null)
+    this.policy = new RestartPolicy(count, false)
     this.workers = Array.from(
       { length: count },
       (_: unknown, index: number): Worker => this.spawn(index),
     )
+  }
+
+  /**
+   * Why the options are bad, or null
+   * @param count threads asked for
+   * @param options pool settings
+   */
+  private static refusal(
+    count: number,
+    options: WorkerPoolOptions,
+  ): string | null {
+    if (!Number.isInteger(count) || count < 1) return 'Worker count is invalid'
+
+    const timeout = options.jobTimeout
+    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 0)) {
+      return 'Timeout is invalid'
+    }
+
+    return null
   }
 
   /**
@@ -319,13 +344,10 @@ export class WorkerPool<I, O> {
   public close(): Promise<void> {
     this.closed = true
 
-    for (const timer of this.pending) {
-      if (timer !== null) clearTimeout(timer)
-    }
-
-    this.pending.fill(null)
+    this.policy.cancel()
     for (const worker of this.workers) worker?.terminate()
     for (const job of this.jobs.values()) {
+      if (job.timer !== null) clearTimeout(job.timer)
       job.result.reject(new Error('Pool is closed'))
     }
 
@@ -373,28 +395,12 @@ export class WorkerPool<I, O> {
     this.fail(index, error)
     this.restarts += 1
 
-    const failures = (this.failures[index] ?? 0) + 1
-    this.failures[index] = failures
-    const delay =
-      failures <= 1
-        ? 0
-        : Math.min(
-            WorkerPool.maxBackoff,
-            WorkerPool.firstBackoff * 2 ** (failures - 2),
-          )
-    if (delay === 0) {
-      this.workers[index] = this.spawn(index)
-      this.feed(index)
-      return
-    }
+    this.policy.restart(index, false, (): void => {
+      if (this.closed) return
 
-    const timer = setTimeout((): void => {
-      this.pending[index] = null
       this.workers[index] = this.spawn(index)
       this.feed(index)
-    }, delay)
-    timer.unref()
-    this.pending[index] = timer
+    })
   }
 
   /**
@@ -404,9 +410,11 @@ export class WorkerPool<I, O> {
   private settle(reply: WorkerReply<O>): void {
     const job = this.jobs.get(reply.id)
     if (job === undefined) return
+
+    if (job.timer !== null) clearTimeout(job.timer)
     this.jobs.delete(reply.id)
     this.load[job.worker] = (this.load[job.worker] ?? 1) - 1
-    this.failures[job.worker] = 0
+    this.policy.settle(job.worker)
     this.feed(job.worker)
     this.release()
 
@@ -428,6 +436,8 @@ export class WorkerPool<I, O> {
   private fail(index: number, error: Error): void {
     for (const [id, job] of this.jobs) {
       if (job.worker !== index) continue
+
+      if (job.timer !== null) clearTimeout(job.timer)
       this.jobs.delete(id)
       this.failed += 1
       job.result.reject(error)
@@ -454,7 +464,8 @@ export class WorkerPool<I, O> {
       return false
     }
 
-    this.jobs.set(queued.request.id, { result: queued.result, worker })
+    const timer = this.jobTimeout > 0 ? this.watch(worker, thread) : null
+    this.jobs.set(queued.request.id, { result: queued.result, worker, timer })
     this.load[worker] = (this.load[worker] ?? 0) + 1
     return true
   }
@@ -469,13 +480,42 @@ export class WorkerPool<I, O> {
     while ((this.load[worker] ?? 0) < WorkerPool.pipelined) {
       const queued = this.backlog[this.head]
       if (queued === undefined) break
+
       this.head += 1
       this.post(worker, queued)
     }
 
-    if (this.head < this.backlog.length) return
-    this.backlog = []
+    this.trim()
+  }
+
+  /**
+   * Drops the backlog slots already handed out
+   */
+  private trim(): void {
+    if (this.head === this.backlog.length) {
+      this.backlog = []
+      this.head = 0
+      return
+    }
+
+    if (this.head < WorkerPool.trimAfter) return
+    if (this.head * 2 < this.backlog.length) return
+
+    this.backlog = this.backlog.slice(this.head)
     this.head = 0
+  }
+
+  /**
+   * Replaces a thread that sits on a job too long
+   * @param worker which slot
+   * @param thread the thread handed the job
+   */
+  private watch(worker: number, thread: Worker): Timer {
+    const timer = setTimeout((): void => {
+      this.replace(worker, thread, new Error('Job timed out'))
+    }, this.jobTimeout)
+    timer.unref()
+    return timer
   }
 
   /**

@@ -1,7 +1,5 @@
-import type {
-  OutgoingDatagram,
-  Transport,
-} from '../../channel/transport/index.ts'
+import type { Channel } from '../../channel/index.ts'
+import type { Transport } from '../../channel/transport/index.ts'
 import type { PacketAddress } from '../packet/index.ts'
 import type { udp } from 'bun'
 
@@ -36,24 +34,29 @@ export type UdpHandle =
  */
 export class DatagramTransport implements Transport {
   /**
-   * Always true here
-   */
-  public readonly datagram: boolean
-
-  /**
    * Socket plus the bound or connected tag
    */
   private readonly handle: UdpHandle
 
   /**
-   * Reused argument list for sendMany
+   * Reused payload, port and host list for sendMany
    */
   private readonly batch: (Uint8Array | number | string)[]
 
   /**
-   * Reused list for sendMany on a connected socket
+   * Reused payload list for sendMany on a connected socket
    */
   private readonly frames: Uint8Array[]
+
+  /**
+   * Channel that hears about failed packets, or null
+   */
+  private channel: Channel | null
+
+  /**
+   * Packets thrown away so far
+   */
+  private lost: number
 
   /**
    * Wraps a socket DatagramBootstrap already opened
@@ -61,9 +64,20 @@ export class DatagramTransport implements Transport {
    */
   public constructor(handle: UdpHandle) {
     this.handle = handle
-    this.datagram = true
     this.batch = []
     this.frames = []
+    this.channel = null
+    this.lost = 0
+  }
+
+  /**
+   * Whether an error is the port unreachable a closed peer causes
+   * @param error what was thrown
+   */
+  public static isRefused(error: unknown): boolean {
+    return (
+      error instanceof Error && 'code' in error && error.code === 'ECONNREFUSED'
+    )
   }
 
   /**
@@ -99,85 +113,76 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Full length on success, 0 if Bun refused, -1 once closed
-   * @param bytes one whole datagram
-   * @param recipient required on a bound socket, ignored on a connected one
+   * Packets dropped on the way out
    */
-  public write(bytes: Uint8Array, recipient: PacketAddress | null): number {
-    if (this.handle.socket.closed) return -1
-
-    const sent = this.send(bytes, recipient)
-    return sent ? bytes.length : 0
+  public get dropped(): number {
+    return this.lost
   }
 
   /**
-   * Sends many packets with one system call
-   * @param packets what to send, in order
+   * Points failure reports at the channel
+   * @param channel the channel on top
    */
-  public writeBatch(packets: readonly OutgoingDatagram[]): number {
+  public bind(channel: Channel): void {
+    this.channel = channel
+  }
+
+  /**
+   * Counts packets thrown away
+   * @param count how many
+   */
+  public lose(count: number): void {
+    this.lost += count
+  }
+
+  /**
+   * Sends one datagram to the connected peer, full length, 0 if Bun refused or -1 once closed
+   * @param bytes one whole datagram
+   */
+  public write(bytes: Uint8Array): number {
+    if (this.handle.socket.closed) return -1
+
+    return this.sendOne(bytes, null) ? bytes.length : 0
+  }
+
+  /**
+   * Sends queued packets with one system call and says how many went, or -1 once closed
+   * @param packets payloads, read from start onwards
+   * @param recipients targets lined up with packets
+   * @param start first one to send
+   * @param count how many to send
+   */
+  public sendBatch(
+    packets: readonly Uint8Array[],
+    recipients: readonly (PacketAddress | null)[],
+    start: number,
+    count: number,
+  ): number {
     const handle = this.handle
     if (handle.socket.closed) return -1
 
+    let sent: number
     try {
-      if (handle.kind === 'connected') {
-        const frames = this.frames
-        frames.length = 0
-        for (const packet of packets) frames.push(packet.bytes)
-        return this.finish(handle.socket.sendMany(frames), packets)
-      }
-
-      const batch = this.batch
-      batch.length = 0
-      for (const packet of packets) {
-        const recipient = packet.recipient
-        if (recipient === null) throw new Error('Recipient is missing')
-        batch.push(packet.bytes, recipient.port, recipient.hostname)
-      }
-
-      return this.finish(handle.socket.sendMany(batch), packets)
-    } catch (cause) {
-      if (!DatagramTransport.isRefused(cause)) throw cause
-      return this.writeEach(packets)
-    }
-  }
-
-  /**
-   * Retries what a short batch left behind, a refused port cuts a batch short too
-   * @param sent how many the batch got out
-   * @param packets the whole batch
-   */
-  private finish(sent: number, packets: readonly OutgoingDatagram[]): number {
-    if (sent >= packets.length) return sent
-
-    return sent + this.writeEach(packets.slice(sent))
-  }
-
-  /**
-   * Sends packets one by one, used when a batch hits a refused port
-   * @param packets what to send, in order
-   */
-  private writeEach(packets: readonly OutgoingDatagram[]): number {
-    let sent = 0
-    for (const packet of packets) {
-      if (!this.send(packet.bytes, packet.recipient)) return sent
-      sent += 1
+      sent =
+        handle.kind === 'connected'
+          ? handle.socket.sendMany(this.framesOf(packets, start, count))
+          : handle.socket.sendMany(
+              this.batchOf(packets, recipients, start, count),
+            )
+    } catch {
+      return this.sendEach(packets, recipients, start, count)
+    } finally {
+      this.frames.length = 0
+      this.batch.length = 0
     }
 
-    return sent
+    if (sent >= count) return sent
+
+    return sent + this.sendEach(packets, recipients, start + sent, count - sent)
   }
 
   /**
-   * Whether an error is the port unreachable a closed peer causes
-   * @param error what was thrown
-   */
-  public static isRefused(error: unknown): boolean {
-    return (
-      error instanceof Error && 'code' in error && error.code === 'ECONNREFUSED'
-    )
-  }
-
-  /**
-   * Broadcast-style send in a single syscall, bound sockets only
+   * Same payload to many peers in one system call, bound sockets only
    * @param bytes the same payload goes to everyone
    * @param recipients who gets a copy
    */
@@ -185,30 +190,49 @@ export class DatagramTransport implements Transport {
     bytes: Uint8Array,
     recipients: readonly PacketAddress[],
   ): number {
-    if (this.handle.kind === 'connected') {
-      throw new Error('Socket is connected')
-    }
-
-    if (this.handle.socket.closed) return 0
+    const handle = this.handle
+    if (handle.kind === 'connected') throw new Error('Socket is connected')
+    if (handle.socket.closed) return 0
 
     const packets: (Uint8Array | number | string)[] = []
     for (const recipient of recipients) {
       packets.push(bytes, recipient.port, recipient.hostname)
     }
 
-    const socket = this.handle.socket
     let sent = 0
     while (sent < recipients.length) {
       sent += DatagramTransport.burst(
-        socket,
+        handle.socket,
         sent === 0 ? packets : packets.slice(sent * 3),
       )
       if (sent >= recipients.length) break
-      if (!this.send(bytes, recipients[sent] ?? null)) break
+      if (!this.sendOne(bytes, recipients[sent] ?? null)) break
+
       sent += 1
     }
 
     return sent
+  }
+
+  /**
+   * Closes the UDP socket outright, there's nothing to flush
+   */
+  public end(): void {
+    this.handle.socket.close()
+  }
+
+  /**
+   * Bun can't stop a UDP socket reading
+   */
+  public pause(): boolean {
+    return false
+  }
+
+  /**
+   * Nothing to undo
+   */
+  public resume(): void {
+    return
   }
 
   /**
@@ -224,42 +248,103 @@ export class DatagramTransport implements Transport {
       return socket.sendMany(packets)
     } catch (cause) {
       if (DatagramTransport.isRefused(cause)) return 0
-      throw cause
+      throw new Error('Packet was not sent', { cause })
     }
   }
 
   /**
-   * Closes the UDP socket outright, there's nothing to flush
+   * Payloads for a connected socket's sendMany
+   * @param packets payloads
+   * @param start first one
+   * @param count how many
    */
-  public end(): void {
-    this.handle.socket.close()
+  private framesOf(
+    packets: readonly Uint8Array[],
+    start: number,
+    count: number,
+  ): readonly Uint8Array[] {
+    if (start === 0 && count === packets.length) return packets
+
+    const frames = this.frames
+    for (let index = start; index < start + count; index++) {
+      const bytes = packets[index]
+      if (bytes !== undefined) frames.push(bytes)
+    }
+
+    return frames
   }
 
   /**
-   * No-op, Bun can't pause a UDP socket
+   * Payload, port and host triples for a bound socket's sendMany
+   * @param packets payloads
+   * @param recipients targets lined up with packets
+   * @param start first one
+   * @param count how many
    */
-  public pause(): void {
-    return
+  private batchOf(
+    packets: readonly Uint8Array[],
+    recipients: readonly (PacketAddress | null)[],
+    start: number,
+    count: number,
+  ): (Uint8Array | number | string)[] {
+    const batch = this.batch
+    for (let index = start; index < start + count; index++) {
+      const bytes = packets[index]
+      const recipient = recipients[index] ?? null
+      if (bytes === undefined || recipient === null) {
+        throw new Error('Recipient is missing')
+      }
+
+      batch.push(bytes, recipient.port, recipient.hostname)
+    }
+
+    return batch
   }
 
   /**
-   * No-op to match pause
+   * Sends packets one by one and says how many are done with, stopping where Bun pushes back
+   * @param packets payloads
+   * @param recipients targets lined up with packets
+   * @param start first one
+   * @param count how many
    */
-  public resume(): void {
-    return
+  private sendEach(
+    packets: readonly Uint8Array[],
+    recipients: readonly (PacketAddress | null)[],
+    start: number,
+    count: number,
+  ): number {
+    let done = 0
+    while (done < count) {
+      const index = start + done
+      const bytes = packets[index]
+      if (bytes === undefined) break
+
+      try {
+        if (!this.sendOne(bytes, recipients[index] ?? null)) return done
+      } catch (cause) {
+        this.lose(1)
+        this.channel?.failed(new Error('Packet was not sent', { cause }))
+      }
+
+      done += 1
+    }
+
+    return done
   }
 
   /**
-   * Picks the right Bun send overload and throws if a bound socket has no target
+   * Sends one packet, false if Bun pushed back, a refused port counts as sent
    * @param bytes one whole datagram
    * @param recipient target for bound sockets
    */
-  private send(bytes: Uint8Array, recipient: PacketAddress | null): boolean {
-    if (this.handle.kind === 'connected') return this.handle.socket.send(bytes)
-    if (recipient === null) throw new Error('Recipient is missing')
-
+  private sendOne(bytes: Uint8Array, recipient: PacketAddress | null): boolean {
+    const handle = this.handle
     try {
-      return this.handle.socket.send(bytes, recipient.port, recipient.hostname)
+      if (handle.kind === 'connected') return handle.socket.send(bytes)
+      if (recipient === null) throw new Error('Recipient is missing')
+
+      return handle.socket.send(bytes, recipient.port, recipient.hostname)
     } catch (cause) {
       if (DatagramTransport.isRefused(cause)) return true
       throw cause

@@ -30,7 +30,7 @@ export class WebSocketUpgrade {
   private readonly pipeline: Pipeline
 
   /**
-   * HTTP decoder we're keeping until release, or null
+   * HTTP decoder to drop on release, or null
    */
   private anchor: string | null
 
@@ -56,7 +56,7 @@ export class WebSocketUpgrade {
   }
 
   /**
-   * True for HTTP handlers we can drop straight away
+   * True for HTTP handlers that can go straight away
    * @param handler handler to check
    */
   private static isDisposable(handler: ChannelHandler | null): boolean {
@@ -77,15 +77,13 @@ export class WebSocketUpgrade {
   ): void {
     const names = this.pipeline.names()
     const anchor = names.find((name: string): boolean =>
-      WebSocketUpgrade.decodes(this.pipeline.get<ChannelHandler>(name)),
+      WebSocketUpgrade.decodes(this.pipeline.get(name)),
     )
     if (anchor === undefined) throw new HandshakeError('Codec is missing')
 
     for (const name of names) {
-      if (
-        WebSocketUpgrade.isDisposable(this.pipeline.get<ChannelHandler>(name))
-      ) {
-        this.pipeline.remove<ChannelHandler>(name)
+      if (WebSocketUpgrade.isDisposable(this.pipeline.get(name))) {
+        this.pipeline.remove(name)
       }
     }
 
@@ -105,12 +103,11 @@ export class WebSocketUpgrade {
   /**
    * Drops the HTTP decoder so any bytes it held land in the frame decoder
    */
-  public async release(): Promise<void> {
+  public release(): void {
     const anchor = this.anchor
     if (anchor === null) return
     this.anchor = null
 
-    this.pipeline.remove<ChannelHandler>(anchor)
-    await this.pipeline.settle()
+    this.pipeline.remove(anchor)
   }
 }

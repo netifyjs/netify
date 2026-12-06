@@ -91,7 +91,7 @@ describe('HttpRequestDecoder', (): void => {
     const chunk = new Harness(
       new HttpRequestDecoder({
         /**
-         * Smaller than the chunk we send
+         * Smaller than the chunk sent
          */
         maxChunkSize: 4,
       }),
@@ -126,7 +126,8 @@ describe('HttpRequestDecoder', (): void => {
 
     await malformed.feed('NOT A REQUEST\r\n\r\n', 'GET / HTTP/1.1\r\n\r\n')
     await cut.feed('POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc')
-    await cut.channel.handleClose()
+    cut.channel.ended()
+    await cut.channel.closed
 
     expect<string[]>(malformed.errors()).toEqual(['Request line is invalid'])
     expect<unknown[]>(malformed.recorder.messages).toEqual([])

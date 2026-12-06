@@ -1,100 +1,64 @@
-import { ByteBuf } from '../../../buffer/index.ts'
-import {
-  DatagramPacket,
-  type PacketAddress,
-} from '../../../datagram/packet/index.ts'
 import type { HandlerContext } from '../../context/index.ts'
 import type { OutboundHandler } from '../../handler/index.ts'
 
 /**
- * The channel side the head hands finished bytes to
+ * Where the head hands what reaches it
  */
 export type Sink = {
   /**
-   * True for UDP, where packets keep their own recipient
+   * Queues a message for the socket
+   * @param message bytes or something the outbound side knows
    */
-  readonly datagram: boolean
+  write(message: unknown): void
 
   /**
-   * Queues the bytes without writing them yet
-   * @param bytes encoded output
-   * @param recipient UDP target, or null for the connected peer
+   * Asks for what was queued to go out
    */
-  send(bytes: Uint8Array, recipient: PacketAddress | null): Promise<void>
+  flush(): void
 
   /**
-   * Pushes everything queued out to the socket
+   * Starts closing the connection
    */
-  flush(): Promise<void>
-
-  /**
-   * Tears the channel down
-   */
-  close(): Promise<void>
+  close(): void
 }
 
 /**
- * Last stop for outbound calls, turns messages into bytes for the sink
+ * The socket end of every pipeline
  * @class
  */
 export class HeadHandler implements OutboundHandler {
   /**
-   * Where bytes end up, normally the channel itself
+   * Where messages and flushes go
    */
   private readonly sink: Sink
 
   /**
-   * Hooks the head up to its channel
-   * @param sink usually the channel that owns the pipeline
+   * @param sink where messages and flushes go
    */
   public constructor(sink: Sink) {
     this.sink = sink
   }
 
   /**
-   * Accepts ByteBufs, raw bytes and, on UDP, packets, rejecting anything else
-   * @param context unused, the head has nowhere further to go
-   * @param message should be fully encoded by now
+   * Queues the message for the socket
+   * @param _context unused
+   * @param message what reached the head
    */
-  public write(context: HandlerContext, message: unknown): Promise<void> {
-    if (message instanceof DatagramPacket) {
-      if (!this.sink.datagram) {
-        return Promise.reject(new TypeError('Packet needs a datagram channel'))
-      }
-
-      return this.sink.send(message.content.toUint8Array(), message.recipient)
-    }
-
-    const bytes = this.bytesOf(message)
-    if (bytes === null) {
-      return Promise.reject(new TypeError('Message type is not supported'))
-    }
-
-    return this.sink.send(bytes, null)
+  public write(_context: HandlerContext, message: unknown): void {
+    this.sink.write(message)
   }
 
   /**
-   * Straight through to the sink
+   * Asks for queued bytes to go out
    */
-  public flush(): Promise<void> {
-    return this.sink.flush()
+  public flush(): void {
+    this.sink.flush()
   }
 
   /**
-   * Straight through to the sink
+   * Starts closing the connection
    */
-  public close(): Promise<void> {
-    return this.sink.close()
-  }
-
-  /**
-   * Null for anything that isn't a ByteBuf or Uint8Array
-   * @param message an outbound message
-   */
-  private bytesOf(message: unknown): Uint8Array | null {
-    if (message instanceof ByteBuf) return message.toUint8Array()
-    if (message instanceof Uint8Array) return message
-
-    return null
+  public close(): void {
+    this.sink.close()
   }
 }

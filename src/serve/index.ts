@@ -10,12 +10,9 @@ export type {
   UpgradeHandler,
   UpgradeVerdict,
 } from './gate/index.ts'
-export { WebSocketOutbox } from './outbox/index.ts'
-export type {
-  OutboxEvents,
-  OutgoingMessage,
-  SendResult,
-} from './outbox/index.ts'
+export { ControlMessage, WebSocketOutbound } from './outbound/index.ts'
+export type { ControlKind, WebSocketSink } from './outbound/index.ts'
+export { WebSocketTopics } from './topics/index.ts'
+export type { TopicPublisher, TopicSubscriber } from './topics/index.ts'
 export { WebSocketTransport } from './transport/index.ts'
 export type { WebSocketState } from './transport/index.ts'
-export { WebSocketFrameWriter } from './writer/index.ts'

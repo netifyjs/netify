@@ -3,7 +3,6 @@ import { describe, expect, test } from 'bun:test'
 import { ByteBuf } from '../../../src/buffer/index.ts'
 import {
   InboundHandlerAdapter,
-  type ChannelHandler,
   type HandlerContext,
 } from '../../../src/channel/index.ts'
 import {
@@ -49,14 +48,11 @@ class Spy extends InboundHandlerAdapter {
    * @param context passed to the callback
    * @param message the frame
    */
-  public override async channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     if (!(message instanceof ByteBuf)) return
 
     this.texts.push(message.toString())
-    if (this.texts.length === 1) await this.use(context, message)
+    if (this.texts.length === 1) this.use(context, message)
   }
 }
 
@@ -178,22 +174,19 @@ describe('ByteToMessageDecoder', (): void => {
     const harness = new Harness(new SizeDecoder(2))
 
     await harness.feed('abc')
-    harness.channel.pipeline.remove<ChannelHandler>('handler0')
+    harness.channel.pipeline.remove('handler0')
 
     expect<string[]>(harness.texts()).toEqual(['ab', 'c'])
 
     const held: number[] = []
-    const spy = new Spy(
-      async (context: HandlerContext, frame: ByteBuf): Promise<void> => {
-        context.pipeline.replace<LineBasedFrameDecoder>(
-          'handler0',
-          'lines',
-          new LineBasedFrameDecoder({ maxLength: 16 }),
-        )
-        await Bun.sleep(1)
-        held.push(frame.refCnt)
-      },
-    )
+    const spy = new Spy((context: HandlerContext, frame: ByteBuf): void => {
+      context.pipeline.replace(
+        'handler0',
+        'lines',
+        new LineBasedFrameDecoder({ maxLength: 16 }),
+      )
+      held.push(frame.refCnt)
+    })
 
     await new Harness(lengths(), spy).feed([1, 65, 2, 104, 10, 2, 105, 10])
 
@@ -201,18 +194,16 @@ describe('ByteToMessageDecoder', (): void => {
     expect<string[]>(spy.texts).toEqual(['A', '\u0002h', '\u0002i'])
   })
 
-  test('reports errors and keeps going', async (): Promise<void> => {
+  test('reports errors and closes', async (): Promise<void> => {
     const broken = new Harness(new BrokenDecoder())
     const greedy = new Harness(new SizeDecoder(100, 4))
 
     await broken.feed('ab')
     await greedy.feed('abc', 'def')
+    await Promise.all([broken.channel.closed, greedy.channel.closed])
 
-    expect<string[]>(broken.texts()).toEqual(['a', 'b'])
-    expect<string[]>(broken.errors()).toEqual([
-      'Decoding failed',
-      'Decoding failed',
-    ])
+    expect<string[]>(broken.texts()).toEqual(['a'])
+    expect<string[]>(broken.errors()).toEqual(['Decoding failed'])
     expect<boolean>(broken.recorder.errors[0] instanceof DecoderError).toBe(
       true,
     )
@@ -224,17 +215,36 @@ describe('ByteToMessageDecoder', (): void => {
 
   test('decodes bytes fed in mid read after the rest', async (): Promise<void> => {
     const now = new Spy((context: HandlerContext): void => {
-      void context.pipeline.fireChannelRead(extra())
+      context.pipeline.fireChannelRead(extra())
     })
-    const later = new Spy(async (context: HandlerContext): Promise<void> => {
-      await Bun.sleep(1)
-      await context.pipeline.fireChannelRead(extra())
+    const later = new Spy((context: HandlerContext): void => {
+      setTimeout((): void => {
+        context.pipeline.fireChannelRead(extra())
+      }, 1)
     })
 
     for (const spy of [now, later]) {
       await new Harness(lengths(), spy).feed([1, 65, 1, 66, 1, 67])
+      while (spy.texts.length < 4) await Bun.sleep(1)
 
       expect<string[]>(spy.texts).toEqual(['A', 'B', 'C', 'X'])
     }
+  })
+
+  test('holds frames back while reads are paused and keeps them ahead of later bytes', async (): Promise<void> => {
+    const spy = new Spy((context: HandlerContext): void => {
+      context.channel.pauseReads()
+      setTimeout((): void => {
+        context.channel.resumeReads()
+      }, 5)
+    })
+    const harness = new Harness(lengths(), spy)
+
+    await harness.feed([1, 65, 1, 66, 1, 67], [1, 68])
+    const paused = [...spy.texts]
+    while (spy.texts.length < 4) await Bun.sleep(1)
+
+    expect<string[]>(paused).toEqual(['A'])
+    expect<string[]>(spy.texts).toEqual(['A', 'B', 'C', 'D'])
   })
 })

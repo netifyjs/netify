@@ -1,3 +1,4 @@
+import { DecoderError } from '../error/index.ts'
 import { BinaryCodec } from '../binary/index.ts'
 
 /**
@@ -31,10 +32,12 @@ export class ProtobufCodec<T> extends BinaryCodec<T> {
    * Builds the codec around a message type
    * @param type protobufjs Type or generated class
    * @param accepts picks the outbound messages to encode
+   * @param valid checks what comes off the wire, accepts by default
    */
   public constructor(
     type: ProtobufType,
     accepts: (message: unknown) => message is T,
+    valid: (value: unknown) => value is T = accepts,
   ) {
     super({
       /**
@@ -44,10 +47,15 @@ export class ProtobufCodec<T> extends BinaryCodec<T> {
       encode: (message: T): Uint8Array =>
         type.encode(message as never).finish(),
       /**
-       * Decodes straight off the frame, trusting the type you gave the codec
+       * Decodes straight off the frame and checks the shape
        * @param bytes one frame
        */
-      decode: (bytes: Uint8Array): T => type.decode(bytes) as T,
+      decode: (bytes: Uint8Array): T => {
+        const value = type.decode(bytes)
+        if (!valid(value)) throw new DecoderError('Message is malformed')
+
+        return value
+      },
       /**
        * Which writes are ours
        */

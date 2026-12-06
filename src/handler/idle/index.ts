@@ -1,7 +1,6 @@
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
-import type {} from '../../channel/handler/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
-import { resolved } from '../../channel/resolved/index.ts'
+import type { Outcome } from '../../channel/handler/index.ts'
 
 /**
  * Reads only, writes only, or neither
@@ -13,7 +12,7 @@ export type IdleState = 'reader' | 'writer' | 'all'
  */
 export type IdleOptions = {
   /**
-   * Quiet time on the read side before we fire
+   * Quiet time on the read side before it fires
    */
   readonly readerIdle?: number
 
@@ -23,13 +22,13 @@ export type IdleOptions = {
   readonly writerIdle?: number
 
   /**
-   * Fires when neither side has done anything for this long
+   * Fires after both sides are quiet this long
    */
   readonly allIdle?: number
 }
 
 /**
- * What shows up in userEventTriggered when a timeout passes
+ * What userEventTriggered gets for a passed timeout
  * @class
  */
 export class IdleStateEvent {
@@ -46,7 +45,7 @@ export class IdleStateEvent {
   /**
    * Built by IdleStateHandler, you shouldn't need to make these
    * @param state which timeout went off
-   * @param first true unless we've already fired since the last activity
+   * @param first false for repeats since the last activity
    */
   public constructor(state: IdleState, first: boolean) {
     this.state = state
@@ -75,9 +74,19 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   private readonly timers: Map<IdleState, Timer>
 
   /**
-   * Stamps a finished write
+   * Stamps flushed bytes reaching the socket
    */
   private readonly wrote: () => void
+
+  /**
+   * Stops watching after a failed flush
+   */
+  private readonly unwatched: () => void
+
+  /**
+   * Hands an error from an async channelIdle to the pipeline
+   */
+  private readonly failed: (error: unknown) => void
 
   /**
    * Reader idle hasn't fired yet
@@ -105,14 +114,19 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   private lastRead: number
 
   /**
-   * performance.now() when the last write finished
+   * performance.now() of the last finished write
    */
   private lastWrite: number
 
   /**
-   * Last write promise hooked, or null
+   * Slot it was started in, or null
    */
-  private tracked: Promise<void> | null
+  private context: HandlerContext | null
+
+  /**
+   * Whether a flush is being watched
+   */
+  private watching: boolean
 
   /**
    * Guards against starting the timers twice
@@ -141,19 +155,27 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     this.reading = false
     this.lastRead = 0
     this.lastWrite = 0
-    this.tracked = null
+    this.context = null
+    this.watching = false
     this.started = false
     this.wrote = (): void => {
+      this.watching = false
       this.lastWrite = performance.now()
       this.writerFirst = true
       this.allFirst = true
+
+      const context = this.context
+      if (context !== null && context.channel.pendingBytes > 0) {
+        this.watch(context)
+      }
+    }
+    this.unwatched = (): void => {
+      this.watching = false
+    }
+    this.failed = (error: unknown): void => {
+      this.context?.pipeline.fireExceptionCaught(error)
     }
   }
-
-  /**
-   * Ignores a failed write
-   */
-  private static readonly ignore: () => undefined = (): undefined => undefined
 
   /**
    * Error text for a timeout no timer can hold, or null
@@ -183,37 +205,35 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
 
   /**
    * Covers being added to a channel that's already live
-   * @param context gives us the channel to check
+   * @param context its slot, with the channel to check
    */
   public handlerAdded(context: HandlerContext): void {
     if (context.channel.isActive) this.start(context)
   }
 
   /**
-   * No timers left behind once we're out
+   * Clears its timers on the way out
    */
   public handlerRemoved(): void {
     this.stop()
   }
 
   /**
-   * Clocks start when the connection comes up
+   * Clocks start with the connection
    * @param context where the event carries on
    */
-  public override async channelActive(context: HandlerContext): Promise<void> {
+  public override channelActive(context: HandlerContext): void {
     this.start(context)
-    await context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Nothing to watch once the connection is gone
    * @param context where the event carries on
    */
-  public override async channelInactive(
-    context: HandlerContext,
-  ): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.stop()
-    await context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -221,43 +241,32 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    * @param context where the read carries on
    * @param message passed along untouched
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     this.reading = true
     this.readerFirst = true
     this.allFirst = true
 
-    return context.fireChannelRead(message)
+    context.fireChannelRead(message)
   }
 
   /**
    * Restarts the reader and all clocks
    * @param context where the event carries on
    */
-  public override channelReadComplete(context: HandlerContext): Promise<void> {
+  public override channelReadComplete(context: HandlerContext): void {
     this.reading = false
     this.lastRead = performance.now()
 
-    return context.fireChannelReadComplete()
+    context.fireChannelReadComplete()
   }
 
   /**
-   * Only counts the write once it's actually gone out, failures don't count
-   * @param context where the write carries on
-   * @param message passed along untouched
+   * Flushes and counts the bytes once they reach the socket
+   * @param context where the flush carries on
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    const promise = context.write(message)
-    if (promise === resolved || promise === this.tracked) return promise
-
-    this.tracked = promise
-    void promise.then(this.wrote, IdleStateHandler.ignore)
-    return promise
+  public override flush(context: HandlerContext): void {
+    context.flush()
+    if (!this.watching && this.started) this.watch(context)
   }
 
   /**
@@ -268,17 +277,27 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   protected channelIdle(
     context: HandlerContext,
     event: IdleStateEvent,
-  ): Promise<void> {
-    return context.fireUserEventTriggered(event)
+  ): Outcome {
+    context.fireUserEventTriggered(event)
+  }
+
+  /**
+   * Waits for flushed bytes to reach the socket
+   * @param context the slot it sits in
+   */
+  private watch(context: HandlerContext): void {
+    this.watching = true
+    context.channel.flushed().then(this.wrote, this.unwatched)
   }
 
   /**
    * Resets both clocks and kicks off a timer for each timeout that's on
-   * @param context needed later when the timers fire
+   * @param context used by the timers later
    */
   private start(context: HandlerContext): void {
     if (this.started) return
     this.started = true
+    this.context = context
 
     const now = performance.now()
     this.lastRead = now
@@ -298,16 +317,17 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    */
   private stop(): void {
     this.started = false
+    this.context = null
 
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
   }
 
   /**
-   * The check runs on the channel's executor so it stays in order with events
+   * Arms the timer for one timeout
    * @param context used to reach the channel
    * @param state which timeout this timer is for
-   * @param delay ms until the check
+   * @param delay ms before the check
    */
   private schedule(
     context: HandlerContext,
@@ -315,9 +335,11 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     delay: number,
   ): void {
     const timer = setTimeout((): void => {
-      void context.channel.execute((): Promise<void> =>
-        this.check(context, state),
-      )
+      try {
+        this.check(context, state)
+      } catch (error) {
+        context.pipeline.fireExceptionCaught(error)
+      }
     }, delay)
     timer.unref()
 
@@ -329,10 +351,7 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    * @param context where the event gets fired from
    * @param state which timeout to check
    */
-  private async check(
-    context: HandlerContext,
-    state: IdleState,
-  ): Promise<void> {
+  private check(context: HandlerContext, state: IdleState): void {
     if (!this.started) return
 
     const timeout = this.timeouts.get(state) ?? 0
@@ -348,10 +367,11 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     }
 
     this.schedule(context, state, timeout)
-    await this.channelIdle(
+    const outcome = this.channelIdle(
       context,
       new IdleStateEvent(state, this.spend(state)),
     )
+    if (outcome !== undefined) outcome.then(undefined, this.failed)
   }
 
   /**

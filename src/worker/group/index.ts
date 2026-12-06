@@ -1,4 +1,5 @@
 import { Cluster } from '../../cluster/index.ts'
+import { RestartPolicy } from '../../cluster/restart/index.ts'
 import { type Logger, ConsoleLogger } from '../../logger/index.ts'
 
 /**
@@ -92,21 +93,6 @@ export class WorkerGroup {
   private static readonly stoppableMessage: string = 'netify:stoppable'
 
   /**
-   * A thread that lives this long counts as started
-   */
-  private static readonly stableAfter: number = 10_000
-
-  /**
-   * Wait before the second quick restart
-   */
-  private static readonly firstBackoff: number = 250
-
-  /**
-   * Longest wait between restarts
-   */
-  private static readonly maxBackoff: number = 10_000
-
-  /**
    * Script, size and shared memory
    */
   private readonly options: WorkerGroupOptions
@@ -142,14 +128,9 @@ export class WorkerGroup {
   private readonly births: number[]
 
   /**
-   * Quick deaths in a row, per slot
+   * Backoff for threads that keep dying
    */
-  private readonly crashes: number[]
-
-  /**
-   * Pending restart timers, per slot
-   */
-  private readonly pending: (Timer | null)[]
+  private readonly policy: RestartPolicy
 
   /**
    * Threads with a stop callback
@@ -181,8 +162,7 @@ export class WorkerGroup {
     this.logger = options.logger ?? new ConsoleLogger()
     this.threads = Array.from({ length: this.count }, (): null => null)
     this.births = Array.from({ length: this.count }, (): number => 0)
-    this.crashes = Array.from({ length: this.count }, (): number => 0)
-    this.pending = Array.from({ length: this.count }, (): null => null)
+    this.policy = new RestartPolicy(this.count, false)
     this.stoppable = new Set<Worker>()
     this.running = false
     this.restarts = 0
@@ -294,11 +274,7 @@ export class WorkerGroup {
   public async stop(): Promise<void> {
     this.running = false
 
-    for (const timer of this.pending) {
-      if (timer !== null) clearTimeout(timer)
-    }
-
-    this.pending.fill(null)
+    this.policy.cancel()
 
     const threads = this.threads.filter(
       (thread: Worker | null): thread is Worker => thread !== null,
@@ -386,31 +362,12 @@ export class WorkerGroup {
    * @param lived ms the thread ran for
    */
   private restart(index: number, lived: number): void {
-    const crashes =
-      lived < WorkerGroup.stableAfter ? (this.crashes[index] ?? 0) + 1 : 0
-    this.crashes[index] = crashes
     this.restarts += 1
-
-    const delay =
-      crashes <= 1
-        ? 0
-        : Math.min(
-            WorkerGroup.maxBackoff,
-            WorkerGroup.firstBackoff * 2 ** (crashes - 2),
-          )
-    if (delay === 0) {
-      this.threads[index] = this.spawn(index)
-      return
-    }
-
-    const timer = setTimeout((): void => {
-      this.pending[index] = null
+    this.policy.restart(index, lived >= RestartPolicy.stableAfter, (): void => {
       if (this.running && this.threads[index] === null) {
         this.threads[index] = this.spawn(index)
       }
-    }, delay)
-    timer.unref()
-    this.pending[index] = timer
+    })
   }
 
   /**

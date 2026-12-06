@@ -6,12 +6,8 @@ import {
   type SocketOptions,
 } from '../dispatcher/index.ts'
 import type { Channel } from '../../channel/index.ts'
-import type { ChannelHandler } from '../../channel/handler/index.ts'
-import {
-  ChannelInitializer,
-  type ChannelSetup,
-} from '../../channel/initializer/index.ts'
-import { ServerChannel } from '../../channel/server/index.ts'
+import type { ChannelSetup } from '../../channel/setup/index.ts'
+import { ServerChannel } from '../listener/index.ts'
 
 /**
  * Listen on a TCP port
@@ -89,9 +85,9 @@ export class ServerBootstrap {
   public static readonly defaultHostname: string = '0.0.0.0'
 
   /**
-   * Null until childHandler is called, bind refuses to run without it
+   * Builds each child's pipeline, or null
    */
-  private initializer: ChannelInitializer | null
+  private initializer: ChannelSetup | null
 
   /**
    * Settings for the listening socket
@@ -113,23 +109,11 @@ export class ServerBootstrap {
   }
 
   /**
-   * Adds this handler to every accepted channel, usually a ChannelInitializer
-   * @param handler an initializer, or any handler that's safe to share
+   * Builds each accepted channel's pipeline
+   * @param setup adds the handlers
    */
-  public childHandler<T extends ChannelHandler>(handler: T): this
-
-  /**
-   * Runs this against every accepted channel to build its pipeline
-   * @param setup adds the handlers, may be async
-   */
-  public childHandler(setup: ChannelSetup): this
-
-  /**
-   * Remembers how to set up each accepted channel
-   * @param handler an initializer, a handler or a setup function
-   */
-  public childHandler(handler: ChannelHandler | ChannelSetup): this {
-    this.initializer = ChannelInitializer.of<Channel>(handler)
+  public childHandler(setup: ChannelSetup): this {
+    this.initializer = setup
     return this
   }
 
@@ -168,57 +152,52 @@ export class ServerBootstrap {
     const maxPerAddress =
       this.serverSettings.maxConnectionsPerAddress ?? Number.POSITIVE_INFINITY
     let open = 0
-    const dispatcher = new Dispatcher(
-      (channel: Channel): void | Promise<void> =>
-        initializer.initialize(channel),
-      this.childSettings,
-      {
-        /**
-         * Tracks the child from accept
-         * @param channel the new child
-         */
-        accepted: (channel: Channel): void => {
-          children.add(channel)
-          void channel.closed.then((): void => {
-            children.delete(channel)
-          })
-        },
-        /**
-         * Already tracked
-         */
-        opened: (): void => {
-          return
-        },
-        /**
-         * A child that never got going has nothing to clean up
-         */
-        failed: (): void => {
-          return
-        },
-        /**
-         * Turns away connections past the overall or per IP limit
-         * @param address the peer's IP
-         */
-        admit: (address: string): boolean => {
-          const fromAddress = perAddress.get(address) ?? 0
-          if (open >= maxTotal || fromAddress >= maxPerAddress) return false
-
-          open += 1
-          perAddress.set(address, fromAddress + 1)
-          return true
-        },
-        /**
-         * Frees the slot an admitted connection held
-         * @param address the peer's IP
-         */
-        release: (address: string): void => {
-          open -= 1
-          const left = (perAddress.get(address) ?? 1) - 1
-          if (left <= 0) perAddress.delete(address)
-          else perAddress.set(address, left)
-        },
+    const dispatcher = new Dispatcher(initializer, this.childSettings, {
+      /**
+       * Tracks the child from accept
+       * @param channel the new child
+       */
+      accepted: (channel: Channel): void => {
+        children.add(channel)
+        void channel.closed.then((): void => {
+          children.delete(channel)
+        })
       },
-    )
+      /**
+       * Already tracked
+       */
+      opened: (): void => {
+        return
+      },
+      /**
+       * A child that never got going has nothing to clean up
+       */
+      failed: (): void => {
+        return
+      },
+      /**
+       * Turns away connections past the overall or per IP limit
+       * @param address the peer's IP
+       */
+      admit: (address: string): boolean => {
+        const fromAddress = perAddress.get(address) ?? 0
+        if (open >= maxTotal || fromAddress >= maxPerAddress) return false
+
+        open += 1
+        perAddress.set(address, fromAddress + 1)
+        return true
+      },
+      /**
+       * Frees the slot an admitted connection held
+       * @param address the peer's IP
+       */
+      release: (address: string): void => {
+        open -= 1
+        const left = (perAddress.get(address) ?? 1) - 1
+        if (left <= 0) perAddress.delete(address)
+        else perAddress.set(address, left)
+      },
+    })
 
     let server: ServerChannel
     try {
@@ -231,10 +210,10 @@ export class ServerBootstrap {
   }
 
   /**
-   * Calls Bun.listen for whichever kind of address we got
+   * Calls Bun.listen for a TCP or Unix address
    * @param address TCP host and port, or a Unix socket path
    * @param dispatcher turns socket callbacks into channel events
-   * @param children shared with the ServerChannel we hand back
+   * @param children shared with the returned ServerChannel
    */
   private listen(
     address: BindOptions,
@@ -258,7 +237,9 @@ export class ServerBootstrap {
         socket: dispatcher.handler(),
         ...tls,
       })
-      return new ServerChannel(listener, { unix: address.unix }, children)
+      return new ServerChannel({ unix: address.unix }, children, (): void => {
+        listener.stop(false)
+      })
     }
 
     const settings: SharedListenOptions = {
@@ -282,9 +263,11 @@ export class ServerBootstrap {
     }
     const listener = Bun.listen<SocketData>(settings)
     return new ServerChannel(
-      listener,
       { hostname: listener.hostname, port: listener.port },
       children,
+      (): void => {
+        listener.stop(false)
+      },
     )
   }
 }

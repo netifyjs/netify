@@ -50,14 +50,14 @@ describe('OffloadHandler', (): void => {
       unhandled.push(reason)
     }
     process.on('unhandledRejection', keep)
-    await Promise.all([ordered.ready, held.ready])
 
     for (let value = 1; value <= 8; value++) {
-      await ordered.channel.handleMessage(value)
+      ordered.channel.receive(value, 1)
     }
 
-    void held.channel.handleMessage(3)
-    void held.channel.handleMessage(4)
+    held.channel.receive(3, 1)
+    held.channel.receive(4, 1)
+    expect<boolean>(held.channel.isReadPaused).toBe(true)
     while (ordered.recorder.messages.length < 8) await Bun.sleep(5)
     while (held.recorder.messages.length < 2) await Bun.sleep(5)
 
@@ -68,6 +68,7 @@ describe('OffloadHandler', (): void => {
       1, 4, 9, 16, 25, 36, 49, 64,
     ])
     expect<unknown[]>(held.recorder.messages).toEqual([9, 16])
+    expect<boolean>(held.channel.isReadPaused).toBe(false)
     expect<string[]>(held.errors()).toEqual([])
     expect<unknown[]>(unhandled).toEqual([])
   })

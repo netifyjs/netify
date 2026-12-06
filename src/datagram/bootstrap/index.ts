@@ -1,11 +1,7 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import type { ChannelOptions } from '../../channel/index.ts'
 import { ConsoleLogger } from '../../logger/index.ts'
-import type { ChannelHandler } from '../../channel/handler/index.ts'
-import {
-  ChannelInitializer,
-  type ChannelSetup,
-} from '../../channel/initializer/index.ts'
+import type { ChannelSetup } from '../../channel/setup/index.ts'
 import { SocketBuffers, type SocketBufferKind } from '../buffers/index.ts'
 import { DatagramChannel } from '../channel/index.ts'
 import { DatagramPacket } from '../packet/index.ts'
@@ -54,7 +50,7 @@ export type DatagramConnectOptions = {
 } & DatagramBindOptions
 
 /**
- * Lets Bun's callbacks find the channel, which we only build after the socket opens
+ * Lets Bun's callbacks find the channel built after the socket opens
  */
 type Binding = {
   /**
@@ -79,9 +75,9 @@ export class DatagramBootstrap {
   public static readonly defaultHostname6: string = '::'
 
   /**
-   * Null until handler is called, bind and connect refuse to run without it
+   * Pipeline setup, or null
    */
-  private initializer: ChannelInitializer<DatagramChannel> | null
+  private initializer: ChannelSetup<DatagramChannel> | null
 
   /**
    * Applied to every channel this bootstrap opens
@@ -97,25 +93,11 @@ export class DatagramBootstrap {
   }
 
   /**
-   * Adds this handler to each new channel, usually a ChannelInitializer
-   * @param handler an initializer, or any handler that's safe to share
+   * Builds each channel's pipeline
+   * @param setup adds the handlers
    */
-  public handler<T extends ChannelHandler>(handler: T): this
-
-  /**
-   * Runs this against each new channel to build its pipeline
-   * @param setup adds the handlers, may be async
-   */
-  public handler(setup: ChannelSetup<DatagramChannel>): this
-
-  /**
-   * Remembers how to set up each channel
-   * @param handler an initializer, a handler or a setup function
-   */
-  public handler(
-    handler: ChannelHandler | ChannelSetup<DatagramChannel>,
-  ): this {
-    this.initializer = ChannelInitializer.of<DatagramChannel>(handler)
+  public handler(setup: ChannelSetup<DatagramChannel>): this {
+    this.initializer = setup
     return this
   }
 
@@ -277,17 +259,19 @@ export class DatagramBootstrap {
         port: number,
         address: string,
       ): void => {
-        const packet = new DatagramPacket(ByteBuf.wrap(bytes), null, {
-          hostname: address,
-          port,
-        })
-        void binding.channel?.handleBurst(packet, bytes.length)
+        binding.channel?.receive(
+          new DatagramPacket(ByteBuf.wrap(bytes), null, {
+            hostname: address,
+            port,
+          }),
+          bytes.length,
+        )
       },
       /**
        * Socket has room again, so held-back writes can go
        */
       drain: (): void => {
-        binding.channel?.handleDrain()
+        binding.channel?.drained()
       },
       /**
        * Socket errors go to exceptionCaught, apart from refused ports
@@ -298,7 +282,7 @@ export class DatagramBootstrap {
         )
         const channel = binding.channel
         if (channel === null || DatagramTransport.isRefused(error)) return
-        void channel.handleError(error ?? new Error('Socket failed'))
+        channel.failed(error ?? new Error('Socket failed'))
       },
     }
   }
@@ -306,7 +290,7 @@ export class DatagramBootstrap {
   /**
    * Throws Handler is not set if handler was never called
    */
-  private require(): ChannelInitializer<DatagramChannel> {
+  private require(): ChannelSetup<DatagramChannel> {
     if (this.initializer === null) throw new Error('Handler is not set')
 
     return this.initializer
@@ -316,27 +300,23 @@ export class DatagramBootstrap {
    * Builds the channel and runs setup, closing it again if setup throws
    * @param socket tagged socket Bun just opened
    * @param binding gets pointed at the new channel
-   * @param initializer adds the handlers
+   * @param setup adds the handlers
    */
-  private async open(
+  private open(
     socket: UdpHandle,
     binding: Binding,
-    initializer: ChannelInitializer<DatagramChannel>,
-  ): Promise<DatagramChannel> {
+    setup: ChannelSetup<DatagramChannel>,
+  ): DatagramChannel {
     const channel = new DatagramChannel(
       new DatagramTransport(socket),
       this.settings,
     )
     binding.channel = channel
 
-    try {
-      await channel.activate((): void | Promise<void> =>
-        initializer.initialize(channel),
-      )
-    } catch (cause) {
-      await channel.close()
-      throw new Error('Channel setup failed', { cause })
-    }
+    channel.activate((): void => {
+      setup(channel)
+    })
+    if (!channel.isActive) throw new Error('Channel setup failed')
 
     return channel
   }

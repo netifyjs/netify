@@ -1,0 +1,459 @@
+import { ByteBuf } from '../../buffer/index.ts'
+import { type Flushable, FlushScheduler } from '../../channel/flush/index.ts'
+import type {
+  Outbound,
+  OutboundEvents,
+  OutboundFactory,
+  OutboundLimits,
+} from '../../channel/outbound/index.ts'
+import type { Transport } from '../../channel/transport/index.ts'
+import { DatagramPacket, type PacketAddress } from '../packet/index.ts'
+import { DatagramTransport } from '../transport/index.ts'
+
+/**
+ * Someone waiting for the socket to take a certain number of bytes
+ */
+type Waiter = {
+  /**
+   * Total written bytes that settle it
+   */
+  readonly target: number
+
+  /**
+   * The promise handed out
+   */
+  readonly result: PromiseWithResolvers<undefined>
+}
+
+/**
+ * Packets waiting for a UDP socket, sent in batches per flush
+ * @class
+ */
+export class DatagramOutbound implements Outbound, Flushable {
+  /**
+   * Most packets handed to one sendMany
+   */
+  private static readonly batchLimit = 1024
+
+  /**
+   * Stands in for a packet that's gone
+   */
+  private static readonly gone: Uint8Array = new Uint8Array(0)
+
+  /**
+   * Socket the packets go to
+   */
+  private readonly transport: DatagramTransport
+
+  /**
+   * Water marks, cap and delay
+   */
+  private readonly limits: OutboundLimits
+
+  /**
+   * Who hears about writability and failures
+   */
+  private readonly events: OutboundEvents
+
+  /**
+   * Payloads waiting, from first onwards
+   */
+  private packets: Uint8Array[]
+
+  /**
+   * Targets lined up with packets
+   */
+  private recipients: (PacketAddress | null)[]
+
+  /**
+   * Whether each payload is only lent for the read
+   */
+  private lent: boolean[]
+
+  /**
+   * Index of the oldest waiting packet
+   */
+  private first: number
+
+  /**
+   * Waiting packets that are still lent
+   */
+  private lending: number
+
+  /**
+   * People waiting on flushed()
+   */
+  private readonly waiters: Waiter[]
+
+  /**
+   * Bytes waiting in total
+   */
+  private size: number
+
+  /**
+   * Bytes the socket has taken
+   */
+  private written: number
+
+  /**
+   * Whether it's below the high water mark
+   */
+  private writable: boolean
+
+  /**
+   * Whether a flush was asked for and not yet sent
+   */
+  private wanted: boolean
+
+  /**
+   * Whether the channel's own read is running
+   */
+  private inside: boolean
+
+  /**
+   * Whether the socket pushed back and a drain is due
+   */
+  private blocked: boolean
+
+  /**
+   * Error it stopped with, or null
+   */
+  private failure: Error | null
+
+  /**
+   * @param transport socket the packets go to
+   * @param limits water marks, cap and delay
+   * @param events who hears about writability and failures
+   */
+  public constructor(
+    transport: DatagramTransport,
+    limits: OutboundLimits,
+    events: OutboundEvents,
+  ) {
+    this.transport = transport
+    this.limits = limits
+    this.events = events
+    this.packets = []
+    this.recipients = []
+    this.lent = []
+    this.first = 0
+    this.lending = 0
+    this.waiters = []
+    this.size = 0
+    this.written = 0
+    this.writable = true
+    this.wanted = false
+    this.inside = false
+    this.blocked = false
+    this.failure = null
+  }
+
+  /**
+   * Builds one for a channel on a UDP socket
+   * @param transport has to be a DatagramTransport
+   * @param limits water marks, cap and delay
+   * @param events who hears about writability and failures
+   */
+  public static readonly of: OutboundFactory = (
+    transport: Transport,
+    limits: OutboundLimits,
+    events: OutboundEvents,
+  ): DatagramOutbound => {
+    if (!(transport instanceof DatagramTransport)) {
+      throw new TypeError('Transport is not UDP')
+    }
+
+    return new DatagramOutbound(transport, limits, events)
+  }
+
+  /**
+   * Whether it's below the high water mark
+   */
+  public get isWritable(): boolean {
+    return this.writable
+  }
+
+  /**
+   * Bytes waiting to go out
+   */
+  public get pendingBytes(): number {
+    return this.size
+  }
+
+  /**
+   * Bytes the socket has taken so far
+   */
+  public get writtenBytes(): number {
+    return this.written
+  }
+
+  /**
+   * Always empty, packets never stage
+   */
+  public get stagingBuffer(): Uint8Array {
+    return DatagramOutbound.gone
+  }
+
+  /**
+   * Queues a packet, or bytes for the connected peer
+   * @param message a DatagramPacket, a ByteBuf or bytes
+   */
+  public write(message: unknown): void {
+    if (message instanceof DatagramPacket) {
+      this.add(message.content, message.recipient)
+      return
+    }
+
+    if (message instanceof ByteBuf || message instanceof Uint8Array) {
+      this.add(message, null)
+      return
+    }
+
+    throw new TypeError('Message type is not supported')
+  }
+
+  /**
+   * Packets can't be written into directly
+   */
+  public reserve(): number {
+    return -1
+  }
+
+  /**
+   * Nothing is ever reserved
+   */
+  public commit(): void {
+    return
+  }
+
+  /**
+   * Asks for everything queued to go out, at the end of the read or turn
+   */
+  public flush(): void {
+    if (this.failure !== null || this.size === 0 || this.wanted) return
+
+    this.wanted = true
+    if (this.limits.flushDelay > 0) {
+      FlushScheduler.shared.later(this, this.limits.flushDelay)
+      return
+    }
+
+    if (!this.inside) FlushScheduler.shared.schedule(this)
+  }
+
+  /**
+   * Notes the channel's own read starting or ending, sending what it flushed
+   * @param reading whether it's inside a read
+   */
+  public reading(reading: boolean): void {
+    this.inside = reading
+    if (reading) return
+
+    if (this.limits.flushDelay === 0) this.send()
+    this.keep()
+  }
+
+  /**
+   * Sends right away what a flush asked for
+   */
+  public send(): void {
+    if (!this.wanted) return
+
+    this.wanted = false
+    if (this.failure !== null || this.blocked) return
+
+    this.push()
+    if (!this.inside) this.keep()
+  }
+
+  /**
+   * Carries on after the socket emptied
+   */
+  public drain(): void {
+    if (!this.blocked) return
+
+    this.blocked = false
+    if (this.failure !== null) return
+
+    this.push()
+    this.keep()
+  }
+
+  /**
+   * Settles once everything queued so far is out
+   */
+  public flushed(): Promise<void> {
+    if (this.failure !== null) return Promise.reject(this.failure)
+    if (this.size === 0) return Promise.resolve()
+
+    const target = this.written + this.size
+    const last = this.waiters.at(-1)
+    if (last?.target === target) return last.result.promise
+
+    const result = Promise.withResolvers<undefined>()
+    this.waiters.push({ target, result })
+    return result.promise
+  }
+
+  /**
+   * Drops everything waiting and refuses later writes
+   * @param error why it stopped
+   */
+  public fail(error: Error): void {
+    if (this.failure !== null) return
+
+    this.failure = error
+    this.wanted = false
+    FlushScheduler.shared.cancel(this)
+    this.packets = []
+    this.recipients = []
+    this.lent = []
+    this.first = 0
+    this.lending = 0
+    this.size = 0
+    for (const waiter of this.waiters.splice(0)) waiter.result.reject(error)
+  }
+
+  /**
+   * Queues one packet, dropping it if the queue is full
+   * @param content the payload
+   * @param recipient where it goes, or null for the connected peer
+   */
+  private add(
+    content: ByteBuf | Uint8Array,
+    recipient: PacketAddress | null,
+  ): void {
+    if (this.failure !== null) return
+    if (recipient === null && !this.transport.isConnected) {
+      throw new TypeError('Recipient is missing')
+    }
+
+    const bytes = content instanceof ByteBuf ? content.toUint8Array() : content
+    if (this.size + bytes.length > this.limits.maxPendingBytes) {
+      this.transport.lose(1)
+      return
+    }
+
+    const borrowed = content instanceof ByteBuf && content.pooled
+    const lent = borrowed && this.inside
+    this.packets.push(borrowed && !lent ? bytes.slice() : bytes)
+    this.recipients.push(recipient)
+    this.lent.push(lent)
+    if (lent) this.lending += 1
+    this.resize(bytes.length)
+  }
+
+  /**
+   * Hands queued packets to the socket in batches
+   */
+  private push(): void {
+    while (this.first < this.packets.length && this.failure === null) {
+      const count = Math.min(
+        this.packets.length - this.first,
+        DatagramOutbound.batchLimit,
+      )
+      const sent = this.transport.sendBatch(
+        this.packets,
+        this.recipients,
+        this.first,
+        count,
+      )
+      if (sent < 0) {
+        this.events.failed(
+          Object.assign(new Error('Channel is closed'), { code: 'EPIPE' }),
+        )
+        return
+      }
+
+      this.consume(sent)
+      if (sent < count) {
+        this.blocked = true
+        return
+      }
+    }
+  }
+
+  /**
+   * Lets go of packets the socket took
+   * @param count how many it took
+   */
+  private consume(count: number): void {
+    let bytes = 0
+    const end = this.first + count
+    for (let index = this.first; index < end; index++) {
+      bytes += this.packets[index]?.length ?? 0
+      this.packets[index] = DatagramOutbound.gone
+      this.recipients[index] = null
+      if (this.lent[index] === true) this.lending -= 1
+    }
+
+    this.first = end
+    if (this.first === this.packets.length) {
+      this.packets.length = 0
+      this.recipients.length = 0
+      this.lent.length = 0
+      this.first = 0
+    } else if (this.first > 1024 && this.first * 2 > this.packets.length) {
+      this.packets = this.packets.slice(this.first)
+      this.recipients = this.recipients.slice(this.first)
+      this.lent = this.lent.slice(this.first)
+      this.first = 0
+    }
+
+    this.advance(bytes)
+  }
+
+  /**
+   * Counts bytes the socket took and settles anyone waiting on them
+   * @param taken bytes the socket took
+   */
+  private advance(taken: number): void {
+    this.written += taken
+    this.resize(-taken)
+
+    const waiters = this.waiters
+    let settled = 0
+    while (settled < waiters.length) {
+      const waiter = waiters[settled]
+      if (waiter === undefined || waiter.target > this.written) break
+
+      waiter.result.resolve(undefined)
+      settled += 1
+    }
+
+    if (settled > 0) waiters.splice(0, settled)
+  }
+
+  /**
+   * Copies lent payloads still waiting so their owner can reuse them
+   */
+  private keep(): void {
+    if (this.lending === 0) return
+
+    for (let index = this.first; index < this.packets.length; index++) {
+      const bytes = this.packets[index]
+      if (this.lent[index] !== true || bytes === undefined) continue
+
+      this.packets[index] = bytes.slice()
+      this.lent[index] = false
+    }
+
+    this.lending = 0
+  }
+
+  /**
+   * Changes the waiting total and tells anyone who cares about the water marks
+   * @param delta bytes added or taken away
+   */
+  private resize(delta: number): void {
+    this.size += delta
+
+    if (this.writable && this.size > this.limits.highWaterMark) {
+      this.writable = false
+      this.events.writability(false)
+    } else if (!this.writable && this.size < this.limits.lowWaterMark) {
+      this.writable = true
+      this.events.writability(true)
+    }
+  }
+}

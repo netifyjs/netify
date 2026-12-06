@@ -48,14 +48,11 @@ class Tap extends InboundHandlerAdapter {
    * @param context passed to the callback
    * @param message the frame
    */
-  public override async channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     if (!(message instanceof ByteBuf)) return
 
     this.frames.push(message)
-    await this.use(context, message)
+    this.use(context, message)
   }
 }
 
@@ -92,23 +89,15 @@ describe('Pooled frames', (): void => {
   })
 
   test('holds frames that are retained or still in use', async (): Promise<void> => {
-    const counts: number[] = []
-    const waiter = new Tap(
-      async (context: HandlerContext, frame: ByteBuf): Promise<void> => {
-        await Bun.sleep(1)
-        counts.push(frame.refCnt)
-      },
-    )
     const writer = new Tap((context: HandlerContext, frame: ByteBuf): void => {
-      context.writeSync(frame)
+      context.writeAndFlush(frame)
     })
+    const echo = new Harness(decoder(), writer)
 
-    await new Harness(decoder(), waiter).feed([1, 97, 1, 98])
-    await new Harness(decoder(), writer).feed([1, 97], [1, 98])
+    await echo.feed([1, 97], [1, 98])
+    await echo.channel.flushed()
 
-    expect<number[]>(counts).toEqual([1, 1])
-    expect<boolean | undefined>(writer.frames[0]?.pooled).toBe(false)
-    expect<ByteBuf | undefined>(writer.frames[1]).not.toBe(writer.frames[0])
+    expect<string>(echo.transport.text()).toBe('ab')
 
     const tap = new Tap((context: HandlerContext, frame: ByteBuf): ByteBuf =>
       frame.retain(),

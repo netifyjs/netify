@@ -1,6 +1,6 @@
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
-import { pending, resolved } from '../../channel/resolved/index.ts'
+import type { Outcome } from '../../channel/handler/index.ts'
 import {
   DatagramPacket,
   type PacketAddress,
@@ -145,7 +145,7 @@ export type ReliableOptions = {
   readonly maxMessageSize?: number
 
   /**
-   * Bytes queued per lane before send throws, 4 MiB by default
+   * Bytes queued per lane before send throws, each message counting 64 more, 4 MiB by default
    */
   readonly maxQueuedBytes?: number
 
@@ -682,29 +682,30 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
-   * Stops ticking
+   * Stops ticking and says goodbye to every peer
+   * @param context pipeline slot being removed
    */
-  public handlerRemoved(): void {
-    this.stop()
+  public handlerRemoved(context: HandlerContext): void {
+    this.stop(context)
   }
 
   /**
    * Starts ticking and, on a client, connecting
    * @param context pipeline slot to reply from
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
+  public override channelActive(context: HandlerContext): Outcome {
     this.context = context
     this.start(context)
-    return context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Stops ticking and forgets every peer
    * @param context pipeline slot to reply from
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
-    this.stop()
-    return context.fireChannelInactive()
+  public override channelInactive(context: HandlerContext): Outcome {
+    this.stop(context)
+    context.fireChannelInactive()
   }
 
   /**
@@ -715,32 +716,36 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   public override channelRead(
     context: HandlerContext,
     message: unknown,
-  ): void | Promise<void> {
+  ): Outcome {
     if (!(message instanceof DatagramPacket) || message.sender === null) {
-      return context.fireChannelRead(message)
+      context.fireChannelRead(message)
+      return
     }
 
     const bytes = message.content.toUint8Array()
     const now = performance.now()
     switch ((bytes[0] ?? 0) & 0x7f) {
       case PacketKind.data:
-        return this.data(context, bytes, message.sender, now)
+        this.data(context, bytes, message.sender, now)
+        return
       case PacketKind.connect:
-        return this.connect(context, bytes, message.sender, now)
+        this.connect(context, bytes, message.sender, now)
+        return
       case PacketKind.challenge:
         this.challenge(context, bytes, now)
         return
       case PacketKind.accept:
-        return this.accept(context, bytes, now)
+        this.accept(context, bytes, now)
+        return
       case PacketKind.disconnect:
-        return this.hangup(context, bytes, message.sender)
+        this.hangup(context, bytes, message.sender)
+        return
       case PacketKind.refuse:
         this.refused(bytes)
         return
     }
 
     this.malformed += 1
-    return resolved
   }
 
   /**
@@ -748,38 +753,36 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * @param context pipeline slot to reply from
    * @param message usually a ReliableMessage
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (!(message instanceof ReliableMessage)) return context.write(message)
+  public override write(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof ReliableMessage)) {
+      context.write(message)
+      return
+    }
 
     try {
       message.peer.send(message.lane, message.content)
     } catch (cause) {
-      return Promise.reject(new Error('Send failed', { cause }))
+      throw new Error('Send failed', { cause })
     }
-
-    return resolved
   }
 
   /**
    * Says goodbye to every peer before the channel closes
    * @param context pipeline slot to reply from
    */
-  public override async close(context: HandlerContext): Promise<void> {
+  public override close(context: HandlerContext): void {
     const now = performance.now()
 
     for (const peer of this.registry.peers) {
       if (peer.state !== 'connected') continue
+
       this.send(context, peer, now, true)
       this.sendDisconnect(context, peer)
     }
 
-    await context.flush()
-
-    this.stop()
-    await context.close()
+    context.flush()
+    this.stop(context)
+    void context.close()
   }
 
   /**
@@ -791,7 +794,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
 
     this.wokenTo = Math.floor(performance.now() / ReliableHandler.restStep)
     this.timer = setInterval((): void => {
-      void context.channel.execute((): Promise<void> => this.update(context))
+      this.update(context)
     }, this.settings.tick)
     this.timer.unref()
 
@@ -811,14 +814,18 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
-   * Stops ticking and forgets every peer
+   * Stops ticking and says goodbye to every peer
+   * @param context pipeline slot to tell
    */
-  private stop(): void {
+  private stop(context: HandlerContext): void {
     if (this.timer !== null) clearInterval(this.timer)
     if (this.ackTimer !== null) clearTimeout(this.ackTimer)
     this.timer = null
     this.ackTimer = null
 
+    const connected = [...this.registry.peers].filter(
+      (peer: ReliablePeer): boolean => peer.state === 'connected',
+    )
     for (const peer of this.registry.peers) peer.state = 'closed'
     this.registry.clear()
     this.dirty.clear()
@@ -826,6 +833,10 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.awake.clear()
     this.resting.clear()
     this.connecting.reject(new Error('Channel is closed'))
+
+    for (const peer of connected) {
+      context.fireUserEventTriggered(new PeerDisconnected(peer, 'local'))
+    }
   }
 
   /**
@@ -883,7 +894,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     bytes: Uint8Array,
     sender: PacketAddress,
     now: number,
-  ): void | Promise<void> {
+  ): void {
     if (bytes.length < dataHeaderSize) {
       this.malformed += 1
       return
@@ -901,7 +912,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     if (peer.hasWork) this.schedule(peer)
     else if (peer.owesAck) this.delayAck(context, peer)
 
-    return ReliableHandler.deliver(context, messages, 0)
+    for (const received of messages) context.fireChannelRead(received)
   }
 
   /**
@@ -912,27 +923,6 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     if (receipt === Receipt.stale) this.stale += 1
     else if (receipt === Receipt.replayed) this.replayed += 1
     else if (receipt === Receipt.malformed) this.malformed += 1
-  }
-
-  /**
-   * Passes messages on in order
-   * @param context pipeline slot to reply from
-   * @param messages what came out of the packet
-   * @param from where to carry on from
-   */
-  private static deliver(
-    context: HandlerContext,
-    messages: readonly ReliableMessage[],
-    from: number,
-  ): void | Promise<void> {
-    for (let index = from; index < messages.length; index++) {
-      const waiting = pending(context.fireChannelRead(messages[index]))
-      if (waiting !== null) {
-        return waiting.then((): void | Promise<void> =>
-          ReliableHandler.deliver(context, messages, index + 1),
-        )
-      }
-    }
   }
 
   /**
@@ -947,7 +937,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     bytes: Uint8Array,
     sender: PacketAddress,
     now: number,
-  ): void | Promise<void> {
+  ): void {
     if (this.settings.role !== 'server' || !isOurs(bytes)) {
       this.malformed += 1
       return
@@ -981,7 +971,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         challengePacket(salt, issued, this.cookies.issue(sender, salt, issued)),
         sender,
       )
-      void context.flush()
+      context.flush()
       return
     }
 
@@ -996,7 +986,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       this.cookies.spend(cookie)
       this.refuse(context, sender, salt, reason)
       if (reason === RefuseReason.full) return
-      return context.fireExceptionCaught(new Error(refusalMessage(reason)))
+
+      context.fireExceptionCaught(new Error(refusalMessage(reason)))
+      return
     }
 
     const peer = this.createPeer(
@@ -1016,7 +1008,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    return this.admit(context, peer, existing, now)
+    this.admit(context, peer, existing, now)
   }
 
   /**
@@ -1080,7 +1072,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   ): void {
     this.handshakesRefused += 1
     this.emit(context, refusePacket(salt, reason), sender)
-    void context.flush()
+    context.flush()
   }
 
   /**
@@ -1095,18 +1087,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     peer: ReliablePeer,
     existing: ReliablePeer | undefined,
     now: number,
-  ): Promise<void> {
+  ): void {
     peer.state = 'connected'
     peer.lastReceivedAt = now
-    const replaced =
-      existing === undefined ? resolved : this.drop(context, existing, 'closed')
+    if (existing !== undefined) this.drop(context, existing, 'closed')
     this.registry.add(peer)
     this.awake.add(peer)
     this.sendAccept(context, peer)
-
-    return replaced.then((): Promise<void> =>
-      context.fireUserEventTriggered(new PeerConnected(peer)),
-    )
+    context.fireUserEventTriggered(new PeerConnected(peer))
   }
 
   /**
@@ -1141,7 +1129,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     context: HandlerContext,
     bytes: Uint8Array,
     now: number,
-  ): void | Promise<void> {
+  ): void {
     const old = this.server
     const encryption = this.settings.encryption
     const size = acceptSize + (encryption === null ? 0 : keySize)
@@ -1192,7 +1180,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.awake.add(peer)
     this.connecting.resolve(peer)
     this.schedule(peer)
-    return context.fireUserEventTriggered(new PeerConnected(peer))
+    context.fireUserEventTriggered(new PeerConnected(peer))
   }
 
   /**
@@ -1235,7 +1223,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     context: HandlerContext,
     bytes: Uint8Array,
     sender: PacketAddress,
-  ): void | Promise<void> {
+  ): void {
     const peer = this.server ?? this.registry.find(sender)
     if (
       bytes.length < dataHeaderSize ||
@@ -1251,7 +1239,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    return this.drop(context, peer, 'closed')
+    this.drop(context, peer, 'closed')
   }
 
   /**
@@ -1264,7 +1252,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     context: HandlerContext,
     peer: ReliablePeer,
     reason: DisconnectReason,
-  ): Promise<void> {
+  ): void {
     const wasConnecting = peer.state === 'connecting'
     peer.state = 'closed'
     this.registry.remove(peer)
@@ -1274,10 +1262,10 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.acking.delete(peer)
     if (wasConnecting) {
       this.connecting.reject(new Error('Connection timed out'))
-      return resolved
+      return
     }
 
-    return context.fireUserEventTriggered(new PeerDisconnected(peer, reason))
+    context.fireUserEventTriggered(new PeerDisconnected(peer, reason))
   }
 
   /**
@@ -1365,10 +1353,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
 
     queueMicrotask((): void => {
       const context = this.context
-      if (context === null) return
-      void context.channel.execute((): void => {
-        this.flushDirty(context)
-      })
+      if (context !== null) this.flushDirty(context)
     })
   }
 
@@ -1383,9 +1368,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
 
     this.ackTimer = setTimeout((): void => {
       this.ackTimer = null
-      void context.channel.execute((): void => {
-        this.flushAcks(context)
-      })
+      this.flushAcks(context)
     }, this.settings.ackDelay)
   }
 
@@ -1404,7 +1387,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     }
 
     this.acking.clear()
-    void context.flush()
+    context.flush()
   }
 
   /**
@@ -1422,20 +1405,20 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     }
 
     this.dirty.clear()
-    void context.flush()
+    context.flush()
   }
 
   /**
    * One tick, handles timeouts, resends, acks and keep-alives for every peer
    * @param context pipeline slot to reply from
    */
-  private async update(context: HandlerContext): Promise<void> {
+  private update(context: HandlerContext): void {
     const now = performance.now()
     const settings = this.settings
     const server = this.server
     if (server?.state === 'connecting') {
       if (now - this.connectStartedAt > settings.timeout) {
-        await this.drop(context, server, 'timeout')
+        this.drop(context, server, 'timeout')
         return
       }
 
@@ -1462,9 +1445,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       }
     }
 
-    void context.flush()
+    context.flush()
 
-    for (const [peer, reason] of gone) await this.drop(context, peer, reason)
+    for (const [peer, reason] of gone) this.drop(context, peer, reason)
   }
 
   /**
@@ -1503,7 +1486,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   ): void {
     const simulate = this.settings.simulate
     if (simulate === null) {
-      context.writeSync(new DatagramPacket(bytes, address))
+      context.write(new DatagramPacket(bytes, address))
       return
     }
 
@@ -1513,16 +1496,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     for (let copy = 0; copy < copies; copy++) {
       const delay = simulate.latency + Math.random() * simulate.jitter
       if (delay <= 0) {
-        context.writeSync(new DatagramPacket(bytes, address))
+        context.write(new DatagramPacket(bytes, address))
         continue
       }
 
       setTimeout((): void => {
-        void context.channel.execute((): void => {
-          if (context.channel.isActive) {
-            context.writeAndFlushSync(new DatagramPacket(bytes, address))
-          }
-        })
+        if (context.channel.isActive) {
+          context.writeAndFlush(new DatagramPacket(bytes, address))
+        }
       }, delay)
     }
   }
@@ -1552,7 +1533,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       ),
       peer.address,
     )
-    void context.flush()
+    context.flush()
   }
 
   /**
@@ -1568,7 +1549,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       acceptPacket(peer.salt, peer.session, publicKey, this.terms),
       peer.address,
     )
-    void context.flush()
+    context.flush()
   }
 
   /**
@@ -1579,7 +1560,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private sendDisconnect(context: HandlerContext, peer: ReliablePeer): void {
     const bytes = disconnectPacket(peer.session)
 
-    context.writeSync(
+    context.write(
       new DatagramPacket(
         peer.cipher === null ? bytes : peer.cipher.seal(bytes),
         peer.address,

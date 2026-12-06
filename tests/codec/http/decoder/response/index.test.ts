@@ -46,7 +46,8 @@ describe('HttpResponseDecoder', (): void => {
     const harness = new Harness(new HttpResponseDecoder())
 
     await harness.feed('HTTP/1.0 200\r\n\r\nsome ', 'bytes')
-    await harness.channel.handleClose()
+    harness.channel.ended()
+    await harness.channel.closed
 
     const response = harness.recorder.messages[0]
     if (!(response instanceof HttpResponse)) throw new Error('Not a response')

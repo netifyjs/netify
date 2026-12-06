@@ -17,7 +17,7 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
   private readonly closeAfterSending: boolean
 
   /**
-   * Makes sure we only ever send one close frame
+   * Whether a close frame went out already
    */
   private closeSent: boolean
 
@@ -37,17 +37,18 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
    * @param context where frames go next
    * @param message a frame or a handshake message
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): void | Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     if (!(message instanceof WebSocketFrame)) {
-      return this.readMessage(context, message)
+      this.readMessage(context, message)
+      return
     }
 
-    if (message.isControl) return this.readControl(context, message)
+    if (message.isControl) {
+      this.readControl(context, message)
+      return
+    }
 
-    return context.fireChannelRead(message)
+    context.fireChannelRead(message)
   }
 
   /**
@@ -55,27 +56,17 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
    * @param context where writes go
    * @param message anything heading out
    */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (!(message instanceof CloseWebSocketFrame)) return context.write(message)
-    if (this.closeSent) return Promise.resolve()
+  public override write(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof CloseWebSocketFrame)) {
+      context.write(message)
+      return
+    }
+
+    if (this.closeSent) return
 
     this.closeSent = true
-    return this.sendClose(context, message)
-  }
-
-  /**
-   * Passes all but a close on without a promise
-   * @param context where writes go
-   * @param message anything heading out
-   */
-  public writeSync(context: HandlerContext, message: unknown): boolean {
-    if (message instanceof CloseWebSocketFrame) return false
-
-    context.writeSync(message)
-    return true
+    context.write(message)
+    if (this.closeAfterSending) void context.close()
   }
 
   /**
@@ -83,19 +74,17 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
    * @param context the handler's context
    * @param error whatever went wrong upstream
    */
-  public override async exceptionCaught(
+  public override exceptionCaught(
     context: HandlerContext,
     error: unknown,
-  ): Promise<void> {
+  ): void {
     if (error instanceof CorruptedFrameError && !this.closeSent) {
       this.closeSent = true
-      await context
-        .writeAndFlush(new CloseWebSocketFrame(error.status))
-        .catch((): undefined => undefined)
-      await context.close()
+      context.writeAndFlush(new CloseWebSocketFrame(error.status))
+      void context.close()
     }
 
-    await context.fireExceptionCaught(error)
+    context.fireExceptionCaught(error)
   }
 
   /**
@@ -106,54 +95,37 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
   protected abstract readMessage(
     context: HandlerContext,
     message: unknown,
-  ): Promise<void>
+  ): void
 
   /**
    * Pongs pings, answers close and swallows pongs
    * @param context where data frames go
    * @param frame frame from the peer
    */
-  private async readControl(
-    context: HandlerContext,
-    frame: WebSocketFrame,
-  ): Promise<void> {
+  private readControl(context: HandlerContext, frame: WebSocketFrame): void {
     if (frame instanceof PingWebSocketFrame) {
-      await context.writeAndFlush(new PongWebSocketFrame(frame.content))
+      context.writeAndFlush(new PongWebSocketFrame(frame.content))
     } else if (frame instanceof CloseWebSocketFrame) {
-      await this.answerClose(context, frame)
+      this.answerClose(context, frame)
     } else if (!(frame instanceof PongWebSocketFrame)) {
-      await context.fireChannelRead(frame)
+      context.fireChannelRead(frame)
     }
   }
 
   /**
-   * Echoes the peer's close code unless we already sent one, then hangs up
+   * Echoes the peer's close code unless one went out already, then hangs up
    * @param context the handler's context
    * @param frame close the peer sent
    */
-  private async answerClose(
+  private answerClose(
     context: HandlerContext,
     frame: CloseWebSocketFrame,
-  ): Promise<void> {
+  ): void {
     if (!this.closeSent) {
       this.closeSent = true
-      await context.writeAndFlush(new CloseWebSocketFrame(frame.statusCode))
+      context.writeAndFlush(new CloseWebSocketFrame(frame.statusCode))
     }
 
-    await context.close()
-  }
-
-  /**
-   * Writes the close frame, and hangs up as well on the server
-   * @param context where the frame goes
-   * @param frame close to send
-   */
-  private async sendClose(
-    context: HandlerContext,
-    frame: CloseWebSocketFrame,
-  ): Promise<void> {
-    await context.write(frame)
-
-    if (this.closeAfterSending) await context.close()
+    void context.close()
   }
 }

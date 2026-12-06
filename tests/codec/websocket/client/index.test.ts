@@ -37,7 +37,7 @@ const keyOf = (harness: Harness): WebSocketKey => {
 describe('WebSocketClientProtocolHandler', (): void => {
   test('keeps frames that arrive with the handshake', async (): Promise<void> => {
     const harness = clientHarness()
-    await harness.ready
+    await harness.channel.flushed()
     const accept = keyOf(harness).accept()
     const response = new TextEncoder().encode(
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: chat\r\n\r\n`,
@@ -45,7 +45,8 @@ describe('WebSocketClientProtocolHandler', (): void => {
     const before = harness.transport.written().length
 
     await harness.feed(Uint8Array.from([...response, 0x81, 0x02, 0x68, 0x69]))
-    await harness.channel.writeAndFlush(new TextWebSocketFrame('yo'))
+    harness.channel.writeAndFlush(new TextWebSocketFrame('yo'))
+    await harness.channel.flushed()
 
     const request = harness.transport.text()
     expect<string>(request).toStartWith('GET /chat?room=1 HTTP/1.1\r\n')
@@ -67,7 +68,7 @@ describe('WebSocketClientProtocolHandler', (): void => {
 
   test('refuses a wrong accept key', async (): Promise<void> => {
     const harness = clientHarness()
-    await harness.ready
+    await harness.channel.flushed()
 
     await harness.feed(
       'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n',

@@ -9,14 +9,13 @@ import {
   type BindOptions,
   type ClientOptions,
   type ConnectOptions,
+  type ServerChannel,
   type ServerOptions,
 } from '../../src/bootstrap/index.ts'
-import {
-  ChannelInitializer,
-  type Channel,
-  type HandlerContext,
-  type InboundHandler,
-  type ServerChannel,
+import type {
+  Channel,
+  HandlerContext,
+  InboundHandler,
 } from '../../src/channel/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { Collector } from '../fixtures/collector/index.ts'
@@ -69,11 +68,9 @@ const echoServer = (
   bind(
     new ServerBootstrap()
       .options(options)
-      .childHandler<ChannelInitializer<Channel>>(
-        new ChannelInitializer<Channel>((channel: Channel): void => {
-          channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
-        }),
-      ),
+      .childHandler((channel: Channel): void => {
+        channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
+      }),
     address,
   )
 
@@ -104,7 +101,7 @@ const connect = async (
  * @param text what to send
  */
 const roundTrip = async (client: Client, text: string): Promise<string> => {
-  await client.channel.writeAndFlush(new TextEncoder().encode(text))
+  client.channel.writeAndFlush(new TextEncoder().encode(text))
   return client.collector.text(text.length)
 }
 
@@ -160,7 +157,7 @@ describe('Bootstrap', (): void => {
     }
   })
 
-  test('tracks children and closes them with the server, even mid setup', async (): Promise<void> => {
+  test('tracks children and closes them with the server', async (): Promise<void> => {
     const accepted = new Collector()
     const server = await bind(
       new ServerBootstrap().childHandler((channel: Channel): void => {
@@ -180,46 +177,11 @@ describe('Bootstrap', (): void => {
 
     expect<number>(tracked).toBe(1)
     expect<boolean>(server.isOpen).toBe(false)
-
-    const events: string[] = []
-    const slow = await bind(
-      new ServerBootstrap().childHandler(
-        async (channel: Channel): Promise<void> => {
-          await Bun.sleep(events.length === 0 ? 0 : 200)
-          channel.pipeline.addLast<InboundHandler>('slow', {
-            /**
-             * Notes the child going live
-             */
-            channelActive: (): void => {
-              events.push('active')
-            },
-            /**
-             * Takes a while to wind down
-             */
-            channelInactive: async (): Promise<void> => {
-              await Bun.sleep(30)
-              events.push('inactive')
-            },
-          })
-        },
-      ),
-    )
-    const ready = await connect({ hostname, port: slow.port })
-    while (events.length === 0) await Bun.sleep(1)
-    const early = await connect({ hostname, port: slow.port })
-    await Bun.sleep(20)
-
-    const settling = slow.channels.length
-    await slow.close()
-    await Promise.all([ready.channel.closed, early.channel.closed])
-
-    expect<number>(settling).toBe(2)
-    expect<string[]>(events).toEqual(['active', 'inactive'])
-    expect<number>(slow.channels.length).toBe(0)
   })
 
   test('delivers a large write under backpressure', async (): Promise<void> => {
     const payload = pattern(8 * 1024 * 1024)
+    const chunk = 64 * 1024
     const writable: boolean[] = []
     const server = await bind(
       new ServerBootstrap()
@@ -236,10 +198,13 @@ describe('Bootstrap', (): void => {
         .childHandler((channel: Channel): void => {
           channel.pipeline.addLast<InboundHandler>('writer', {
             /**
-             * Floods the client as soon as it connects
+             * Floods the client in chunks, waiting whenever it backs up
              */
-            channelActive: (): void => {
-              void channel.writeAndFlush(payload)
+            channelActive: async (): Promise<void> => {
+              for (let offset = 0; offset < payload.length; offset += chunk) {
+                if (!channel.isWritable) await channel.writable()
+                channel.writeAndFlush(payload.subarray(offset, offset + chunk))
+              }
             },
             /**
              * Notes each flip in writability
@@ -266,7 +231,7 @@ describe('Bootstrap', (): void => {
         channel.pipeline
           .addLast<InboundHandler>('slow', {
             /**
-             * Sits on each chunk before passing it on
+             * Holds reads back while it sits on each chunk
              * @param context where to pass it
              * @param message chunk that came in
              */
@@ -274,8 +239,10 @@ describe('Bootstrap', (): void => {
               context: HandlerContext,
               message: unknown,
             ): Promise<void> => {
+              context.channel.pauseReads()
               await Bun.sleep(1)
-              await context.fireChannelRead(message)
+              context.fireChannelRead(message)
+              context.channel.resumeReads()
             },
           })
           .addLast<Collector>('collector', received)
@@ -283,7 +250,7 @@ describe('Bootstrap', (): void => {
     )
     const { channel } = await connect({ hostname, port: server.port })
 
-    await channel.writeAndFlush(payload)
+    channel.writeAndFlush(payload)
     const bytes = await received.waitFor(payload.length)
 
     expect<boolean>(Bun.deepEquals(bytes, payload)).toBe(true)

@@ -1,6 +1,5 @@
 import { ByteBuf, type Endian } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
-import { resolved } from '../../channel/resolved/index.ts'
 import { MessageToByteEncoder } from '../encoder/index.ts'
 import { EncoderError } from '../error/index.ts'
 import type { LengthFieldLength } from '../length/index.ts'
@@ -53,7 +52,7 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
   private readonly lengthAdjustment: number
 
   /**
-   * Adds the prefix width to the length when set
+   * Whether the length counts the prefix too
    */
   private readonly includesField: boolean
 
@@ -104,105 +103,35 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
   }
 
   /**
-   * Big bodies go out as two writes so they're never copied here, small ones get one buffer
-   * @param context where bytes go
-   * @param message whatever is being written
-   */
-  public override write(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
-    if (!this.accepts(message)) return context.write(message)
-
-    const size =
-      message instanceof ByteBuf ? message.readableBytes : message.length
-    if (size < LengthFieldPrepender.splitAt) {
-      if (context.pipeline.syncing && context.writesToSocket) {
-        const staged = this.stage(context, message, size)
-        if (staged !== null) return staged
-      }
-
-      return super.write(context, message)
-    }
-
-    const body = message instanceof ByteBuf ? message.toUint8Array() : message
-    const header = ByteBuf.allocate(this.lengthFieldLength)
-    try {
-      this.writeLength(header, this.lengthOf(size))
-    } catch (error) {
-      return Promise.reject(
-        error instanceof EncoderError
-          ? error
-          : new EncoderError('Encoding failed', { cause: error }),
-      )
-    }
-
-    void context.write(header)
-    return context.write(body)
-  }
-
-  /**
-   * Stages small writes straight into the outbound buffer, false for the rest
-   * @param context where bytes go
-   * @param message whatever is being written
-   */
-  public override writeSync(
-    context: HandlerContext,
-    message: unknown,
-  ): boolean {
-    if (!this.accepts(message) || !context.writesToSocket) return false
-
-    const size =
-      message instanceof ByteBuf ? message.readableBytes : message.length
-    return (
-      size < LengthFieldPrepender.splitAt &&
-      this.stage(context, message, size) !== null
-    )
-  }
-
-  /**
-   * Builds a new buffer with the prefix followed by the body
-   * @param context unused here
-   * @param message the body to wrap
-   */
-  protected encode(
-    context: HandlerContext,
-    message: ByteBuf | Uint8Array,
-  ): ByteBuf {
-    const size =
-      message instanceof ByteBuf ? message.readableBytes : message.length
-
-    const out = ByteBuf.allocate(this.lengthFieldLength + size)
-    this.writeLength(out, this.lengthOf(size))
-    if (message instanceof ByteBuf) {
-      out.writeBytes(message, message.readerIndex, size)
-    } else {
-      out.writeBytes(message)
-    }
-
-    return out
-  }
-
-  /**
-   * Writes the prefix and body straight into the outbound buffer, or null when it can't
-   * @param context where the write is going
+   * Room a small body takes with its field, or -1 for a large or impossible one
    * @param message the body
-   * @param size bytes in the body
    */
-  private stage(
-    context: HandlerContext,
-    message: ByteBuf | Uint8Array,
-    size: number,
-  ): Promise<void> | null {
+  protected override measure(message: ByteBuf | Uint8Array): number {
+    const size =
+      message instanceof ByteBuf ? message.readableBytes : message.length
     const length = size + this.extra
-    if (length < 0 || length > this.maxLength) return null
+    if (size >= LengthFieldPrepender.splitAt) return -1
+    if (length < 0 || length > this.maxLength) return -1
 
-    const channel = context.channel
+    return this.lengthFieldLength + size
+  }
+
+  /**
+   * Writes the field and the body in place
+   * @param message the body
+   * @param target where it goes
+   * @param offset where it starts
+   */
+  protected override encodeInto(
+    message: ByteBuf | Uint8Array,
+    target: Uint8Array,
+    offset: number,
+  ): number {
     const field = this.lengthFieldLength
-    const offset = channel.reserve(field + size)
-    if (offset < 0) return null
+    const size =
+      message instanceof ByteBuf ? message.readableBytes : message.length
+    const length = size + this.extra
 
-    const target = channel.stagingBuffer
     if (field === 4 && this.endian === 'big') {
       target[offset] = length >>> 24
       target[offset + 1] = (length >>> 16) & 0xff
@@ -227,8 +156,52 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
       ByteBuf.copyBytes(message, 0, target, offset + field, size)
     }
 
-    channel.commitStaged()
-    return resolved
+    return field + size
+  }
+
+  /**
+   * Writes a large body after its own field without copying it, small ones in one piece
+   * @param context where bytes go
+   * @param message the body
+   */
+  protected override encodeTo(
+    context: HandlerContext,
+    message: ByteBuf | Uint8Array,
+  ): void {
+    const size =
+      message instanceof ByteBuf ? message.readableBytes : message.length
+    if (size < LengthFieldPrepender.splitAt) {
+      context.write(this.encode(context, message))
+      return
+    }
+
+    const header = ByteBuf.allocate(this.lengthFieldLength)
+    this.writeLength(header, this.lengthOf(size))
+    context.write(header)
+    context.write(message)
+  }
+
+  /**
+   * The field and the body in one buffer
+   * @param _context unused
+   * @param message the body
+   */
+  protected encode(
+    _context: HandlerContext,
+    message: ByteBuf | Uint8Array,
+  ): ByteBuf {
+    const size =
+      message instanceof ByteBuf ? message.readableBytes : message.length
+    const out = ByteBuf.allocate(this.lengthFieldLength + size)
+    this.writeLength(out, this.lengthOf(size))
+
+    if (message instanceof ByteBuf) {
+      out.writeBytes(message, message.readerIndex, size)
+    } else {
+      out.writeBytes(message)
+    }
+
+    return out
   }
 
   /**

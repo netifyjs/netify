@@ -1,0 +1,219 @@
+import { describe, expect, test } from 'bun:test'
+
+import { ByteBuf } from '../../../src/buffer/index.ts'
+import { StreamOutbound } from '../../../src/channel/index.ts'
+import { FakeTransport } from '../../fixtures/transport/index.ts'
+
+/**
+ * Fake socket that takes ranges straight from the staging slab
+ * @class
+ */
+class RangeTransport extends FakeTransport {
+  /**
+   * Takes part of a buffer
+   * @param bytes the whole buffer
+   * @param offset where the part starts
+   * @param length bytes in the part
+   */
+  public writeRange(bytes: Uint8Array, offset: number, length: number): number {
+    return this.write(bytes.subarray(offset, offset + length))
+  }
+}
+
+/**
+ * Outbound side with roomy limits on a fake socket
+ * @param transport where its bytes go
+ */
+const createBuffer = (transport: FakeTransport): StreamOutbound =>
+  new StreamOutbound(
+    transport,
+    {
+      /**
+       * Never trips in these tests
+       */
+      highWaterMark: 1024 * 1024,
+      /**
+       * Writable again below this
+       */
+      lowWaterMark: 512 * 1024,
+      /**
+       * Writes past this get refused
+       */
+      maxPendingBytes: 4 * 1024 * 1024,
+      /**
+       * Sends at the end of the turn
+       */
+      flushDelay: 0,
+    },
+    {
+      /**
+       * Nothing to tell
+       */
+      writability: (): void => undefined,
+      /**
+       * Nothing should fail here
+       * @param error what went wrong
+       */
+      failed: (error: Error): void => {
+        throw error
+      },
+    },
+  )
+
+/**
+ * Copies bytes in through a reservation, hands back the offset it got
+ * @param buffer where they go
+ * @param bytes what to stage
+ */
+const stage = (buffer: StreamOutbound, bytes: number[]): number => {
+  const offset = buffer.reserve(bytes.length)
+
+  buffer.stagingBuffer.set(bytes, offset)
+  buffer.commit()
+  return offset
+}
+
+/**
+ * Flushes and lets the end of turn send run
+ * @param buffer what to flush
+ */
+const flush = async (buffer: StreamOutbound): Promise<void> => {
+  buffer.flush()
+  await Bun.sleep(0)
+}
+
+describe('StreamOutbound', (): void => {
+  test.each<[string, () => FakeTransport]>([
+    ['range writes', (): FakeTransport => new RangeTransport(3)],
+    ['plain writes', (): FakeTransport => new FakeTransport(3)],
+  ])(
+    'keeps bytes a slow socket is holding while others reuse the slab with %s',
+    async (_: string, slowTransport: () => FakeTransport): Promise<void> => {
+      const slow = slowTransport()
+      const fast = new RangeTransport()
+      const held = createBuffer(slow)
+      const busy = createBuffer(fast)
+
+      stage(held, [1, 2, 3, 4, 5, 6])
+      await flush(held)
+      for (let round = 0; round < 3; round++) {
+        stage(busy, [9, 9, 9, 9, 9, 9, 9, 9])
+        await flush(busy)
+      }
+
+      slow.budget = Number.POSITIVE_INFINITY
+      held.drain()
+
+      expect<number[]>(slow.written()).toEqual([1, 2, 3, 4, 5, 6])
+      expect<number>(fast.written().length).toBe(24)
+      expect<number>(held.pendingBytes).toBe(0)
+    },
+  )
+
+  test('keeps interleaved writes from different channels apart', async (): Promise<void> => {
+    const first = new RangeTransport()
+    const second = new FakeTransport()
+    const left = createBuffer(first)
+    const right = createBuffer(second)
+
+    stage(left, [1])
+    stage(right, [2])
+    stage(left, [3, 3])
+    stage(right, [4])
+    await Promise.all([flush(left), flush(right)])
+
+    expect<number[]>(first.written()).toEqual([1, 3, 3])
+    expect<number[]>(second.written()).toEqual([2, 4])
+    expect<number>(first.writes).toBe(1)
+  })
+
+  test('keeps interleaved bytes intact as a channel outgrows its own slab', async (): Promise<void> => {
+    const slow = new RangeTransport(100)
+    const other = new RangeTransport()
+    const held = createBuffer(slow)
+    const busy = createBuffer(other)
+    const expected: number[] = []
+
+    for (let round = 0; round < 300; round++) {
+      const bytes = Array.from(
+        { length: 40 },
+        (_: unknown, index: number): number => (round + index) % 256,
+      )
+      expected.push(...bytes)
+      stage(held, bytes)
+      stage(busy, [7])
+    }
+
+    await Promise.all([flush(held), flush(busy)])
+    slow.budget = Number.POSITIVE_INFINITY
+    held.drain()
+
+    expect<number[]>(slow.written()).toEqual(expected)
+    expect<number[]>(other.written()).toEqual(new Array<number>(300).fill(7))
+  })
+
+  test('rewinds the shared slab once nothing in it is waiting', async (): Promise<void> => {
+    const stuck = new FakeTransport(0)
+    const blocked = createBuffer(stuck)
+    const echo = createBuffer(new RangeTransport())
+
+    stage(blocked, [5, 5])
+    await flush(blocked)
+    const behind = stage(echo, [1])
+    await flush(echo)
+    const still = stage(echo, [1])
+    await flush(echo)
+    blocked.fail(new Error('Channel is closed'))
+    const rewound = stage(echo, [1])
+    await flush(echo)
+
+    expect<number>(still).toBeGreaterThan(behind)
+    expect<number>(rewound).toBe(0)
+    expect<number[]>(stuck.written()).toEqual([])
+  })
+
+  test('copies a buffer lent during a read once it outlives the read', async (): Promise<void> => {
+    const stuck = new FakeTransport(0)
+    const buffer = createBuffer(stuck)
+    const source = ByteBuf.wrap(new Uint8Array(8192).fill(1))
+
+    buffer.reading(true)
+    buffer.write(source)
+    buffer.flush()
+    buffer.reading(false)
+    source.array.fill(2)
+    stuck.budget = Number.POSITIVE_INFINITY
+    buffer.drain()
+    await Bun.sleep(0)
+
+    expect<number>(stuck.written().length).toBe(8192)
+    expect<boolean>(
+      stuck.written().every((byte: number): boolean => byte === 1),
+    ).toBe(true)
+  })
+
+  test('sends slices of a read that follow on straight from its bytes', (): void => {
+    const sources: Uint8Array[] = []
+    const transport = new RangeTransport()
+    transport.writeRange = (
+      bytes: Uint8Array,
+      offset: number,
+      length: number,
+    ): number => {
+      sources.push(bytes)
+      return transport.write(bytes.subarray(offset, offset + length))
+    }
+    const buffer = createBuffer(transport)
+    const read = ByteBuf.wrap(Uint8Array.of(1, 2, 3, 4, 5, 6))
+
+    buffer.reading(true)
+    buffer.write(read.slice(0, 2))
+    buffer.write(read.slice(2, 4))
+    buffer.flush()
+    buffer.reading(false)
+
+    expect<number[]>(transport.written()).toEqual([1, 2, 3, 4, 5, 6])
+    expect<number>(transport.writes).toBe(1)
+    expect<Uint8Array | undefined>(sources[0]).toBe(read.array)
+  })
+})

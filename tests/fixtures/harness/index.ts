@@ -35,7 +35,7 @@ export class Harness {
   public readonly logger: MemoryLogger
 
   /**
-   * Resolves once activation has gone through the pipeline
+   * Already settled, activation runs straight away
    */
   public readonly ready: Promise<void>
 
@@ -61,7 +61,8 @@ export class Harness {
       )
     })
     this.channel.pipeline.addLast<Recorder>('end', this.recorder)
-    this.ready = this.channel.activate()
+    this.channel.activate()
+    this.ready = Promise.resolve()
   }
 
   /**
@@ -79,14 +80,12 @@ export class Harness {
    * Pushes each chunk through as if it came off the socket
    * @param chunks fed one at a time, in order
    */
-  public async feed(...chunks: Chunk[]): Promise<this> {
-    await this.ready
-
+  public feed(...chunks: Chunk[]): Promise<this> {
     for (const chunk of chunks) {
-      await this.channel.handleData(Harness.bytesOf(chunk))
+      this.channel.receiveBytes(Harness.bytesOf(chunk))
     }
 
-    return this
+    return Promise.resolve(this)
   }
 
   /**

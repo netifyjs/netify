@@ -1,15 +1,14 @@
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
 import { SocketTransport } from '../../channel/transport/index.ts'
-import { ConsoleLogger, type Logger } from '../../logger/index.ts'
 import type { Socket, SocketHandler } from 'bun'
 
 /**
  * Your hook for adding handlers to each new channel, may be async
  */
-export type Initializer = (channel: Channel) => void | Promise<void>
+export type Initializer = (channel: Channel) => void
 
 /**
- * What we stash on socket.data, undefined until open fires
+ * Kept on socket.data, or undefined before open
  */
 export type SocketData = Channel | undefined
 
@@ -50,7 +49,7 @@ export type DispatcherEvents = {
   opened(channel: Channel): void
 
   /**
-   * Fires if we never got as far as an active channel
+   * Fires for a channel that never became active
    * @param error connect error, close reason or setup failure
    */
   failed(error: Error): void
@@ -69,7 +68,7 @@ export type DispatcherEvents = {
 }
 
 /**
- * Glue between Bun's socket callbacks and our channels
+ * Glue between Bun's socket callbacks and channels
  * @class
  */
 export class Dispatcher {
@@ -89,15 +88,10 @@ export class Dispatcher {
   private readonly events: DispatcherEvents
 
   /**
-   * Used when an initializer throws, defaults to the console
-   */
-  private readonly logger: Logger
-
-  /**
    * One per bootstrap call, shared by every socket it opens
    * @param initializer adds handlers to each new channel
    * @param options socket and channel settings
-   * @param events told when a channel opens or fails to
+   * @param events hears about channels opening or failing
    */
   public constructor(
     initializer: Initializer,
@@ -107,7 +101,6 @@ export class Dispatcher {
     this.initializer = initializer
     this.options = options
     this.events = events
-    this.logger = options.logger ?? new ConsoleLogger()
   }
 
   /**
@@ -129,19 +122,19 @@ export class Dispatcher {
        * Incoming bytes go to the channel's pipeline
        */
       data: (socket: Socket<SocketData>, bytes: Uint8Array): void => {
-        void socket.data?.handleData(bytes)
+        socket.data?.receiveBytes(bytes)
       },
       /**
        * Socket has room again, so the channel can write what it held back
        */
       drain: (socket: Socket<SocketData>): void => {
-        socket.data?.handleDrain()
+        socket.data?.drained()
       },
       /**
        * Socket errors end up in exceptionCaught
        */
       error: (socket: Socket<SocketData>, error: Error): void => {
-        void socket.data?.handleError(error)
+        socket.data?.failed(error)
       },
       /**
        * Never connected at all
@@ -165,8 +158,8 @@ export class Dispatcher {
           return
         }
 
-        if (error !== undefined) void channel.handleError(error)
-        void channel.handleClose()
+        if (error !== undefined) channel.failed(error)
+        channel.ended()
       },
     }
   }
@@ -193,19 +186,8 @@ export class Dispatcher {
       this.events.release?.(address)
     })
 
-    void channel.activate(this.initializer).then(
-      (): void => {
-        if (channel.isActive) this.events.opened(channel)
-        else this.events.failed(new Error('Connection was closed'))
-      },
-      (error: unknown): void => {
-        this.logger.warn(
-          { err: error, channel: channel.id },
-          'Channel setup failed',
-        )
-        void channel.close()
-        this.events.failed(new Error('Channel setup failed', { cause: error }))
-      },
-    )
+    channel.activate(this.initializer)
+    if (channel.isActive) this.events.opened(channel)
+    else this.events.failed(new Error('Channel setup failed'))
   }
 }

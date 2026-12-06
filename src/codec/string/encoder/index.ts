@@ -8,6 +8,16 @@ import { MessageToByteEncoder } from '../../encoder/index.ts'
  */
 export class StringEncoder extends MessageToByteEncoder<string> {
   /**
+   * Longest string written in place, in UTF-16 units
+   */
+  public static readonly inPlace: number = 4096
+
+  /**
+   * Shared UTF-8 encoder
+   */
+  private static readonly utf8: TextEncoder = new TextEncoder()
+
+  /**
    * Only strings are ours to encode
    * @param message the outbound message
    */
@@ -22,5 +32,29 @@ export class StringEncoder extends MessageToByteEncoder<string> {
    */
   protected encode(context: HandlerContext, message: string): ByteBuf {
     return ByteBuf.fromString(message)
+  }
+
+  /**
+   * Most bytes a short string can take, or -1 for a long one
+   * @param message text to send
+   */
+  protected override measure(message: string): number {
+    return message.length > StringEncoder.inPlace ? -1 : message.length * 3
+  }
+
+  /**
+   * UTF-8 encodes it straight into the slab
+   * @param message text to send
+   * @param target where it goes
+   * @param offset where it starts
+   */
+  protected override encodeInto(
+    message: string,
+    target: Uint8Array,
+    offset: number,
+  ): number {
+    const room = target.subarray(offset, offset + message.length * 3)
+
+    return StringEncoder.utf8.encodeInto(message, room).written
   }
 }

@@ -48,9 +48,9 @@ export type ReconnectEvents = {
   onDisconnect?(channel: Channel): void
 
   /**
-   * Good for logging, fires just before we start waiting
+   * Fires just before the wait, good for logging
    * @param attempt counts from 1 and resets after a good connect
-   * @param delay how long we'll wait, in ms
+   * @param delay wait in ms
    * @param error why the last try failed
    */
   onRetry?(attempt: number, delay: number, error: unknown): void
@@ -81,13 +81,13 @@ type Backoff = {
   readonly jitter: number
 
   /**
-   * Infinity if we never give up
+   * Infinity to keep trying for ever
    */
   readonly maxAttempts: number
 }
 
 /**
- * Keeps a client connection alive, reconnecting with backoff when it drops
+ * Keeps a client connection alive, reconnecting with backoff after drops
  * @class
  */
 export class ReconnectingClient {
@@ -97,12 +97,12 @@ export class ReconnectingClient {
   private static readonly settledAfter: number = 1000
 
   /**
-   * Already set up with handlers, we only call connect on it
+   * Set up with handlers already, used for connect
    */
   private readonly bootstrap: Bootstrap
 
   /**
-   * Target we keep reconnecting to
+   * Where it reconnects to
    */
   private readonly address: ConnectOptions
 
@@ -117,12 +117,12 @@ export class ReconnectingClient {
   private readonly events: ReconnectEvents
 
   /**
-   * Promises from waitForChannel that we still owe a channel
+   * waitForChannel callers still owed a channel
    */
   private readonly waiters: PromiseWithResolvers<Channel>[]
 
   /**
-   * Live channel, null while we're between connections
+   * Live channel, or null between connections
    */
   private current: Channel | null
 
@@ -137,7 +137,7 @@ export class ReconnectingClient {
   private attempts: number
 
   /**
-   * True from start until stop or giving up
+   * Whether it's between start and stop or giving up
    */
   private running: boolean
 
@@ -147,7 +147,7 @@ export class ReconnectingClient {
   private run: number
 
   /**
-   * Throws a RangeError on bad backoff settings but doesn't connect until start
+   * Checks the backoff settings, connecting waits for start
    * @param bootstrap a configured client bootstrap
    * @param address where to connect
    * @param options backoff timing
@@ -205,7 +205,7 @@ export class ReconnectingClient {
   }
 
   /**
-   * False before start, after stop, or once we've given up
+   * Whether it's started, not stopped and still trying
    */
   public get isRunning(): boolean {
     return this.running
@@ -255,7 +255,7 @@ export class ReconnectingClient {
   }
 
   /**
-   * One connect try, closing the result if stop was called while we waited
+   * One connect try, closing the result if stop came in meanwhile
    */
   private async attempt(): Promise<void> {
     this.timer = null

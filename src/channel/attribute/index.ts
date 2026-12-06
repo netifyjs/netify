@@ -9,13 +9,13 @@ export class AttributeKey<T> {
   public readonly name: string
 
   /**
-   * Never set at runtime, only here so T sticks to the key
+   * Type marker for T, never set at runtime
    */
   declare protected readonly type: T
 
   /**
    * Make one per piece of state and share it as a constant
-   * @param name label to help when debugging
+   * @param name label for debugging
    */
   public constructor(name: string) {
     this.name = name

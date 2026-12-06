@@ -1,5 +1,5 @@
 /**
- * Thrown when inbound bytes can't be turned into a message
+ * Thrown for inbound bytes that can't be turned into a message
  * @class
  */
 export class DecoderError extends Error {
@@ -16,7 +16,7 @@ export class DecoderError extends Error {
 }
 
 /**
- * Thrown when an outbound message can't be encoded
+ * Thrown for an outbound message that can't be encoded
  * @class
  */
 export class EncoderError extends Error {

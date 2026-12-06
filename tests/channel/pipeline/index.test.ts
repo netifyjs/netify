@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 
-import { ByteBuf } from '../../../src/buffer/index.ts'
 import {
   Channel,
   SimpleInboundHandler,
@@ -19,7 +18,6 @@ import {
 } from '../../fixtures/handlers/index.ts'
 import { MemoryLogger } from '../../fixtures/logger/index.ts'
 import { Recorder } from '../../fixtures/recorder/index.ts'
-import { caught } from '../../fixtures/rejection/index.ts'
 import { FakeTransport } from '../../fixtures/transport/index.ts'
 
 /**
@@ -70,7 +68,7 @@ class StringCatcher extends SimpleInboundHandler<string> {
 }
 
 describe('Pipeline', (): void => {
-  test('adds, replaces and removes handlers', async (): Promise<void> => {
+  test('adds, replaces and removes handlers', (): void => {
     const events: string[] = []
     const channel = createChannel()
     const first = new Recorder('b', events)
@@ -83,10 +81,10 @@ describe('Pipeline', (): void => {
       .addAfter<Recorder>('d', 'e', new Recorder('e'))
     const old = channel.pipeline.context('b')
     const replacement = new Recorder('x', events)
-    const replaced = channel.pipeline.replace<Recorder>('b', 'x', replacement)
+    const replaced = channel.pipeline.replace('b', 'x', replacement)
     const names = channel.pipeline.names()
-    await old?.fireChannelRead('late')
-    channel.pipeline.remove<ChannelHandler>('x')
+    old?.fireChannelRead('late')
+    channel.pipeline.remove('x')
 
     expect<string[]>(names).toEqual(['a', 'x', 'c', 'd', 'e'])
     expect<ChannelHandler>(replaced).toBe(first)
@@ -98,12 +96,13 @@ describe('Pipeline', (): void => {
       'x:removed',
     ])
     expect<unknown[]>(replacement.messages).toEqual(['late'])
+    expect<ChannelHandler | null>(channel.pipeline.get('x')).toBeNull()
     expect<() => void>((): void => {
       channel.pipeline.addLast<Recorder>('a', new Recorder('a'))
     }).toThrow('Handler name is taken')
   })
 
-  test('passes inbound events from head to tail', async (): Promise<void> => {
+  test('passes inbound events from head to tail', (): void => {
     const events: string[] = []
     const channel = createChannel()
     const end = new Recorder('b', events)
@@ -113,9 +112,9 @@ describe('Pipeline', (): void => {
       .addLast<UpperHandler>('upper', new UpperHandler())
       .addLast<Recorder>('b', end)
 
-    await channel.activate()
-    await channel.pipeline.fireUserEventTriggered('ping')
-    await channel.handleData(new TextEncoder().encode('hello'))
+    channel.activate()
+    channel.pipeline.fireUserEventTriggered('ping')
+    channel.receiveBytes(new TextEncoder().encode('hello'))
 
     expect<string[]>(events).toEqual([
       'a:added',
@@ -142,93 +141,83 @@ describe('Pipeline', (): void => {
       .addLast<EchoHandler>('echo', new EchoHandler())
       .addLast<PrefixHandler>('inner', new PrefixHandler('!'))
 
-    await channel.handleData(new TextEncoder().encode('ping'))
-    await channel.writeAndFlush('hi')
+    channel.receiveBytes(new TextEncoder().encode('ping'))
+    channel.writeAndFlush('hi')
+    await channel.flushed()
 
     expect<string>(transport.text()).toBe('<ping<!hi')
   })
 
-  test('routes read errors, reports failed writes and closes a reset connection', async (): Promise<void> => {
-    const logger = new MemoryLogger()
-    const unhandled = createChannel(new FakeTransport(), logger)
-    unhandled.pipeline
-      .addLast<FaultyHandler>('faulty', new FaultyHandler())
-      .addLast<OutboundHandler>('broken', {
-        /**
-         * Throws before anything goes out
-         */
-        write: (): Promise<void> => {
-          throw new Error('Write failed')
-        },
-      })
+  test('routes read and write errors and closes a reset connection', async (): Promise<void> => {
     const errors: unknown[] = []
-
     for (const faulty of [new FaultyHandler(), new AsyncFaultyHandler()]) {
       const recorder = new Recorder('end')
       const channel = createChannel()
       channel.pipeline
         .addLast<ChannelHandler>('faulty', faulty)
         .addLast<Recorder>('end', recorder)
-      await channel.pipeline.fireChannelRead('message')
+      channel.pipeline.fireChannelRead('message')
       await Bun.sleep(0)
       errors.push(...recorder.errors)
     }
 
-    await unhandled.pipeline.fireChannelRead('message')
-    const write = await caught(unhandled.write(ByteBuf.allocate()))
+    const stalled = new FakeTransport(0)
+    const writer = createChannel(stalled)
+    const end = new Recorder('end')
+    writer.pipeline
+      .addLast<OutboundHandler>('broken', {
+        /**
+         * Throws on text and lets bytes through
+         * @param context where the write goes next
+         * @param message what's being sent
+         */
+        write: (context: HandlerContext, message: unknown): void => {
+          if (message === 'boom') throw new Error('Write failed')
+          context.write(message)
+        },
+      })
+      .addLast<Recorder>('end', end)
+    writer.activate()
 
-    expect<string>(write.message).toBe('Write failed')
+    let sent = false
+    writer.writeAndFlush(Uint8Array.of(1, 2))
+    const flushed = writer.flushed().then((): void => {
+      sent = true
+    })
+    await Bun.sleep(0)
+    const early = sent
+    stalled.budget = 2
+    writer.drained()
+    await flushed
+    writer.write('boom')
+    writer.writeAndFlush('text')
+
     expect<unknown[]>(errors).toEqual([
       new Error('Read failed'),
       new Error('Async read failed'),
     ])
+    expect<boolean[]>([early, sent]).toEqual([false, true])
+    expect<unknown[]>(end.errors).toEqual([
+      new Error('Write failed'),
+      new TypeError('Message type is not supported'),
+    ])
+
+    const logger = new MemoryLogger()
     const line = new FakeTransport()
     const dropped = createChannel(line, logger)
-    const before = line.ended
-    await dropped.pipeline.fireExceptionCaught(
+    dropped.pipeline.fireExceptionCaught(new Error('Lost'))
+    dropped.pipeline.fireExceptionCaught(
       Object.assign(new Error('Read failed'), { code: 'ECONNRESET' }),
     )
+    await dropped.closed
 
-    expect<boolean[]>([before, line.ended]).toEqual([false, true])
+    expect<boolean>(line.ended).toBe(true)
     expect<string[]>(
       logger.entries.map((entry): string => `${entry.level}:${entry.message}`),
     ).toEqual(['warn:Error was not handled', 'debug:Connection was reset'])
-
-    const stalled = new FakeTransport(0)
-    const writer = createChannel(stalled)
-    const end = new Recorder('end')
-    let sent = false
-    writer.pipeline
-      .addLast<OutboundHandler>('watcher', {
-        /**
-         * Notes the moment the bytes are really out
-         * @param context where the write goes next
-         * @param message what's being sent
-         */
-        write: (context: HandlerContext, message: unknown): Promise<void> =>
-          context.write(message).then((): void => {
-            sent = true
-          }),
-      })
-      .addLast<Recorder>('end', end)
-    await writer.activate()
-
-    writer.writeAndFlushSync(Uint8Array.of(1, 2))
-    await Bun.sleep(0)
-    const early = sent
-    stalled.budget = 2
-    writer.handleDrain()
-    await Bun.sleep(0)
-    writer.writeAndFlushSync('text')
-    await Bun.sleep(0)
-
-    expect<boolean[]>([early, sent]).toEqual([false, true])
-    expect<unknown[]>(end.errors).toEqual([
-      new TypeError('Message type is not supported'),
-    ])
   })
 
-  test('hands typed messages to a simple handler', async (): Promise<void> => {
+  test('hands typed messages to a simple handler', (): void => {
     const channel = createChannel()
     const catcher = new StringCatcher()
     const recorder = new Recorder('end')
@@ -242,14 +231,14 @@ describe('Pipeline', (): void => {
         channelRead: (): number => 1,
       } as unknown as ChannelHandler)
 
-    await channel.pipeline.fireChannelRead('hello')
-    await channel.pipeline.fireChannelRead(42)
+    channel.pipeline.fireChannelRead('hello')
+    channel.pipeline.fireChannelRead(42)
 
     expect<string[]>(catcher.caught).toEqual(['hello'])
     expect<unknown[]>(recorder.messages).toEqual([42])
     expect<unknown[]>(recorder.errors).toEqual([])
-    expect<StringCatcher | null>(channel.pipeline.find(StringCatcher)).toBe(
-      catcher,
-    )
+    expect<StringCatcher | null>(
+      channel.pipeline.find<StringCatcher>(StringCatcher),
+    ).toBe(catcher)
   })
 })

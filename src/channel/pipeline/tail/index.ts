@@ -3,17 +3,12 @@ import type { Logger } from '../../../logger/index.ts'
 import type { HandlerContext } from '../../context/index.ts'
 
 /**
- * Last stop for inbound events that nobody else dealt with
+ * The app end of every pipeline, where unhandled things end up
  * @class
  */
 export class TailHandler implements InboundHandler {
   /**
-   * Where unhandled errors and dropped messages get logged
-   */
-  private readonly logger: Logger
-
-  /**
-   * System error codes of a connection the other end dropped
+   * Error codes that mean the peer went away
    */
   private static readonly resets: ReadonlySet<string> = new Set<string>([
     'ECONNRESET',
@@ -21,16 +16,20 @@ export class TailHandler implements InboundHandler {
   ])
 
   /**
-   * Usually given the pipeline's own logger
-   * @param logger where leftovers get reported
+   * Where it logs
+   */
+  private readonly logger: Logger
+
+  /**
+   * @param logger where it logs
    */
   public constructor(logger: Logger) {
     this.logger = logger
   }
 
   /**
-   * Drops the message with a debug line
-   * @param context used for the channel id in the log
+   * Notes a message nobody read
+   * @param context the tail's slot
    */
   public channelRead(context: HandlerContext): void {
     this.logger.debug(
@@ -40,33 +39,30 @@ export class TailHandler implements InboundHandler {
   }
 
   /**
-   * Whether an error is the other end dropping the connection
+   * Logs an error nobody handled and drops a reset connection
+   * @param context the tail's slot
    * @param error whatever was thrown
    */
-  private static reset(error: unknown): boolean {
-    if (!(error instanceof Error) || !('code' in error)) return false
-
-    return typeof error.code === 'string' && TailHandler.resets.has(error.code)
-  }
-
-  /**
-   * Closes a reset connection and warns about any other unhandled error
-   * @param context used for the channel and its id in the log
-   * @param error whatever was thrown
-   */
-  public exceptionCaught(
-    context: HandlerContext,
-    error: unknown,
-  ): void | Promise<void> {
+  public exceptionCaught(context: HandlerContext, error: unknown): void {
     if (TailHandler.reset(error)) {
       this.logger.debug({ channel: context.channel.id }, 'Connection was reset')
-
-      return context.close()
+      void context.channel.abort()
+      return
     }
 
     this.logger.warn(
       { err: error, channel: context.channel.id },
       'Error was not handled',
     )
+  }
+
+  /**
+   * Whether an error means the peer went away
+   * @param error whatever was thrown
+   */
+  private static reset(error: unknown): boolean {
+    if (!(error instanceof Error) || !('code' in error)) return false
+
+    return typeof error.code === 'string' && TailHandler.resets.has(error.code)
   }
 }

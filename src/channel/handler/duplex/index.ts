@@ -1,8 +1,8 @@
 import type { HandlerContext } from '../../context/index.ts'
-import type { InboundHandler, OutboundHandler } from '../index.ts'
+import type { InboundHandler, OutboundHandler, Outcome } from '../index.ts'
 
 /**
- * Base for handlers that see both directions, passes everything on until you override it
+ * Base for handlers that see both directions and pass everything on by default
  * @class
  */
 export class DuplexHandlerAdapter<I = unknown, O = unknown>
@@ -12,16 +12,16 @@ export class DuplexHandlerAdapter<I = unknown, O = unknown>
    * Passes activation on
    * @param context where to pass it
    */
-  public channelActive(context: HandlerContext): void | Promise<void> {
-    return context.fireChannelActive()
+  public channelActive(context: HandlerContext): Outcome {
+    context.fireChannelActive()
   }
 
   /**
    * Passes deactivation on
    * @param context where to pass it
    */
-  public channelInactive(context: HandlerContext): void | Promise<void> {
-    return context.fireChannelInactive()
+  public channelInactive(context: HandlerContext): Outcome {
+    context.fireChannelInactive()
   }
 
   /**
@@ -29,29 +29,24 @@ export class DuplexHandlerAdapter<I = unknown, O = unknown>
    * @param context where to pass it
    * @param message whatever came in
    */
-  public channelRead(
-    context: HandlerContext,
-    message: I,
-  ): void | Promise<void> {
-    return context.fireChannelRead(message)
+  public channelRead(context: HandlerContext, message: I): Outcome {
+    context.fireChannelRead(message)
   }
 
   /**
    * Passes the end of a read batch on
    * @param context where to pass it
    */
-  public channelReadComplete(context: HandlerContext): void | Promise<void> {
-    return context.fireChannelReadComplete()
+  public channelReadComplete(context: HandlerContext): Outcome {
+    context.fireChannelReadComplete()
   }
 
   /**
    * Passes the writability change on
    * @param context where to pass it
    */
-  public channelWritabilityChanged(
-    context: HandlerContext,
-  ): void | Promise<void> {
-    return context.fireChannelWritabilityChanged()
+  public channelWritabilityChanged(context: HandlerContext): Outcome {
+    context.fireChannelWritabilityChanged()
   }
 
   /**
@@ -59,11 +54,8 @@ export class DuplexHandlerAdapter<I = unknown, O = unknown>
    * @param context where to pass it
    * @param event your own event object
    */
-  public userEventTriggered(
-    context: HandlerContext,
-    event: unknown,
-  ): void | Promise<void> {
-    return context.fireUserEventTriggered(event)
+  public userEventTriggered(context: HandlerContext, event: unknown): Outcome {
+    context.fireUserEventTriggered(event)
   }
 
   /**
@@ -71,35 +63,32 @@ export class DuplexHandlerAdapter<I = unknown, O = unknown>
    * @param context where to pass it
    * @param error whatever was thrown
    */
-  public exceptionCaught(
-    context: HandlerContext,
-    error: unknown,
-  ): void | Promise<void> {
-    return context.fireExceptionCaught(error)
+  public exceptionCaught(context: HandlerContext, error: unknown): Outcome {
+    context.fireExceptionCaught(error)
   }
 
   /**
-   * Passes the write on untouched
+   * Passes the message on untouched
    * @param context where to pass it
-   * @param message what's being sent
+   * @param message what was written
    */
-  public write(context: HandlerContext, message: O): Promise<void> {
-    return context.write(message)
+  public write(context: HandlerContext, message: O): void {
+    context.write(message)
   }
 
   /**
    * Passes the flush on
    * @param context where to pass it
    */
-  public flush(context: HandlerContext): Promise<void> {
-    return context.flush()
+  public flush(context: HandlerContext): void {
+    context.flush()
   }
 
   /**
    * Passes the close on
    * @param context where to pass it
    */
-  public close(context: HandlerContext): Promise<void> {
-    return context.close()
+  public close(context: HandlerContext): void {
+    void context.close()
   }
 }

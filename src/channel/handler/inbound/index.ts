@@ -1,8 +1,8 @@
 import type { HandlerContext } from '../../context/index.ts'
-import type { InboundHandler } from '../index.ts'
+import type { InboundHandler, Outcome } from '../index.ts'
 
 /**
- * Base for inbound handlers, passes everything on until you override it
+ * Base for inbound handlers that pass everything on by default
  * @class
  */
 export class InboundHandlerAdapter<I = unknown> implements InboundHandler<I> {
@@ -10,16 +10,16 @@ export class InboundHandlerAdapter<I = unknown> implements InboundHandler<I> {
    * Passes activation on
    * @param context where to pass it
    */
-  public channelActive(context: HandlerContext): void | Promise<void> {
-    return context.fireChannelActive()
+  public channelActive(context: HandlerContext): Outcome {
+    context.fireChannelActive()
   }
 
   /**
    * Passes deactivation on
    * @param context where to pass it
    */
-  public channelInactive(context: HandlerContext): void | Promise<void> {
-    return context.fireChannelInactive()
+  public channelInactive(context: HandlerContext): Outcome {
+    context.fireChannelInactive()
   }
 
   /**
@@ -27,29 +27,24 @@ export class InboundHandlerAdapter<I = unknown> implements InboundHandler<I> {
    * @param context where to pass it
    * @param message whatever came in
    */
-  public channelRead(
-    context: HandlerContext,
-    message: I,
-  ): void | Promise<void> {
-    return context.fireChannelRead(message)
+  public channelRead(context: HandlerContext, message: I): Outcome {
+    context.fireChannelRead(message)
   }
 
   /**
    * Passes the end of a read batch on
    * @param context where to pass it
    */
-  public channelReadComplete(context: HandlerContext): void | Promise<void> {
-    return context.fireChannelReadComplete()
+  public channelReadComplete(context: HandlerContext): Outcome {
+    context.fireChannelReadComplete()
   }
 
   /**
    * Passes the writability change on
    * @param context where to pass it
    */
-  public channelWritabilityChanged(
-    context: HandlerContext,
-  ): void | Promise<void> {
-    return context.fireChannelWritabilityChanged()
+  public channelWritabilityChanged(context: HandlerContext): Outcome {
+    context.fireChannelWritabilityChanged()
   }
 
   /**
@@ -57,11 +52,8 @@ export class InboundHandlerAdapter<I = unknown> implements InboundHandler<I> {
    * @param context where to pass it
    * @param event your own event object
    */
-  public userEventTriggered(
-    context: HandlerContext,
-    event: unknown,
-  ): void | Promise<void> {
-    return context.fireUserEventTriggered(event)
+  public userEventTriggered(context: HandlerContext, event: unknown): Outcome {
+    context.fireUserEventTriggered(event)
   }
 
   /**
@@ -69,10 +61,7 @@ export class InboundHandlerAdapter<I = unknown> implements InboundHandler<I> {
    * @param context where to pass it
    * @param error whatever was thrown
    */
-  public exceptionCaught(
-    context: HandlerContext,
-    error: unknown,
-  ): void | Promise<void> {
-    return context.fireExceptionCaught(error)
+  public exceptionCaught(context: HandlerContext, error: unknown): Outcome {
+    context.fireExceptionCaught(error)
   }
 }

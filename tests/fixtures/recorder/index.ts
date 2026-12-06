@@ -61,18 +61,18 @@ export class Recorder extends InboundHandlerAdapter {
    * Notes the channel coming up
    * @param context where to pass it on
    */
-  public override channelActive(context: HandlerContext): Promise<void> {
+  public override channelActive(context: HandlerContext): void {
     this.events.push(`${this.label}:active`)
-    return context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Notes the channel going down
    * @param context next in line
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.events.push(`${this.label}:inactive`)
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -80,35 +80,30 @@ export class Recorder extends InboundHandlerAdapter {
    * @param context used to forward
    * @param message whatever arrived
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     this.events.push(`${this.label}:read`)
     this.messages.push(message instanceof ByteBuf ? message.retain() : message)
-    return context.fireChannelRead(message)
+    context.fireChannelRead(message)
   }
 
   /**
    * Notes a read batch finishing
    * @param context where to pass it on
    */
-  public override channelReadComplete(context: HandlerContext): Promise<void> {
+  public override channelReadComplete(context: HandlerContext): void {
     this.events.push(`${this.label}:complete`)
-    return context.fireChannelReadComplete()
+    context.fireChannelReadComplete()
   }
 
   /**
    * Notes whether the channel can take writes now
    * @param context used to check writability and forward
    */
-  public override channelWritabilityChanged(
-    context: HandlerContext,
-  ): Promise<void> {
+  public override channelWritabilityChanged(context: HandlerContext): void {
     this.events.push(
       `${this.label}:${context.channel.isWritable ? 'writable' : 'unwritable'}`,
     )
-    return context.fireChannelWritabilityChanged()
+    context.fireChannelWritabilityChanged()
   }
 
   /**
@@ -119,9 +114,9 @@ export class Recorder extends InboundHandlerAdapter {
   public override userEventTriggered(
     context: HandlerContext,
     event: unknown,
-  ): Promise<void> {
+  ): void {
     this.events.push(`${this.label}:event`)
-    return context.fireUserEventTriggered(event)
+    context.fireUserEventTriggered(event)
   }
 
   /**

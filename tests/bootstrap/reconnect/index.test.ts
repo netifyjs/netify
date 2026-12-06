@@ -4,8 +4,9 @@ import {
   Bootstrap,
   ReconnectingClient,
   ServerBootstrap,
+  type ServerChannel,
 } from '../../../src/bootstrap/index.ts'
-import type { Channel, ServerChannel } from '../../../src/channel/index.ts'
+import type { Channel } from '../../../src/channel/index.ts'
 import { MemoryLogger } from '../../fixtures/logger/index.ts'
 import { caught } from '../../fixtures/rejection/index.ts'
 
@@ -61,7 +62,7 @@ afterEach(async (): Promise<void> => {
 })
 
 describe('ReconnectingClient', (): void => {
-  test('reconnects until stopped and drops a stale connect after a restart', async (): Promise<void> => {
+  test('reconnects after a drop and ignores a stale connect after a restart', async (): Promise<void> => {
     const server = await listen()
     const events: string[] = []
     const client = new ReconnectingClient(
@@ -108,7 +109,9 @@ describe('ReconnectingClient', (): void => {
     const restarting = new ReconnectingClient(
       new Bootstrap()
         .options({ logger: new MemoryLogger() })
-        .handler((): Promise<void> => Bun.sleep(30)),
+        .handler((): void => {
+          return
+        }),
       { hostname, port: other.port },
       {},
       {
@@ -123,9 +126,9 @@ describe('ReconnectingClient', (): void => {
     )
     clients.push(restarting)
 
-    void caught(restarting.start())
-    await Bun.sleep(5)
+    const stale = caught(restarting.start())
     await restarting.stop()
+    await stale
     const current = await restarting.start()
     await Bun.sleep(100)
 

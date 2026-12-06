@@ -32,7 +32,7 @@ class Greeter extends InboundHandlerAdapter {
     }
 
     Atomics.add(counter, 0, 1)
-    await context.writeAndFlush(
+    context.writeAndFlush(
       ByteBuf.fromString(
         `thread ${String(Cluster.workerId)} near ${String(neighbour)}\n`,
       ),

@@ -3,23 +3,21 @@ import type {
   DuplexHandler,
   InboundEvent,
   OutboundEvent,
+  Outcome,
 } from '../handler/index.ts'
 import { DuplexHandlerAdapter } from '../handler/duplex/index.ts'
 import { InboundHandlerAdapter } from '../handler/inbound/index.ts'
 import { OutboundHandlerAdapter } from '../handler/outbound/index.ts'
 import type { Pipeline } from '../pipeline/index.ts'
-import type { WriteTracker } from '../pipeline/tracker/index.ts'
-import { ByteBuf } from '../../buffer/index.ts'
-import { adopt, pending, protect, resolved } from '../resolved/index.ts'
 import type { Channel } from '../index.ts'
 
 /**
- * One link in the pipeline's chain, what handlers use to pass things along
+ * A handler's place in a pipeline, and how it passes things along
  * @class
  */
 export class HandlerContext {
   /**
-   * One bit per callback, so a lookup is a single AND
+   * One bit per event a handler can override
    */
   private static readonly bits: Readonly<
     Record<InboundEvent | OutboundEvent, number>
@@ -34,80 +32,93 @@ export class HandlerContext {
     write: 128,
     flush: 256,
     close: 512,
-    writeSync: 1024,
   }
 
   /**
-   * The base classes' pass-through methods, which never need calling
+   * Methods the adapters provide, which only pass things on
    */
   private static readonly defaults: ReadonlySet<unknown> =
     HandlerContext.collectDefaults()
 
   /**
-   * Unique within the pipeline, used for lookups and removal
+   * Masks already worked out, by prototype
+   */
+  private static readonly masks: WeakMap<object, number> = new WeakMap<
+    object,
+    number
+  >()
+
+  /**
+   * Every event name, for spotting callbacks set on the instance
+   */
+  private static readonly events: readonly string[] = Object.keys(
+    HandlerContext.bits,
+  )
+
+  /**
+   * Name it was added under
    */
   public readonly name: string
 
   /**
-   * Pipeline this link belongs to
+   * Pipeline it sits in
    */
   public readonly pipeline: Pipeline
 
   /**
-   * Neighbour towards the head, null for the head itself
+   * Context nearer the socket, or null at the head
    */
   public previous: HandlerContext | null
 
   /**
-   * Neighbour towards the tail, null for the tail itself
+   * Context nearer the app, or null at the tail
    */
   public next: HandlerContext | null
 
   /**
-   * Same handler typed as duplex so we can probe for any callback
+   * The handler itself
    */
   private readonly target: DuplexHandler
 
   /**
-   * Which callbacks this handler really implements, defaults left out
+   * Events the handler overrides
    */
   private readonly mask: number
 
   /**
-   * Whether the handler has writeSync
+   * Hands a rejected promise from the handler to exceptionCaught
    */
-  private readonly takesSync: boolean
+  private readonly rejected: (error: unknown) => void
 
   /**
-   * Pipeline version the cached lookups belong to
+   * Pipeline version the cached targets belong to
    */
   private cachedAt: number
 
   /**
-   * Next context that reads, cached
+   * Next context that reads, or null
    */
   private reader: HandlerContext | null
 
   /**
-   * Next context that wants read complete, cached
+   * Next context that wants the end of a read, or null
    */
   private completer: HandlerContext | null
 
   /**
-   * Next context that writes, cached
+   * Previous context that writes, or null
    */
   private writer: HandlerContext | null
 
   /**
-   * Next context that flushes, cached
+   * Previous context that flushes, or null
    */
   private flusher: HandlerContext | null
 
   /**
-   * Pipeline does the linking, this only stores the pieces
-   * @param pipeline owner of this link
-   * @param name label for the handler
-   * @param handler the thing doing the work
+   * @param pipeline pipeline it sits in
+   * @param name name it was added under
+   * @param handler the handler itself
    */
   public constructor(
     pipeline: Pipeline,
@@ -120,7 +131,9 @@ export class HandlerContext {
     this.next = null
     this.target = handler
     this.mask = HandlerContext.maskOf(handler)
-    this.takesSync = (this.mask & HandlerContext.bits.writeSync) !== 0
+    this.rejected = (error: unknown): void => {
+      this.fail(error)
+    }
     this.cachedAt = -1
     this.reader = null
     this.completer = null
@@ -129,22 +142,131 @@ export class HandlerContext {
   }
 
   /**
-   * Masks by prototype, so each handler class is worked out once
+   * The handler in this slot
    */
-  private static readonly masks: WeakMap<object, number> = new WeakMap<
-    object,
-    number
-  >()
+  public get handler(): ChannelHandler {
+    return this.target
+  }
 
   /**
-   * Every callback name the mask covers
+   * The channel the pipeline belongs to
    */
-  private static readonly events: readonly string[] = Object.keys(
-    HandlerContext.bits,
-  )
+  public get channel(): Channel {
+    return this.pipeline.channel
+  }
 
   /**
-   * Gathers the pass-through methods from the base classes
+   * Whether the next write lands straight in the channel's outbound bytes
+   */
+  public get writesToSocket(): boolean {
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+
+    return this.writer?.previous === null
+  }
+
+  /**
+   * Tells the next handler the connection is up
+   */
+  public fireChannelActive(): void {
+    this.find('channelActive')?.invoke('channelActive', undefined)
+  }
+
+  /**
+   * Tells the next handler the connection is gone
+   */
+  public fireChannelInactive(): void {
+    this.find('channelInactive')?.invoke('channelInactive', undefined)
+  }
+
+  /**
+   * Hands a message to the next handler that reads
+   * @param message whatever came in or was decoded
+   */
+  public fireChannelRead(message: unknown): void {
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+
+    this.reader?.read(message)
+  }
+
+  /**
+   * Tells the next handler a read batch ended
+   */
+  public fireChannelReadComplete(): void {
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+
+    this.completer?.invoke('channelReadComplete', undefined)
+  }
+
+  /**
+   * Tells the next handler the channel crossed a water mark
+   */
+  public fireChannelWritabilityChanged(): void {
+    this.find('channelWritabilityChanged')?.invoke(
+      'channelWritabilityChanged',
+      undefined,
+    )
+  }
+
+  /**
+   * Hands your own event to the next handler
+   * @param event anything
+   */
+  public fireUserEventTriggered(event: unknown): void {
+    this.find('userEventTriggered')?.invoke('userEventTriggered', event)
+  }
+
+  /**
+   * Hands an error to the next handler
+   * @param error whatever was thrown
+   */
+  public fireExceptionCaught(error: unknown): void {
+    this.find('exceptionCaught')?.notify(error)
+  }
+
+  /**
+   * Hands a message to the previous handler that writes
+   * @param message what to send
+   */
+  public write(message: unknown): void {
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+
+    this.writer?.send(message)
+  }
+
+  /**
+   * Asks the previous handlers to flush
+   */
+  public flush(): void {
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+
+    this.flusher?.push()
+  }
+
+  /**
+   * Writes a message and flushes
+   * @param message what to send
+   */
+  public writeAndFlush(message: unknown): void {
+    this.write(message)
+    this.flush()
+  }
+
+  /**
+   * Starts closing through the previous handlers and settles once the channel is closed
+   */
+  public close(): Promise<void> {
+    let context = this.previous
+    const bit = HandlerContext.bits.close
+    while (context !== null && (context.mask & bit) === 0) {
+      context = context.previous
+    }
+
+    context?.shut()
+    return this.channel.closed
+  }
+
+  /**
+   * Adapter methods, which only pass events on
    */
   private static collectDefaults(): ReadonlySet<unknown> {
     const prototypes: readonly object[] = [
@@ -152,8 +274,8 @@ export class HandlerContext {
       OutboundHandlerAdapter.prototype,
       DuplexHandlerAdapter.prototype,
     ]
-
     const defaults = new Set<unknown>()
+
     for (const prototype of prototypes) {
       for (const event of Object.keys(HandlerContext.bits)) {
         defaults.add(Reflect.get(prototype, event) as unknown)
@@ -164,8 +286,8 @@ export class HandlerContext {
   }
 
   /**
-   * Works out which callbacks a handler overrides
-   * @param handler the handler being added
+   * Events a handler overrides, shared by handlers of one class
+   * @param handler the handler
    */
   private static maskOf(handler: DuplexHandler): number {
     const prototype: unknown = Object.getPrototypeOf(handler)
@@ -174,6 +296,7 @@ export class HandlerContext {
       prototype !== null &&
       prototype !== Object.prototype &&
       !HandlerContext.hasOwnCallbacks(handler)
+
     if (shared) {
       const cached = HandlerContext.masks.get(prototype)
       if (cached !== undefined) return cached
@@ -185,8 +308,8 @@ export class HandlerContext {
   }
 
   /**
-   * Whether a handler carries callbacks as its own properties, which rules out caching
-   * @param handler the handler being added
+   * Whether callbacks were set on the instance itself
+   * @param handler the handler
    */
   private static hasOwnCallbacks(handler: DuplexHandler): boolean {
     for (const event of HandlerContext.events) {
@@ -197,8 +320,8 @@ export class HandlerContext {
   }
 
   /**
-   * Builds the mask by looking up each callback
-   * @param handler the handler being added
+   * Works out the mask from the handler's methods
+   * @param handler the handler
    */
   private static computeMask(handler: DuplexHandler): number {
     let mask = 0
@@ -214,210 +337,24 @@ export class HandlerContext {
   }
 
   /**
-   * Whatever was added to the pipeline under this name
-   */
-  public get handler(): ChannelHandler {
-    return this.target
-  }
-
-  /**
-   * Shortcut for pipeline.channel
-   */
-  public get channel(): Channel {
-    return this.pipeline.channel
-  }
-
-  /**
-   * Tells the next inbound handler the connection is up
-   */
-  public fireChannelActive(): Promise<void> {
-    return this.dispatch('channelActive', undefined)
-  }
-
-  /**
-   * Tells the next inbound handler the connection has gone
-   */
-  public fireChannelInactive(): Promise<void> {
-    return this.dispatch('channelInactive', undefined)
-  }
-
-  /**
-   * Hands a message to the next handler that reads
-   * @param message whatever you want the next handler to see
-   */
-  public fireChannelRead(message: unknown): Promise<void> {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-    const target = this.reader
-
-    return target === null ? resolved : target.invokeRead(message)
-  }
-
-  /**
-   * Lets later handlers know this batch of reads is done
-   */
-  public fireChannelReadComplete(): Promise<void> {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-    const target = this.completer
-
-    return target === null
-      ? resolved
-      : target.invoke('channelReadComplete', undefined)
-  }
-
-  /**
-   * Forwards a writability flip to the next handler that cares
-   */
-  public fireChannelWritabilityChanged(): Promise<void> {
-    return this.dispatch('channelWritabilityChanged', undefined)
-  }
-
-  /**
-   * Sends your own event down the pipeline, like an idle notice
-   * @param event anything later handlers know how to recognise
-   */
-  public fireUserEventTriggered(event: unknown): Promise<void> {
-    return this.dispatch('userEventTriggered', event)
-  }
-
-  /**
-   * Hands an error to the next handler with exceptionCaught
-   * @param error whatever went wrong
-   */
-  public fireExceptionCaught(error: unknown): Promise<void> {
-    const target = this.findInbound('exceptionCaught')
-
-    return target === null ? resolved : target.notify(error)
-  }
-
-  /**
-   * Passes a message to the next outbound handler, rejects if none takes it
-   * @param message what to send
-   */
-  public write(message: unknown): Promise<void> {
-    if (message instanceof ByteBuf) message.detach()
-    const pipeline = this.pipeline
-    pipeline.tracker.forwarded(this)
-    if (this.cachedAt !== pipeline.version) this.refresh()
-    const target = this.writer
-    if (target === null) {
-      return protect(Promise.reject(new Error('Write is not handled')))
-    }
-
-    if (!pipeline.syncing) return protect(target.send(message))
-
-    pipeline.syncing = false
-    const result = target.send(message)
-    pipeline.syncing = true
-    return protect(result)
-  }
-
-  /**
-   * Asks the outbound handlers ahead of us to push queued writes out
-   */
-  public flush(): Promise<void> {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-    const target = this.flusher
-
-    return protect(target === null ? resolved : target.pushFlush())
-  }
-
-  /**
-   * Whether the next write lands on the socket with no outbound handler in between
-   */
-  public get writesToSocket(): boolean {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-    const target = this.writer
-
-    return target !== null && target.previous === null
-  }
-
-  /**
-   * Writes without waiting
-   * @param message whatever the next outbound handler expects
-   */
-  public writeSync(message: unknown): void {
-    const pipeline = this.pipeline
-    pipeline.tracker.forwarded(this)
-    if (this.cachedAt !== pipeline.version) this.refresh()
-    const target = this.writer
-    if (target === null) return
-    if (target.takesSync && target.takeSync(message)) return
-    if (message instanceof ByteBuf) message.detach()
-
-    const previous = pipeline.syncing
-    pipeline.syncing = true
-    const result =
-      target.previous === null
-        ? target.sendAtHead(message)
-        : target.sendTracked(pipeline.tracker, message)
-    pipeline.syncing = previous
-    if (result !== resolved) pipeline.watch(result)
-  }
-
-  /**
-   * writeSync plus a flush, for when you don't care how it went
-   * @param message what to send
-   */
-  public writeAndFlushSync(message: unknown): void {
-    this.writeSync(message)
-    void this.flush()
-  }
-
-  /**
-   * The promise follows the write, the flush isn't awaited
-   * @param message what to send
-   */
-  public writeAndFlush(message: unknown): Promise<void> {
-    const promise = this.write(message)
-
-    void this.flush()
-    return promise
-  }
-
-  /**
-   * Sends a close request towards the head from this point
-   */
-  public close(): Promise<void> {
-    const target = this.findOutbound('close')
-
-    const promise =
-      target === null
-        ? Promise.reject(new Error('Close is not handled'))
-        : target.shut()
-    void promise.catch((): undefined => undefined)
-    return promise
-  }
-
-  /**
-   * Skips handlers that don't implement the event, resolves if nobody does
-   * @param event which callback to look for
-   * @param argument message or event payload, undefined for the rest
-   */
-  private dispatch(event: InboundEvent, argument: unknown): Promise<void> {
-    const target = this.findInbound(event)
-
-    return target === null ? resolved : target.invoke(event, argument)
-  }
-
-  /**
-   * Looks up the hot neighbours again after the links changed
+   * Looks up the next readers and previous writers again
    */
   private refresh(): void {
-    this.reader = this.findInbound('channelRead')
-    this.completer = this.findInbound('channelReadComplete')
-    this.writer = this.findOutbound('write')
-    this.flusher = this.findOutbound('flush')
+    this.reader = this.find('channelRead')
+    this.completer = this.find('channelReadComplete')
+    this.writer = this.behind('write')
+    this.flusher = this.behind('flush')
     this.cachedAt = this.pipeline.version
   }
 
   /**
-   * Walks towards the tail, null if we fall off the end
-   * @param event callback the handler must have
+   * Next context that overrides an inbound event, or null
+   * @param event the event
    */
-  private findInbound(event: InboundEvent): HandlerContext | null {
+  private find(event: InboundEvent): HandlerContext | null {
     let context = this.next
-
     const bit = HandlerContext.bits[event]
+
     while (context !== null && (context.mask & bit) === 0) {
       context = context.next
     }
@@ -426,13 +363,13 @@ export class HandlerContext {
   }
 
   /**
-   * Walks towards the head, null if we fall off the end
-   * @param event callback the handler must have
+   * Previous context that overrides an outbound event, or null
+   * @param event the event
    */
-  private findOutbound(event: OutboundEvent): HandlerContext | null {
+  private behind(event: OutboundEvent): HandlerContext | null {
     let context = this.previous
-
     const bit = HandlerContext.bits[event]
+
     while (context !== null && (context.mask & bit) === 0) {
       context = context.previous
     }
@@ -441,47 +378,44 @@ export class HandlerContext {
   }
 
   /**
-   * Runs our handler's callback, turning throws and rejections into exceptionCaught
-   * @param event which callback to run
-   * @param argument message or event payload, if any
+   * Runs the handler's channelRead
+   * @param message whatever came in
    */
-  private invoke(event: InboundEvent, argument: unknown): Promise<void> {
-    let result: void | Promise<void>
+  private read(message: unknown): void {
+    let outcome: Outcome
     try {
-      result = this.call(event, argument)
+      outcome = this.target.channelRead?.(this, message)
     } catch (error) {
-      return this.fail(error)
+      this.fail(error)
+      return
     }
 
-    const waiting = pending(result)
-    if (waiting === null) return resolved
-    return waiting.catch((error: unknown): Promise<void> => this.fail(error))
+    if (outcome instanceof Promise) outcome.then(undefined, this.rejected)
   }
 
   /**
-   * invoke for channelRead alone, the one callback that runs per message
-   * @param message what came in
+   * Runs one of the handler's inbound methods
+   * @param event which one
+   * @param argument the event object, if it takes one
    */
-  private invokeRead(message: unknown): Promise<void> {
-    let result: void | Promise<void>
+  private invoke(event: InboundEvent, argument: unknown): void {
+    let outcome: Outcome
     try {
-      result = this.target.channelRead?.(this, message)
+      outcome = this.call(event, argument)
     } catch (error) {
-      return this.fail(error)
+      this.fail(error)
+      return
     }
 
-    if (result === undefined || result === resolved) return resolved
-
-    const waiting = result instanceof Promise ? result : adopt(result)
-    return waiting.catch((error: unknown): Promise<void> => this.fail(error))
+    if (outcome instanceof Promise) outcome.then(undefined, this.rejected)
   }
 
   /**
-   * Plain switch so each callback gets the right arguments
-   * @param event which callback to run
-   * @param argument ignored by the callbacks that take none
+   * Calls the method for an event
+   * @param event which one
+   * @param argument the event object, if it takes one
    */
-  private call(event: InboundEvent, argument: unknown): void | Promise<void> {
+  private call(event: InboundEvent, argument: unknown): Outcome {
     const handler = this.target
 
     switch (event) {
@@ -503,126 +437,77 @@ export class HandlerContext {
   }
 
   /**
-   * Our own exceptionCaught gets first go, otherwise it moves down the line
-   * @param error what our handler threw
+   * Hands an error from this handler to its own exceptionCaught, or the next one
+   * @param error whatever was thrown
    */
-  private fail(error: unknown): Promise<void> {
-    if (this.target.exceptionCaught === undefined) {
-      return this.fireExceptionCaught(error)
+  private fail(error: unknown): void {
+    if ((this.mask & HandlerContext.bits.exceptionCaught) === 0) {
+      this.fireExceptionCaught(error)
+      return
     }
 
-    return this.notify(error)
+    this.notify(error)
   }
 
   /**
-   * Runs exceptionCaught, and only logs if that throws too, to avoid loops
-   * @param error passed to the handler
+   * Runs the handler's exceptionCaught
+   * @param error whatever was thrown
    */
-  private notify(error: unknown): Promise<void> {
-    let result: void | Promise<void>
+  private notify(error: unknown): void {
+    let outcome: Outcome
     try {
-      result = this.target.exceptionCaught?.(this, error)
+      outcome = this.target.exceptionCaught?.(this, error)
     } catch (failure) {
       this.report(failure)
-      return resolved
+      return
     }
 
-    const waiting = pending(result)
-    if (waiting === null) return resolved
-    return waiting.catch((failure: unknown): void => {
+    if (!(outcome instanceof Promise)) return
+
+    outcome.then(undefined, (failure: unknown): void => {
       this.report(failure)
     })
   }
 
   /**
-   * Dead end for errors raised inside exceptionCaught
-   * @param failure what the error handler threw
+   * Logs an error handler that failed itself
+   * @param failure what it threw
    */
   private report(failure: unknown): void {
     this.pipeline.logger.warn({ err: failure }, 'Error handler failed')
   }
 
   /**
-   * Runs our write and tells the tracker, so flushes wait for it to forward
+   * Runs the handler's write
    * @param message what to send
    */
-  private send(message: unknown): Promise<void> {
-    if (this.previous === null) return this.sendAtHead(message)
-
-    return this.sendTracked(this.pipeline.tracker, message)
-  }
-
-  /**
-   * Runs our write between the tracker's begin and returned
-   * @param tracker the pipeline's tracker
-   * @param message what to send
-   */
-  private sendTracked(tracker: WriteTracker, message: unknown): Promise<void> {
-    const pass = tracker.begin(this)
-
-    let result: Promise<void>
+  private send(message: unknown): void {
     try {
-      result = this.target.write?.(this, message) ?? resolved
+      this.target.write?.(this, message)
     } catch (error) {
-      result = Promise.reject(
-        error instanceof Error
-          ? error
-          : new Error('Write failed', { cause: error }),
-      )
-    }
-
-    tracker.returned(pass, result)
-    return result
-  }
-
-  /**
-   * Offers our handler the write on the spot, reporting a throw to exceptionCaught
-   * @param message what to send
-   */
-  private takeSync(message: unknown): boolean {
-    try {
-      return this.target.writeSync?.(this, message) === true
-    } catch (error) {
-      void this.fireExceptionCaught(error)
-      return true
+      this.fail(error)
     }
   }
 
   /**
-   * Head has nowhere to forward to, so tracking is skipped
-   * @param message what to send
+   * Runs the handler's flush
    */
-  private sendAtHead(message: unknown): Promise<void> {
+  private push(): void {
     try {
-      return this.target.write?.(this, message) ?? resolved
+      this.target.flush?.(this)
     } catch (error) {
-      return Promise.reject(
-        error instanceof Error
-          ? error
-          : new Error('Write failed', { cause: error }),
-      )
+      this.fail(error)
     }
   }
 
   /**
-   * Runs our flush, turning a throw into a rejection
+   * Runs the handler's close
    */
-  private pushFlush(): Promise<void> {
+  private shut(): void {
     try {
-      return this.target.flush?.(this) ?? resolved
+      this.target.close?.(this)
     } catch (error) {
-      return Promise.reject(
-        error instanceof Error
-          ? error
-          : new Error('Flush failed', { cause: error }),
-      )
+      this.fail(error)
     }
-  }
-
-  /**
-   * Runs our close, async so a throw comes back as a rejection
-   */
-  private async shut(): Promise<void> {
-    await this.target.close?.(this)
   }
 }

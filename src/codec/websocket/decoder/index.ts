@@ -85,14 +85,14 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   })
 
   /**
-   * Opcodes we accept, anything else is a protocol error
+   * Opcodes it takes
    */
   private static readonly opcodes: Set<number> = new Set<number>(
     Object.values(WebSocketOpcode),
   )
 
   /**
-   * Masked frames are refused when this is off, unmasked ones when it's on
+   * Whether frames must be masked, refusing the other kind
    */
   private readonly expectMaskedFrames: boolean
 
@@ -380,7 +380,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   }
 
   /**
-   * Reads the 16 or 64 bit length when there is one, closing with 1009 if it's too big
+   * Reads any 16 or 64 bit length, closing with 1009 if it's too big
    * @param input buffer to peek into
    * @param index where the extended length starts
    * @param shortLength 126 or 127 means read further

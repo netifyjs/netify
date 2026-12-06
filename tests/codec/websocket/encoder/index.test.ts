@@ -9,6 +9,7 @@ import {
   WebSocketFrameDecoder,
   WebSocketFrameEncoder,
 } from '../../../../src/codec/websocket/index.ts'
+import type { HandlerContext } from '../../../../src/channel/index.ts'
 import { Harness } from '../../../fixtures/harness/index.ts'
 
 describe('WebSocketFrameEncoder', (): void => {
@@ -23,16 +24,15 @@ describe('WebSocketFrameEncoder', (): void => {
       }),
     )
 
-    await harness.channel.writeAndFlush(new TextWebSocketFrame('hi'))
-    await harness.channel.writeAndFlush(
-      new BinaryWebSocketFrame(new Uint8Array(200)),
-    )
-    await harness.channel.writeAndFlush(
+    harness.channel.writeAndFlush(new TextWebSocketFrame('hi'))
+    harness.channel.writeAndFlush(new BinaryWebSocketFrame(new Uint8Array(200)))
+    harness.channel.writeAndFlush(
       new BinaryWebSocketFrame(new Uint8Array(70000), false),
     )
-    await harness.channel.writeAndFlush(
+    harness.channel.writeAndFlush(
       new CloseWebSocketFrame(WebSocketCloseStatus.GOING_AWAY.code, 'bye'),
     )
+    await harness.channel.flushed()
 
     await decoder.feed(Uint8Array.from(harness.transport.written()))
 
@@ -51,10 +51,8 @@ describe('WebSocketFrameEncoder', (): void => {
     expect<number[]>(sizes).toEqual([2, 200, 70000, 5])
   })
 
-  test('stages sync writes like awaited ones and masks them', async (): Promise<void> => {
-    const awaited = new Harness(
-      new WebSocketFrameEncoder({ maskPayload: false }),
-    )
+  test('writes in place like the plain path and masks frames', async (): Promise<void> => {
+    const plain = new Harness(new WebSocketFrameEncoder({ maskPayload: false }))
     const staged = new Harness(
       new WebSocketFrameEncoder({ maskPayload: false }),
     )
@@ -70,18 +68,31 @@ describe('WebSocketFrameEncoder', (): void => {
       new BinaryWebSocketFrame(new Uint8Array(200).fill(7)),
       new BinaryWebSocketFrame(new Uint8Array(70000)),
     ]
-    await Promise.all([awaited.ready, staged.ready, client.ready])
-
-    for (const frame of frames()) await awaited.channel.writeAndFlush(frame)
-    for (const frame of frames()) staged.channel.writeSync(frame)
-    for (const frame of frames()) client.channel.writeSync(frame)
-    await staged.channel.flush()
-    await client.channel.flush()
+    plain.channel.pipeline.addFirst('between', {
+      /**
+       * Sits next to the socket so the encoder can't write in place
+       * @param context where the write carries on
+       * @param message passed on untouched
+       */
+      write: (context: HandlerContext, message: unknown): void => {
+        context.write(message)
+      },
+    })
+    for (const frame of frames()) plain.channel.writeAndFlush(frame)
+    for (const frame of frames()) staged.channel.write(frame)
+    for (const frame of frames()) client.channel.write(frame)
+    staged.channel.flush()
+    client.channel.flush()
+    await Promise.all([
+      plain.channel.flushed(),
+      staged.channel.flushed(),
+      client.channel.flushed(),
+    ])
     await server.feed(Uint8Array.from(client.transport.written()))
 
     expect<boolean>(
       Buffer.from(staged.transport.written()).equals(
-        Buffer.from(awaited.transport.written()),
+        Buffer.from(plain.transport.written()),
       ),
     ).toBe(true)
     expect<number[]>(

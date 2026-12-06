@@ -43,7 +43,7 @@ import {
 
 class Echo extends InboundHandlerAdapter<string> {
   public override channelRead(context: HandlerContext, line: string): void {
-    context.writeAndFlushSync(`${line}\n`)
+    context.writeAndFlush(`${line}\n`)
   }
 }
 
@@ -77,7 +77,7 @@ const client = await new Bootstrap()
   })
   .connect({ hostname: '127.0.0.1', port: 7000 })
 
-await client.writeAndFlush('hello\n')
+client.writeAndFlush('hello\n')
 ```
 
 ## Benchmarks

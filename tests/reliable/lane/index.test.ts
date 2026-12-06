@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Lane } from '../../../src/reliable/index.ts'
+import { Lane, type Outgoing } from '../../../src/reliable/index.ts'
 
 describe('Lane', (): void => {
   test('caps what an unordered lane holds for unfinished messages', (): void => {
@@ -63,15 +63,23 @@ describe('Lane', (): void => {
       0,
       ids.map((id: number): Uint8Array => Uint8Array.of(id)),
     )
-    const flight = [...sender.queue]
-    for (const message of flight) sender.launch(message)
+    const flight: Outgoing[] = []
+    for (let next = sender.peek(); next !== undefined; next = sender.peek()) {
+      sender.launch(next)
+      sender.dequeue()
+      flight.push(next)
+    }
+
+    const waiting = sender.waiting
     const far = [sender.flying(0)?.id, sender.flying(99)?.id, sender.flights]
     for (const message of flight.toReversed()) sender.acknowledge(message)
 
     expect<number[]>(inOrder).toEqual(ids)
     expect<number[]>(once).toEqual(ids.toReversed())
     expect<(number | undefined)[]>(far).toEqual([0, 99, 100])
+    expect<number>(waiting).toBe(0)
     expect<number>(sender.flights).toBe(0)
+    expect<number>(sender.queuedBytes).toBe(0)
     expect<number>(sender.flightStart).toBe(sender.flightEnd)
   })
 })

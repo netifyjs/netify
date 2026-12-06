@@ -1,7 +1,6 @@
 import type { HeadersInit, Server } from 'bun'
 
 import type { Logger } from '../../logger/index.ts'
-import type { WebSocketChannel } from '../channel/index.ts'
 import type { WebSocketState } from '../transport/index.ts'
 
 /**
@@ -58,6 +57,11 @@ export type UpgradeGateOptions = {
   readonly maxConnections: number
 
   /**
+   * Open connections allowed from one IP
+   */
+  readonly maxConnectionsPerAddress: number
+
+  /**
    * Upgrade hook, or null
    */
   readonly upgrade: UpgradeHandler | null
@@ -66,11 +70,6 @@ export type UpgradeGateOptions = {
    * Hears about a hook that threw
    */
   readonly logger: Logger
-
-  /**
-   * Every open channel
-   */
-  readonly children: ReadonlySet<WebSocketChannel>
 }
 
 /**
@@ -84,17 +83,34 @@ export class UpgradeGate {
   private readonly options: UpgradeGateOptions
 
   /**
-   * Requests waiting on the hook
+   * Connections let in and not yet gone, hook waits included
    */
-  private pending: number
+  private open: number
 
   /**
-   * Starts with nothing pending
-   * @param options path, limit, hook and logger
+   * Connections let in from each IP
+   */
+  private readonly perAddress: Map<string, number>
+
+  /**
+   * Starts with nobody let in
+   * @param options path, limits, hook and logger
    */
   public constructor(options: UpgradeGateOptions) {
     this.options = options
-    this.pending = 0
+    this.open = 0
+    this.perAddress = new Map<string, number>()
+  }
+
+  /**
+   * Frees the slot a connection held
+   * @param address the peer's IP, as the gate counted it
+   */
+  public release(address: string): void {
+    this.open -= 1
+    const left = (this.perAddress.get(address) ?? 1) - 1
+    if (left <= 0) this.perAddress.delete(address)
+    else this.perAddress.set(address, left)
   }
 
   /**
@@ -106,22 +122,31 @@ export class UpgradeGate {
     request: Request,
     server: Server<WebSocketState>,
   ): Response | undefined | Promise<Response | undefined> {
-    const { path, maxConnections, upgrade, children } = this.options
+    const { path, maxConnections, maxConnectionsPerAddress, upgrade } =
+      this.options
 
     const url = new URL(request.url)
     if (path !== null && url.pathname !== path) {
       return new Response(null, { status: 404 })
     }
 
-    if (children.size + this.pending >= maxConnections) {
+    const address = server.requestIP(request)?.address ?? ''
+    if (this.open >= maxConnections) {
       return new Response(null, { status: 503 })
     }
 
-    if (upgrade === null) {
-      return UpgradeGate.accept(request, server, url, null, null)
+    const fromAddress = this.perAddress.get(address) ?? 0
+    if (fromAddress >= maxConnectionsPerAddress) {
+      return new Response(null, { status: 429 })
     }
 
-    return this.decide(request, server, url, upgrade)
+    this.open += 1
+    this.perAddress.set(address, fromAddress + 1)
+    if (upgrade === null) {
+      return this.accept(request, server, url, address, null, null)
+    }
+
+    return this.decide(request, server, url, address, upgrade)
   }
 
   /**
@@ -129,34 +154,35 @@ export class UpgradeGate {
    * @param request incoming request
    * @param server server to upgrade on
    * @param url the parsed request URL
+   * @param address the peer's IP
    * @param upgrade hook to ask
    */
   private async decide(
     request: Request,
     server: Server<WebSocketState>,
     url: URL,
+    address: string,
     upgrade: UpgradeHandler,
   ): Promise<Response | undefined> {
-    this.pending += 1
-
     let verdict: UpgradeVerdict
     try {
       verdict = await upgrade(request)
     } catch (error) {
+      this.release(address)
       this.options.logger.warn({ err: error }, 'Upgrade hook failed')
       return new Response(null, { status: 500 })
-    } finally {
-      this.pending -= 1
     }
 
     if (!verdict.accept) {
+      this.release(address)
       return new Response(null, { status: verdict.status ?? 403 })
     }
 
-    return UpgradeGate.accept(
+    return this.accept(
       request,
       server,
       url,
+      address,
       verdict.data ?? null,
       verdict.headers ?? null,
     )
@@ -167,13 +193,15 @@ export class UpgradeGate {
    * @param request incoming request
    * @param server server to upgrade on
    * @param url the parsed request URL
+   * @param address the peer's IP
    * @param data whatever the hook attached, or null
    * @param headers extra response headers, or null
    */
-  private static accept(
+  private accept(
     request: Request,
     server: Server<WebSocketState>,
     url: URL,
+    address: string,
     data: unknown,
     headers: HeadersInit | null,
   ): Response | undefined {
@@ -187,10 +215,14 @@ export class UpgradeGate {
         headers: request.headers,
         subprotocol: UpgradeGate.subprotocolOf(request, headers),
         data,
+        address,
       },
       ...(headers === null ? {} : { headers }),
     })
-    return upgraded ? undefined : new Response(null, { status: 400 })
+    if (upgraded) return undefined
+
+    this.release(address)
+    return new Response(null, { status: 400 })
   }
 
   /**

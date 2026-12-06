@@ -6,11 +6,6 @@ import type { Transport } from '../../../src/channel/index.ts'
  */
 export class FakeTransport implements Transport {
   /**
-   * Always false, it pretends to be a stream
-   */
-  public readonly datagram: boolean
-
-  /**
    * Pretend peer address
    */
   public readonly remoteAddress: string
@@ -50,7 +45,6 @@ export class FakeTransport implements Transport {
    * @param budget bytes to take before acting full
    */
   public constructor(budget = Number.POSITIVE_INFINITY) {
-    this.datagram = false
     this.remoteAddress = '127.0.0.1'
     this.remotePort = 9000
     this.budget = budget
@@ -83,9 +77,10 @@ export class FakeTransport implements Transport {
   /**
    * Stops reading and bumps the pause count
    */
-  public pause(): void {
+  public pause(): boolean {
     this.paused = true
     this.pauses += 1
+    return true
   }
 
   /**
