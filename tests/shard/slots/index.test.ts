@@ -291,7 +291,13 @@ describe('ShardSlots', (): void => {
 
     const twice = await until(
       nodes,
-      (): boolean => census(nodes)[1] === SlotTable.size,
+      (): boolean =>
+        census(nodes)[1] === SlotTable.size &&
+        nodes.every(
+          (node: Node): boolean =>
+            node.slots.ownerOf('lobby') !== null &&
+            node.slots.ownerOf('lobby') === nodes[0]?.slots.ownerOf('lobby'),
+        ),
     )
     const owner = nodes[0]?.slots.ownerOf('lobby')
 
