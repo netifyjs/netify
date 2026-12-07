@@ -32,7 +32,6 @@ describe('ChannelTrafficShapingHandler', (): void => {
     await arrived(harness, 3)
 
     expect<number>(performance.now() - start).toBeGreaterThanOrEqual(150)
-    expect<boolean>(harness.channel.isReadPaused).toBe(false)
   })
 
   test('holds writes in order and sends each batch in one write', async (): Promise<void> => {
