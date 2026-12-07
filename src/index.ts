@@ -213,16 +213,43 @@ export type {
   ClusterStats,
   ReloadOrder,
 } from './cluster/index.ts'
-export { Gateway, ShardLink, ShardMap } from './shard/index.ts'
+export {
+  DiscoveryAdapter,
+  DnsDiscovery,
+  FileDiscovery,
+  Gateway,
+  RedisDiscovery,
+  ShardLink,
+  ShardStoppedError,
+  ShardMap,
+  ShardSlots,
+  SlotBalancer,
+  SlotTable,
+} from './shard/index.ts'
 export type {
+  Discovery,
+  DnsDiscoveryOptions,
+  FileDiscoveryOptions,
   GatewayStats,
-  ShardLinkOptions,
+  ListedShard,
+  RedisDiscoveryOptions,
   ShardBytesListener,
+  ShardFence,
+  ShardLinkOptions,
   ShardLinkStats,
   ShardListener,
   ShardMapOptions,
+  ShardMember,
+  ShardMembership,
   ShardPeer,
   ShardResponder,
+  ShardSelf,
+  ShardSlotsOptions,
+  ShardSlotsStats,
+  SlotBalancerOptions,
+  SlotLoad,
+  SlotMover,
+  SlotShift,
 } from './shard/index.ts'
 export { WorkerGroup, WorkerPool, WorkerService } from './worker/index.ts'
 export type {

@@ -10,10 +10,10 @@ describe('LinkCipher', (): void => {
     const handshake = new LinkHandshake('forest')
     const dialled = LinkHandshake.nonce()
     const answered = LinkHandshake.nonce()
-    const sender = handshake.cipher(dialled, answered)
-    const receiver = handshake.cipher(dialled, answered)
-    const late = handshake.cipher(dialled, answered)
-    const stranger = new LinkHandshake('desert').cipher(dialled, answered)
+    const sender = handshake.cipher(5, dialled, answered)
+    const receiver = handshake.cipher(5, dialled, answered)
+    const late = handshake.cipher(5, dialled, answered)
+    const stranger = new LinkHandshake('desert').cipher(5, dialled, answered)
     const text = new TextEncoder().encode('ana')
 
     const first = sender.seal(text)
@@ -48,11 +48,11 @@ describe('LinkCipher', (): void => {
             frames.push(Uint8Array.from(pending.subarray(4, 4 + size)))
             pending = pending.subarray(4 + size)
             const hello = frames.length === 1 ? frames[0] : undefined
-            const dialled =
+            const greeting =
               hello === undefined ? null : LinkHandshake.readHello(hello)
-            if (dialled === null) continue
+            if (greeting === null) continue
 
-            const reply = handshake.challenge(dialled, answered)
+            const reply = handshake.challenge(greeting, answered)
             const head = Buffer.alloc(4)
             head.writeUInt32BE(reply.length)
             socket.write(Buffer.concat([head, reply]))
@@ -75,11 +75,13 @@ describe('LinkCipher', (): void => {
     }
 
     const [hello, , sealed] = frames
-    const dialled = LinkHandshake.readHello(hello ?? new Uint8Array())
+    const greeting = LinkHandshake.readHello(hello ?? new Uint8Array())
     const opened =
-      dialled === null || sealed === undefined
+      greeting === null || sealed === undefined
         ? null
-        : handshake.cipher(dialled, answered).open(sealed)
+        : handshake
+            .cipher(greeting.version, greeting.dialled, answered)
+            .open(sealed)
 
     expect<boolean>(
       Buffer.from(sealed ?? new Uint8Array()).includes('forest gate'),

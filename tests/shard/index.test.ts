@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Cluster } from '../../src/cluster/index.ts'
-import { ShardLink, ShardMap } from '../../src/shard/index.ts'
+import {
+  ShardLink,
+  ShardMap,
+  ShardStoppedError,
+} from '../../src/shard/index.ts'
 import { type LogEntry, MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
 
@@ -110,12 +114,14 @@ describe('ShardLink', (): void => {
     const own = await first.request<number>(0, 'double', 21)
     const missing = await caught(first.request<number>(2, 'add', 1))
     const send = (): void => {
-      first.send(3, 'add', 1)
+      first.send(ShardLink.maxShards, 'add', 1)
     }
 
     expect<number | undefined>(answers[99]).toBe(100)
     expect<number>(own).toBe(42)
     expect<string>(missing.message).toBe('Shard is down')
+    expect<boolean>(missing instanceof ShardStoppedError).toBe(true)
+    expect<boolean>(first.send(3, 'add', 1)).toBe(false)
     expect<() => void>(send).toThrow('Shard is invalid')
     await first.close()
     await second.close()
@@ -498,7 +504,7 @@ describe('ShardLink', (): void => {
   })
 
   test('sends what was queued before it closes', async (): Promise<void> => {
-    const base = 33000 + Math.floor(Math.random() * 1000)
+    const base = 26000 + Math.floor(Math.random() * 1000)
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },

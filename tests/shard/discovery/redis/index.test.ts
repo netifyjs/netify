@@ -1,0 +1,62 @@
+import { afterAll, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { RedisClient } from 'bun'
+
+import { RedisDiscovery, ShardLink } from '../../../../src/shard/index.ts'
+import { MemoryLogger } from '../../../fixtures/logger/index.ts'
+
+const url = Bun.env['REDIS_URL'] ?? ''
+const base = mkdtempSync(join(tmpdir(), 'netify-redis-'))
+const redis = url === '' ? null : new RedisClient(url)
+const cluster = `test-${crypto.randomUUID()}`
+
+afterAll((): void => {
+  redis?.close()
+  rmSync(base, { recursive: true, force: true })
+})
+
+/**
+ * Opens a link that claims the lowest free id
+ * @param client where the cluster is kept
+ * @param name socket file name
+ */
+const open = (client: RedisClient, name: string): Promise<ShardLink> =>
+  ShardLink.open({
+    discovery: new RedisDiscovery({
+      redis: client,
+      cluster,
+      lease: 300,
+      logger: new MemoryLogger(),
+    }),
+    address: { unix: join(base, `${name}.sock`) },
+    secret: 'forest',
+    refresh: 50,
+    logger: new MemoryLogger(),
+  })
+
+describe.skipIf(redis === null)('RedisDiscovery', (): void => {
+  test('hands out free ids, frees them on leave and fences a shard whose id was taken', async (): Promise<void> => {
+    const client = redis ?? new RedisClient()
+    const first = await open(client, 'a')
+    const second = await open(client, 'b')
+    await Bun.sleep(150)
+    const both = [...second.members]
+
+    await second.close()
+    const third = await open(client, 'c')
+    await client.del(`netify:{${cluster}}:shard:${String(third.id)}`)
+    for (let attempt = 0; attempt < 100 && !third.isFenced; attempt++) {
+      await Bun.sleep(10)
+    }
+
+    expect<number[]>([first.id, second.id, third.id]).toEqual([0, 1, 1])
+    expect<number[]>(both).toEqual([0, 1])
+    expect<boolean>(third.isFenced).toBe(true)
+    expect<boolean>(first.isFenced).toBe(false)
+    await first.close()
+    await third.close()
+  })
+})

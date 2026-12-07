@@ -148,6 +148,11 @@ export class Channel {
   private static nextId = 1
 
   /**
+   * Resume that does nothing, for a read that only completes
+   */
+  private static readonly idle: () => void = (): void => undefined
+
+  /**
    * Unique within the process, handy in logs
    */
   public readonly id: number
@@ -535,7 +540,7 @@ export class Channel {
       return
     }
 
-    this.read(message, null)
+    this.read(message, null, true)
   }
 
   /**
@@ -563,11 +568,42 @@ export class Channel {
   }
 
   /**
+   * Hands one message to the pipeline and leaves read complete for completeRead
+   * @param message what arrived
+   * @param size bytes it counts for
+   */
+  protected receivePart(message: unknown, size: number): void {
+    if (this.finished) return
+
+    this.received += size
+    if (this.pauses > 0 || this.reading) {
+      this.hold(message, size)
+      return
+    }
+
+    this.read(message, null, false)
+  }
+
+  /**
+   * Fires read complete for messages receivePart handed over
+   */
+  protected completeRead(): void {
+    if (this.finished || this.reading) return
+
+    this.read(null, Channel.idle, true)
+  }
+
+  /**
    * Runs one read through the pipeline
    * @param message what arrived
    * @param resume carries an earlier read on instead, or null
+   * @param complete whether read complete follows
    */
-  private read(message: unknown, resume: (() => void) | null): void {
+  private read(
+    message: unknown,
+    resume: (() => void) | null,
+    complete: boolean,
+  ): void {
     const outbound = this.outbound
 
     this.reading = true
@@ -576,7 +612,7 @@ export class Channel {
     try {
       if (resume === null) this.pipeline.fireChannelRead(message)
       else resume()
-      if (!this.finished) this.pipeline.fireChannelReadComplete()
+      if (complete && !this.finished) this.pipeline.fireChannelReadComplete()
     } finally {
       outbound.reading(false)
       FlushScheduler.shared.leave()
@@ -617,7 +653,7 @@ export class Channel {
       if (held === undefined) continue
 
       this.backlogBytes -= held.size
-      this.read(held.message, held.resume)
+      this.read(held.message, held.resume, true)
     }
 
     if (this.first < this.backlog.length) return

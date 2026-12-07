@@ -24,7 +24,7 @@ class Greeter extends InboundHandlerAdapter {
    */
   public override async channelActive(context: HandlerContext): Promise<void> {
     const neighbour = await link
-      .request<number>((link.id + 1) % link.count, 'name', null)
+      .request<number>((link.id + 1) % link.members.length, 'name', null)
       .catch((): null => null)
     if (neighbour === null) {
       await context.close()

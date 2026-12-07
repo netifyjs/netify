@@ -206,6 +206,44 @@ describe('DatagramBootstrap', (): void => {
     expect<string[]>(slow.texts()).toEqual(labels)
   })
 
+  test('completes a burst of packets in one read and answers them all', async (): Promise<void> => {
+    let completes = 0
+    const server = await bind({
+      /**
+       * Queues the reply
+       * @param context where it goes
+       * @param message a packet
+       */
+      channelRead: (context: HandlerContext, message: DatagramPacket): void => {
+        context.write(message.reply(message.content))
+      },
+      /**
+       * Sends the replies queued so far
+       * @param context where they go
+       */
+      channelReadComplete: (context: HandlerContext): void => {
+        completes += 1
+        context.flush()
+      },
+    })
+    const client = new PacketCollector()
+    const sender = await bind(client)
+    const labels = Array.from(
+      { length: 20 },
+      (_: unknown, index: number): string => String(index),
+    )
+
+    for (const label of labels) {
+      sender.write(new DatagramPacket(label, server.localAddress))
+    }
+
+    sender.flush()
+    await client.waitFor(labels.length)
+
+    expect<string[]>(client.texts()).toEqual(labels)
+    expect<number>(completes).toBeLessThan(labels.length)
+  })
+
   test('refuses a packet with no recipient or a message it cannot send', async (): Promise<void> => {
     const collector = new PacketCollector()
     const client = await bind(collector)

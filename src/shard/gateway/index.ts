@@ -78,11 +78,6 @@ export class Gateway {
   private readonly channels: Map<Channel, Set<string>>
 
   /**
-   * Every other shard
-   */
-  private readonly others: readonly number[]
-
-  /**
    * Topics each other shard has subscribers on
    */
   private readonly remote: Map<number, Set<string>>
@@ -101,6 +96,16 @@ export class Gateway {
    * Bound for the link's watcher list
    */
   private readonly lost: (shard: number) => void
+
+  /**
+   * Swaps topic lists with a shard that joined
+   */
+  private readonly joined: (shard: number) => void
+
+  /**
+   * Forgets a shard that left
+   */
+  private readonly left: (shard: number) => void
 
   /**
    * Tries the owed shards again, or null
@@ -132,10 +137,6 @@ export class Gateway {
     this.link = link
     this.topics = new Map<string, Set<Channel>>()
     this.channels = new Map<Channel, Set<string>>()
-    this.others = Array.from(
-      { length: link.count },
-      (_: unknown, shard: number): number => shard,
-    ).filter((shard: number): boolean => shard !== link.id)
     this.remote = new Map<number, Set<string>>()
     this.owed = new Set<number>()
     this.targets = []
@@ -143,6 +144,13 @@ export class Gateway {
     this.lost = (shard: number): void => {
       this.remote.delete(shard)
       this.owe(shard)
+    }
+    this.joined = (shard: number): void => {
+      this.sync(shard)
+    }
+    this.left = (shard: number): void => {
+      this.remote.delete(shard)
+      this.owed.delete(shard)
     }
 
     this.closed = false
@@ -169,8 +177,12 @@ export class Gateway {
         return true
       })
       .watch(this.lost)
+      .onJoin(this.joined)
+      .onLeave(this.left)
 
-    for (const shard of this.others) this.sync(shard)
+    for (const shard of link.members) {
+      if (shard !== link.id) this.sync(shard)
+    }
   }
 
   /**
@@ -271,6 +283,8 @@ export class Gateway {
       .off(Gateway.topicsTopic)
       .off(Gateway.changeTopic)
       .unwatch(this.lost)
+      .offJoin(this.joined)
+      .offLeave(this.left)
     this.topics.clear()
     this.channels.clear()
     this.remote.clear()
@@ -286,7 +300,9 @@ export class Gateway {
     const targets = this.targets
     targets.length = 0
 
-    for (const shard of this.others) {
+    for (const shard of this.link.members) {
+      if (shard === this.link.id) continue
+
       const wanted = this.remote.get(shard)
       if (wanted === undefined || wanted.has(topic)) targets.push(shard)
     }
@@ -300,7 +316,7 @@ export class Gateway {
    * @param joined whether it has subscribers now
    */
   private announce(topic: string, joined: boolean): void {
-    if (this.closed || !this.link.isOpen || this.others.length === 0) return
+    if (this.closed || !this.link.isOpen || this.link.members.length < 2) return
 
     this.link.broadcast(Gateway.changeTopic, [topic, joined])
   }
@@ -324,7 +340,7 @@ export class Gateway {
    * @param shard who didn't get the list
    */
   private owe(shard: number): void {
-    if (this.closed || !this.link.isOpen) return
+    if (this.closed || !this.link.isOpen || !this.link.has(shard)) return
 
     this.owed.add(shard)
     if (this.timer !== null) return

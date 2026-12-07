@@ -15,6 +15,16 @@ export class DatagramChannel extends Channel {
   private readonly udpTransport: DatagramTransport
 
   /**
+   * Fires read complete once the socket's burst is over
+   */
+  private readonly burstEnd: () => void
+
+  /**
+   * Whether packets came in and read complete hasn't fired yet
+   */
+  private bursting: boolean
+
+  /**
    * Normally built by DatagramBootstrap rather than by hand
    * @param transport wraps the bound UDP socket
    * @param options same knobs as any other channel
@@ -23,7 +33,25 @@ export class DatagramChannel extends Channel {
     super(transport, { ...options, outbound: DatagramOutbound.of })
 
     this.udpTransport = transport
+    this.bursting = false
+    this.burstEnd = (): void => {
+      this.bursting = false
+      this.completeRead()
+    }
     transport.bind(this)
+  }
+
+  /**
+   * Reads a packet now and fires read complete once for the whole burst
+   * @param message what arrived
+   * @param size bytes it counts for
+   */
+  public override receive(message: unknown, size: number): void {
+    this.receivePart(message, size)
+    if (this.bursting) return
+
+    this.bursting = true
+    setImmediate(this.burstEnd)
   }
 
   /**

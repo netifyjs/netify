@@ -2,13 +2,42 @@ export type { ShardKind, ShardMessage } from './envelope/index.ts'
 export { Gateway } from './gateway/index.ts'
 export type { GatewayStats } from './gateway/index.ts'
 export { ShardLink } from './link/index.ts'
+export { ShardStoppedError } from './link/error/index.ts'
 export type {
   ShardLinkOptions,
   ShardLinkStats,
   ShardBytesListener,
   ShardListener,
-  ShardPeer,
+  ShardFence,
+  ShardMembership,
   ShardResponder,
 } from './link/index.ts'
 export { ShardMap } from './map/index.ts'
 export type { ShardMapOptions } from './map/index.ts'
+export {
+  DiscoveryAdapter,
+  DnsDiscovery,
+  FileDiscovery,
+  RedisDiscovery,
+} from './discovery/index.ts'
+export type {
+  DnsDiscoveryOptions,
+  FileDiscoveryOptions,
+  ListedShard,
+  RedisDiscoveryOptions,
+} from './discovery/index.ts'
+export type {
+  Discovery,
+  ShardMember,
+  ShardPeer,
+  ShardSelf,
+} from './member/index.ts'
+export { ShardSlots, SlotBalancer, SlotTable } from './slots/index.ts'
+export type {
+  ShardSlotsOptions,
+  ShardSlotsStats,
+  SlotBalancerOptions,
+  SlotLoad,
+  SlotMover,
+  SlotShift,
+} from './slots/index.ts'

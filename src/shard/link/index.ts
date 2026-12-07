@@ -18,7 +18,13 @@ import { LengthFieldPrepender } from '../../codec/prepender/index.ts'
 import { ConsoleLogger, type Logger } from '../../logger/index.ts'
 import type { ShardMessage } from '../envelope/index.ts'
 import { LinkCipher } from '../cipher/index.ts'
-import { LinkHandshake } from '../handshake/index.ts'
+import {
+  LinkHandshake,
+  type LinkChallenge,
+  type LinkHello,
+} from '../handshake/index.ts'
+import type { Discovery, ShardMember, ShardPeer } from '../member/index.ts'
+import { ShardStoppedError } from './error/index.ts'
 
 /**
  * Called with a message from another shard
@@ -86,26 +92,30 @@ type BytesRoute = {
 export type ShardWatcher = (shard: number) => void
 
 /**
- * Where a shard listens for other shards, over TCP or a Unix socket
+ * Hears about a shard joining or leaving the cluster
+ * @param shard the one that came or went
  */
-export type ShardPeer =
-  | {
-      /**
-       * Host name or IP
-       */
-      readonly hostname: string
+export type ShardMembership = (shard: number) => void
 
-      /**
-       * Port
-       */
-      readonly port: number
-    }
-  | {
-      /**
-       * Socket path
-       */
-      readonly unix: string
-    }
+/**
+ * Hears that this shard lost its place in the cluster
+ */
+export type ShardFence = () => void
+
+/**
+ * What a finished handshake settled
+ */
+type Agreement = {
+  /**
+   * Link protocol both sides speak
+   */
+  readonly version: number
+
+  /**
+   * Seals frames, or null
+   */
+  readonly cipher: LinkCipher | null
+}
 
 /**
  * Settings for ShardLink
@@ -120,6 +130,26 @@ export type ShardLinkOptions = {
    * Every shard's address by id, Unix sockets for the local cluster by default
    */
   readonly peers?: readonly ShardPeer[]
+
+  /**
+   * Finds shards as they come and go, in place of peers
+   */
+  readonly discovery?: Discovery
+
+  /**
+   * Where other shards reach this one, needed with discovery
+   */
+  readonly address?: ShardPeer
+
+  /**
+   * Where this shard listens, the address by default
+   */
+  readonly bind?: ShardPeer
+
+  /**
+   * Milliseconds between discovery checks, 1000 by default
+   */
+  readonly refresh?: number
 
   /**
    * How long a request waits for its reply in milliseconds, 5000 by default
@@ -332,9 +362,29 @@ type Peer = {
   cipher: LinkCipher | null
 
   /**
+   * Link protocol agreed with this shard, 0 before the handshake
+   */
+  version: number
+
+  /**
    * Gives up on a slow dial, or null
    */
   timer: Timer | null
+}
+
+/**
+ * Messages for a shard discovery hasn't listed yet
+ */
+type Stranger = {
+  /**
+   * What's waiting
+   */
+  readonly messages: ShardMessage[]
+
+  /**
+   * Gives up on them
+   */
+  readonly timer: Timer
 }
 
 /**
@@ -403,9 +453,9 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   private cipher: LinkCipher | null
 
   /**
-   * Dialler's nonce, or null
+   * Dialler's hello, or null
    */
-  private dialled: Uint8Array | null
+  private hello: LinkHello | null
 
   /**
    * Nonce this side answered with, or null
@@ -445,7 +495,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
     this.sealed = sealed
     this.refused = refused
     this.cipher = null
-    this.dialled = null
+    this.hello = null
     this.answered = null
     this.trusted = false
     this.timer = null
@@ -505,33 +555,38 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   private greet(context: HandlerContext, bytes: Uint8Array): void {
     const handshake = this.handshake
 
-    if (this.dialled === null || this.answered === null) {
-      const dialled = LinkHandshake.readHello(bytes)
-      if (dialled === null) {
+    if (this.hello === null || this.answered === null) {
+      const hello = LinkHandshake.readHello(bytes)
+      if (hello === null) {
         this.refuse(context, 'Link version does not match')
         return
       }
 
       if (handshake === null) {
-        context.writeAndFlush(LinkHandshake.welcome())
+        context.writeAndFlush(LinkHandshake.welcome(hello.version))
         this.trusted = true
         this.settle()
         return
       }
 
-      this.dialled = dialled
+      this.hello = hello
       this.answered = LinkHandshake.nonce()
-      context.writeAndFlush(handshake.challenge(dialled, this.answered))
+      context.writeAndFlush(handshake.challenge(hello, this.answered))
       return
     }
 
-    if (handshake?.accepts(bytes, this.dialled, this.answered) !== true) {
+    if (handshake?.accepts(bytes, this.hello, this.answered) !== true) {
       this.refuse(context, 'Secret does not match')
       return
     }
 
     if (this.sealed) {
-      this.cipher = handshake.cipher(this.dialled, this.answered)
+      const hello = this.hello
+      this.cipher = handshake.cipher(
+        hello.version,
+        hello.dialled,
+        this.answered,
+      )
     }
 
     this.trusted = true
@@ -577,9 +632,9 @@ class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
   private readonly sealed: boolean
 
   /**
-   * Called with the frame cipher once the other shard is trusted
+   * Called with the version and cipher once the other shard is trusted
    */
-  private readonly ready: (cipher: LinkCipher | null) => void
+  private readonly ready: (agreement: Agreement) => void
 
   /**
    * Called with the reason if the other shard can't be used
@@ -600,13 +655,13 @@ class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
    * Picks a nonce
    * @param handshake signs and checks proofs, or null
    * @param sealed whether frames are sealed after the handshake
-   * @param ready called with the frame cipher once the other shard is trusted
+   * @param ready called with the version and cipher once the other shard is trusted
    * @param failed called with the reason if it can't be used
    */
   public constructor(
     handshake: LinkHandshake | null,
     sealed: boolean,
-    ready: (cipher: LinkCipher | null) => void,
+    ready: (agreement: Agreement) => void,
     failed: (reason: string) => void,
   ) {
     super()
@@ -641,35 +696,50 @@ class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
 
     if (this.trusted) return
 
-    const cipher = this.answer(context, bytes)
-    if (cipher === undefined) {
+    const agreement = this.answer(context, bytes)
+    if (agreement === null) {
       this.failed('Secret does not match')
       return
     }
 
     this.trusted = true
-    this.ready(cipher)
+    this.ready(agreement)
   }
 
   /**
-   * Proves this shard if asked, giving the frame cipher or null
+   * Proves this shard if asked, giving what was agreed or null
    * @param context the connection
    * @param bytes the listener's answer
    */
-  private answer(
-    context: HandlerContext,
-    bytes: Uint8Array,
-  ): LinkCipher | null | undefined {
+  private answer(context: HandlerContext, bytes: Uint8Array): Agreement | null {
     const handshake = this.handshake
-    const welcomed = LinkHandshake.isWelcome(bytes)
-    if (handshake === null) return welcomed ? null : undefined
-    if (welcomed) return undefined
+    const welcomed = LinkHandshake.readWelcome(bytes)
+    if (handshake === null) {
+      return welcomed === null ? null : { version: welcomed, cipher: null }
+    }
 
-    const answered = handshake.readChallenge(bytes, this.dialled)
-    if (answered === null) return undefined
+    if (welcomed !== null) return null
 
-    context.writeAndFlush(handshake.proof(this.dialled, answered))
-    return this.sealed ? handshake.cipher(this.dialled, answered) : null
+    const challenge = handshake.readChallenge(bytes, this.dialled)
+    if (challenge === null) return null
+
+    context.writeAndFlush(handshake.proof(this.dialled, challenge))
+    return {
+      version: challenge.version,
+      cipher: this.sealed ? this.cipherFor(handshake, challenge) : null,
+    }
+  }
+
+  /**
+   * Frame cipher for a checked challenge
+   * @param handshake signs the key
+   * @param challenge the listener's nonce and version
+   */
+  private cipherFor(
+    handshake: LinkHandshake,
+    challenge: LinkChallenge,
+  ): LinkCipher {
+    return handshake.cipher(challenge.version, this.dialled, challenge.answered)
   }
 }
 
@@ -692,6 +762,16 @@ export class ShardLink {
    * Topic a shard names its process on
    */
   public static readonly instanceTopic: string = 'netify:instance'
+
+  /**
+   * Ids run from 0 up to this
+   */
+  public static readonly maxShards: number = 1024
+
+  /**
+   * Marks a failed dial with nothing listening at the shard's address
+   */
+  private static readonly stopped: string = 'Shard is not running'
 
   /**
    * Milliseconds between tries at a shard that's restarting
@@ -779,14 +859,69 @@ export class ShardLink {
   public readonly id: number
 
   /**
-   * Number of shards
+   * Every shard's address by id, this one included
    */
-  public readonly count: number
+  private readonly peers: Map<number, ShardPeer>
 
   /**
-   * Every shard's address
+   * Ids of every shard in order, this one included
    */
-  private readonly peers: readonly ShardPeer[]
+  private roster: readonly number[]
+
+  /**
+   * Where this shard listens, or null for a lone shard
+   */
+  private readonly own: ShardPeer | null
+
+  /**
+   * Finds shards as they come and go, or null for a fixed list
+   */
+  private readonly discovery: Discovery | null
+
+  /**
+   * Milliseconds between discovery checks
+   */
+  private readonly refreshEvery: number
+
+  /**
+   * Runs discovery checks, or null
+   */
+  private poller: Timer | null
+
+  /**
+   * Whether a discovery check is running
+   */
+  private reading: boolean
+
+  /**
+   * Whether discovery has listed this shard yet
+   */
+  private confirmed: boolean
+
+  /**
+   * Set once this shard lost its place
+   */
+  private fenced: boolean
+
+  /**
+   * Told about each shard that joins
+   */
+  private readonly joiners: Set<ShardMembership>
+
+  /**
+   * Messages for shards discovery hasn't listed yet
+   */
+  private readonly strangers: Map<number, Stranger>
+
+  /**
+   * Told about each shard that leaves
+   */
+  private readonly leavers: Set<ShardMembership>
+
+  /**
+   * Told if this shard loses its place
+   */
+  private readonly fences: Set<ShardFence>
 
   /**
    * Request timeout in milliseconds
@@ -946,11 +1081,36 @@ export class ShardLink {
   /**
    * Sets up a link, use open to start listening
    * @param options id, peers and timeouts
+   * @param id this shard
+   * @param instance names this process
    */
-  private constructor(options: ShardLinkOptions) {
-    this.id = options.id ?? Cluster.workerId ?? 0
-    this.peers = options.peers ?? ShardLink.localPeers()
-    this.count = Math.max(1, this.peers.length)
+  private constructor(options: ShardLinkOptions, id: number, instance: string) {
+    const discovery = options.discovery ?? null
+    const listed = options.peers ?? ShardLink.localPeers()
+
+    this.id = id
+    this.discovery = discovery
+    this.peers = new Map<number, ShardPeer>(
+      discovery === null ? listed.entries() : [],
+    )
+    if (discovery !== null && options.address !== undefined) {
+      this.peers.set(id, options.address)
+    }
+
+    this.roster = ShardLink.sorted(this.peers.keys(), id)
+    this.own =
+      discovery === null
+        ? (this.peers.get(id) ?? null)
+        : (options.bind ?? options.address ?? null)
+    this.refreshEvery = options.refresh ?? 1000
+    this.poller = null
+    this.reading = false
+    this.confirmed = false
+    this.fenced = false
+    this.joiners = new Set<ShardMembership>()
+    this.strangers = new Map<number, Stranger>()
+    this.leavers = new Set<ShardMembership>()
+    this.fences = new Set<ShardFence>()
     this.timeout = options.timeout ?? 5000
     this.handoffTimeout = options.handoffTimeout ?? 30000
     this.maxMessageSize = options.maxMessageSize ?? 16 * 1024 * 1024
@@ -973,7 +1133,7 @@ export class ShardLink {
     this.sweeper = null
     this.server = null
     this.socket = null
-    this.instance = crypto.randomUUID()
+    this.instance = instance
     this.handshake = ShardLink.handshakeFor(options)
     this.insecure = options.insecure ?? false
     this.logger = options.logger ?? new ConsoleLogger()
@@ -1018,12 +1178,87 @@ export class ShardLink {
    * @param options id, peers and timeouts
    */
   public static async open(options: ShardLinkOptions = {}): Promise<ShardLink> {
-    const link = new ShardLink(options)
-    const reason = link.refusal()
-    if (reason !== null) throw new RangeError(reason)
+    const early = ShardLink.optionsRefusal(options)
+    if (early !== null) throw new RangeError(early)
 
-    await link.listen()
+    const instance = crypto.randomUUID()
+    const discovery = options.discovery ?? null
+    const id =
+      discovery === null
+        ? (options.id ?? Cluster.workerId ?? 0)
+        : await ShardLink.join(discovery, options, instance)
+
+    const link = new ShardLink(options, id, instance)
+    try {
+      const reason = link.refusal()
+      if (reason !== null) throw new RangeError(reason)
+
+      await link.listen()
+      await link.start()
+    } catch (error) {
+      await link.close()
+      throw error
+    }
+
     return link
+  }
+
+  /**
+   * Checks options that matter before joining
+   * @param options what the caller passed in
+   */
+  private static optionsRefusal(options: ShardLinkOptions): string | null {
+    const refresh = options.refresh ?? 1000
+    if (!Number.isInteger(refresh) || refresh < 10) return 'Refresh is invalid'
+    if (options.discovery === undefined) return null
+    if (options.peers !== undefined) return 'Peers and discovery are both set'
+    if (options.address === undefined) return 'Address is missing'
+
+    return null
+  }
+
+  /**
+   * Takes a place in the cluster
+   * @param discovery where the cluster is kept
+   * @param options id and address
+   * @param instance names this process
+   */
+  private static join(
+    discovery: Discovery,
+    options: ShardLinkOptions,
+    instance: string,
+  ): Promise<number> {
+    return discovery.join({
+      id: options.id ?? null,
+      address: options.address ?? { unix: '' },
+      instance,
+      limit: ShardLink.maxShards,
+    })
+  }
+
+  /**
+   * Reads the cluster once and keeps checking it
+   */
+  private async start(): Promise<void> {
+    if (this.discovery === null) return
+
+    this.apply(await this.discovery.members())
+    this.poller = setInterval((): void => {
+      this.tick()
+    }, this.refreshEvery)
+    this.poller.unref()
+  }
+
+  /**
+   * Ids in order with this one among them
+   * @param ids every other id
+   * @param self this shard
+   */
+  private static sorted(ids: Iterable<number>, self: number): number[] {
+    const all = new Set<number>(ids)
+    all.add(self)
+
+    return [...all].sort((left: number, right: number): number => left - right)
   }
 
   /**
@@ -1049,6 +1284,121 @@ export class ShardLink {
    */
   public on(topic: string, listener: ShardListener): this {
     this.listeners.set(topic, listener)
+    return this
+  }
+
+  /**
+   * Names this process, new on every start
+   */
+  public get process(): string {
+    return this.instance
+  }
+
+  /**
+   * Ids of every shard in order, this one included
+   */
+  public get members(): readonly number[] {
+    return this.roster
+  }
+
+  /**
+   * How many shards there are right now, this one included
+   */
+  public get count(): number {
+    return this.roster.length
+  }
+
+  /**
+   * Whether a shard is part of the cluster
+   * @param shard the id
+   */
+  public has(shard: number): boolean {
+    return this.peers.has(shard) || shard === this.id
+  }
+
+  /**
+   * Link protocol agreed with a shard, or null without a connection
+   * @param shard the id
+   */
+  public versionOf(shard: number): number | null {
+    const peer = this.connections.get(shard)
+    if (peer?.channel === undefined || peer.channel === null) return null
+
+    return peer.version
+  }
+
+  /**
+   * Whether shards come and go through discovery
+   */
+  public get isDynamic(): boolean {
+    return this.discovery !== null
+  }
+
+  /**
+   * Milliseconds a shard that left may still serve, 0 without discovery
+   */
+  public get grace(): number {
+    return this.discovery?.grace ?? 0
+  }
+
+  /**
+   * Whether this shard lost its place in the cluster
+   */
+  public get isFenced(): boolean {
+    return this.fenced
+  }
+
+  /**
+   * Calls back for each shard that joins
+   * @param listener told the new id
+   */
+  public onJoin(listener: ShardMembership): this {
+    this.joiners.add(listener)
+    return this
+  }
+
+  /**
+   * Stops calling a join listener
+   * @param listener one given to onJoin
+   */
+  public offJoin(listener: ShardMembership): this {
+    this.joiners.delete(listener)
+    return this
+  }
+
+  /**
+   * Calls back for each shard that leaves
+   * @param listener told the id that left
+   */
+  public onLeave(listener: ShardMembership): this {
+    this.leavers.add(listener)
+    return this
+  }
+
+  /**
+   * Stops calling a leave listener
+   * @param listener one given to onLeave
+   */
+  public offLeave(listener: ShardMembership): this {
+    this.leavers.delete(listener)
+    return this
+  }
+
+  /**
+   * Calls back if this shard loses its place and must stop serving
+   * @param listener told once
+   */
+  public onFence(listener: ShardFence): this {
+    this.fences.add(listener)
+    return this
+  }
+
+  /**
+   * Stops calling a fence listener
+   * @param listener one given to onFence
+   */
+  public offFence(listener: ShardFence): this {
+    this.fences.delete(listener)
     return this
   }
 
@@ -1158,6 +1508,15 @@ export class ShardLink {
   }
 
   /**
+   * Stops answering requests on a topic
+   * @param topic the topic
+   */
+  public unhandle(topic: string): this {
+    this.responders.delete(topic)
+    return this
+  }
+
+  /**
    * Sends a message to one shard, false if it was dropped
    * @param shard the target
    * @param topic the topic
@@ -1186,7 +1545,7 @@ export class ShardLink {
     if (this.closed) throw new Error('Link is closed')
 
     let reached = 0
-    for (let shard = 0; shard < this.count; shard++) {
+    for (const shard of this.roster) {
       if (shard === this.id) continue
 
       const queued = this.post({
@@ -1325,7 +1684,7 @@ export class ShardLink {
    */
   public async claim<T>(token: string): Promise<T | null> {
     const from = Number.parseInt(token, 10)
-    if (!Number.isInteger(from) || from < 0 || from >= this.count) return null
+    if (!Number.isInteger(from) || !this.has(from)) return null
 
     const claim: Claim = { token, instance: this.instance }
     const bytes = await this.request<Uint8Array | null>(
@@ -1380,6 +1739,9 @@ export class ShardLink {
 
     const messages = this.batchOf(body)
     if (messages === null) return
+
+    const from = messages[0]?.from
+    if (from !== undefined && this.retries.size > 0) this.retries.delete(from)
 
     for (const message of messages) this.deliver(message)
   }
@@ -1477,6 +1839,13 @@ export class ShardLink {
 
     this.flusher()
     this.closed = true
+    if (this.poller !== null) clearInterval(this.poller)
+    this.poller = null
+    for (const [shard, kept] of [...this.strangers]) {
+      clearTimeout(kept.timer)
+      this.strangers.delete(shard)
+      for (const message of kept.messages) this.shed(message, 'Link is closed')
+    }
 
     for (const id of [...this.waiting.keys()]) {
       this.settle(id, null, 'Link is closed')
@@ -1508,6 +1877,10 @@ export class ShardLink {
 
     if (kept === null) this.removeSocket()
     else renameSync(kept.spare, kept.path)
+
+    await this.discovery?.leave().catch((err: unknown): void => {
+      this.logger.warn({ err }, 'Shard could not leave')
+    })
   }
 
   /**
@@ -1515,7 +1888,9 @@ export class ShardLink {
    */
   private refusal(): string | null {
     if (!Number.isInteger(this.id) || this.id < 0) return 'Shard is invalid'
-    if (this.peers.length > 0 && this.id >= this.peers.length) {
+    if (this.id >= ShardLink.maxShards) return 'Shard is invalid'
+    if (this.peers.size > ShardLink.maxShards) return 'Too many shards'
+    if (this.peers.size > 0 && !this.peers.has(this.id)) {
       return 'Shard is invalid'
     }
 
@@ -1538,7 +1913,9 @@ export class ShardLink {
    * Whether any shard is reachable remotely
    */
   private exposed(): boolean {
-    return this.peers.some((peer: ShardPeer): boolean => {
+    if (this.discovery !== null) return true
+
+    return [...this.peers.values()].some((peer: ShardPeer): boolean => {
       if (!('hostname' in peer)) return false
 
       const host = peer.hostname
@@ -1563,8 +1940,8 @@ export class ShardLink {
    * Binds this shard's address, nothing for a lone shard
    */
   private async listen(): Promise<void> {
-    const own = this.peers[this.id]
-    if (own === undefined) return
+    const own = this.own
+    if (own === null) return
 
     this.removeSocket()
     this.server = await new ServerBootstrap()
@@ -1591,9 +1968,9 @@ export class ShardLink {
    * Holds on to a socket file that a newer link bound at this shard's path, or null
    */
   private keepSocket(): KeptSocket | null {
-    const own = this.peers[this.id]
+    const own = this.own
     const current = this.socketIdentity()
-    if (own === undefined || !('unix' in own)) return null
+    if (own === null || !('unix' in own)) return null
     if (current === null || current === this.socket) return null
 
     const spare = `${own.unix}.${this.instance}`
@@ -1606,8 +1983,8 @@ export class ShardLink {
    * What tells this shard's Unix socket file from a later one, or null
    */
   private socketIdentity(): string | null {
-    const own = this.peers[this.id]
-    if (own === undefined || !('unix' in own)) return null
+    const own = this.own
+    if (own === null || !('unix' in own)) return null
 
     const stats = statSync(own.unix, {
       /**
@@ -1625,8 +2002,8 @@ export class ShardLink {
    * Deletes a stale Unix socket file
    */
   private removeSocket(): void {
-    const own = this.peers[this.id]
-    if (own !== undefined && 'unix' in own) rmSync(own.unix, { force: true })
+    const own = this.own
+    if (own !== null && 'unix' in own) rmSync(own.unix, { force: true })
   }
 
   /**
@@ -1655,7 +2032,7 @@ export class ShardLink {
    */
   private check(shard: number): void {
     if (this.closed) throw new Error('Link is closed')
-    if (!Number.isInteger(shard) || shard < 0 || shard >= this.count) {
+    if (!Number.isInteger(shard) || shard < 0 || shard >= ShardLink.maxShards) {
       throw new RangeError('Shard is invalid')
     }
   }
@@ -1674,6 +2051,8 @@ export class ShardLink {
 
     const peer = this.connect(message.to)
     if (peer === null) {
+      if (this.hold(message)) return true
+
       this.shed(message, 'Shard is down')
       return false
     }
@@ -1689,6 +2068,48 @@ export class ShardLink {
     this.mark(peer)
 
     return true
+  }
+
+  /**
+   * Keeps a message for a shard discovery hasn't listed yet, true if kept
+   * @param message the message
+   */
+  private hold(message: ShardMessage): boolean {
+    const shard = message.to
+    if (this.discovery === null || this.closed || this.peers.has(shard)) {
+      return false
+    }
+
+    const known = this.strangers.get(shard)
+    if (known !== undefined) {
+      if (known.messages.length >= ShardLink.dialLimit) return false
+
+      known.messages.push(message)
+      return true
+    }
+
+    const timer = setTimeout((): void => {
+      const gone = this.strangers.get(shard)
+      this.strangers.delete(shard)
+      for (const late of gone?.messages ?? []) this.shed(late, 'Shard is down')
+    }, this.timeout)
+    timer.unref()
+    this.strangers.set(shard, { messages: [message], timer })
+    this.tick()
+    return true
+  }
+
+  /**
+   * Sends what was kept for a shard that just joined
+   * @param shard the new member
+   */
+  private welcome(shard: number): void {
+    const kept = this.strangers.get(shard)
+    if (kept === undefined) return
+
+    clearTimeout(kept.timer)
+    this.strangers.delete(shard)
+    for (const message of kept.messages) this.post(message)
   }
 
   /**
@@ -2027,6 +2448,9 @@ export class ShardLink {
     const existing = this.connections.get(shard)
     if (existing !== undefined) return existing
 
+    const address = this.peers.get(shard)
+    if (address === undefined) return null
+
     const retry = this.retries.get(shard)
     if (retry !== undefined && performance.now() < retry.until) return null
 
@@ -2038,17 +2462,10 @@ export class ShardLink {
       parked: [],
       parkedBytes: 0,
       cipher: null,
+      version: 0,
       timer: null,
     }
     this.connections.set(shard, peer)
-
-    const address = this.peers[shard]
-    if (address === undefined) {
-      queueMicrotask((): void => {
-        this.lose(shard, peer)
-      })
-      return peer
-    }
 
     peer.timer = setTimeout((): void => {
       peer.timer = null
@@ -2072,11 +2489,27 @@ export class ShardLink {
         (channel: Channel): void => {
           this.opened(shard, peer, channel)
         },
-        (): void => {
-          this.lose(shard, peer)
+        (error: unknown): void => {
+          this.lose(shard, peer, ShardLink.reasonFor(error))
         },
       )
     return peer
+  }
+
+  /**
+   * What waiting requests hear about a failed dial
+   * @param error what connect threw
+   */
+  private static reasonFor(error: unknown): string {
+    const cause = error instanceof Error ? error.cause : null
+    const code =
+      typeof cause === 'object' && cause !== null && 'code' in cause
+        ? cause.code
+        : null
+
+    return code === 'ECONNREFUSED' || code === 'ENOENT'
+      ? ShardLink.stopped
+      : 'Shard is down'
   }
 
   /**
@@ -2099,8 +2532,8 @@ export class ShardLink {
     const dialler = new ShardDialler(
       this.handshake,
       this.sealedTo(shard),
-      (cipher: LinkCipher | null): void => {
-        this.trust(shard, peer, channel, cipher)
+      (agreement: Agreement): void => {
+        this.trust(shard, peer, channel, agreement)
       },
       (reason: string): void => {
         this.lose(shard, peer, reason)
@@ -2116,7 +2549,7 @@ export class ShardLink {
    * @param shard the shard
    */
   private sealedTo(shard: number): boolean {
-    const address = this.peers[shard]
+    const address = this.peers.get(shard)
 
     return (
       this.handshake !== null && address !== undefined && 'hostname' in address
@@ -2128,13 +2561,13 @@ export class ShardLink {
    * @param shard the shard it reaches
    * @param peer the connection record
    * @param channel its channel
-   * @param cipher seals frames to that shard, or null
+   * @param agreement version and cipher from the handshake
    */
   private trust(
     shard: number,
     peer: Peer,
     channel: Channel,
-    cipher: LinkCipher | null,
+    agreement: Agreement,
   ): void {
     if (!channel.isActive) return
 
@@ -2143,7 +2576,8 @@ export class ShardLink {
     peer.dialling = null
     this.retries.delete(shard)
     this.tally.connects += 1
-    peer.cipher = cipher
+    peer.cipher = agreement.cipher
+    peer.version = agreement.version
     peer.channel = channel
     this.transmit(peer)
   }
@@ -2276,7 +2710,9 @@ export class ShardLink {
     }
 
     this.tally.failures += 1
-    waiting.resolvers.reject(new Error(error))
+    waiting.resolvers.reject(
+      error === ShardLink.stopped ? new ShardStoppedError() : new Error(error),
+    )
   }
 
   /**
@@ -2347,6 +2783,147 @@ export class ShardLink {
 
       await Bun.sleep(ShardLink.retryDelay)
     }
+  }
+
+  /**
+   * Checks the fence and starts a discovery read if none is running
+   */
+  private tick(): void {
+    this.guard()
+    if (this.reading || this.fenced || this.closed) return
+
+    this.reading = true
+    void this.refresh().finally((): void => {
+      this.reading = false
+    })
+  }
+
+  /**
+   * Reads the cluster and applies what changed
+   */
+  private async refresh(): Promise<void> {
+    const discovery = this.discovery
+    if (discovery === null) return
+
+    let members: readonly ShardMember[]
+    try {
+      members = await discovery.members()
+    } catch (err) {
+      this.logger.warn({ err }, 'Shard discovery failed')
+      return
+    }
+
+    if (!this.closed && !this.fenced) this.apply(members)
+    this.guard()
+  }
+
+  /**
+   * Fences this shard once its place can no longer be vouched for
+   */
+  private guard(): void {
+    const discovery = this.discovery
+    if (discovery === null || this.fenced || !this.confirmed) return
+    if (performance.now() < discovery.safeUntil()) return
+
+    this.fence()
+  }
+
+  /**
+   * Brings the peers in line with a discovery read
+   * @param members every shard listed
+   */
+  private apply(members: readonly ShardMember[]): void {
+    const listed = new Map<number, ShardPeer>()
+    let present = false
+    for (const member of members) {
+      if (member.id !== this.id) {
+        listed.set(member.id, member.address)
+        continue
+      }
+
+      if (member.instance !== null && member.instance !== this.instance) {
+        this.fence()
+        return
+      }
+
+      present = true
+    }
+
+    if (present) this.confirmed = true
+    else if (this.confirmed) {
+      this.fence()
+      return
+    }
+
+    const joined: number[] = []
+    const left: number[] = []
+    for (const shard of [...this.peers.keys()]) {
+      if (shard !== this.id && !listed.has(shard)) {
+        this.peers.delete(shard)
+        left.push(shard)
+      }
+    }
+
+    for (const [shard, address] of listed) {
+      const known = this.peers.get(shard)
+      this.peers.set(shard, address)
+      if (known === undefined) joined.push(shard)
+      else if (!ShardLink.same(known, address)) this.disconnect(shard)
+    }
+
+    if (joined.length === 0 && left.length === 0) return
+
+    this.roster = ShardLink.sorted(this.peers.keys(), this.id)
+    for (const shard of left) this.disconnect(shard)
+    for (const shard of left) {
+      for (const listener of [...this.leavers]) listener(shard)
+    }
+
+    for (const shard of joined) {
+      this.welcome(shard)
+      for (const listener of [...this.joiners]) listener(shard)
+    }
+  }
+
+  /**
+   * Drops the connection to a shard that left or moved
+   * @param shard the id
+   */
+  private disconnect(shard: number): void {
+    const peer = this.connections.get(shard)
+    if (peer !== undefined) {
+      const channel = peer.channel ?? peer.dialling
+      this.lose(shard, peer)
+      void channel?.close()
+    }
+
+    this.retries.delete(shard)
+  }
+
+  /**
+   * Whether two addresses are the same place
+   * @param left one address
+   * @param right the other
+   */
+  private static same(left: ShardPeer, right: ShardPeer): boolean {
+    if ('unix' in left || 'unix' in right) {
+      return 'unix' in left && 'unix' in right && left.unix === right.unix
+    }
+
+    return left.hostname === right.hostname && left.port === right.port
+  }
+
+  /**
+   * Gives up this shard's place for good
+   */
+  private fence(): void {
+    if (this.fenced) return
+
+    this.fenced = true
+    if (this.poller !== null) clearInterval(this.poller)
+    this.poller = null
+    this.logger.warn({ shard: this.id }, 'Shard lost its place')
+    for (const listener of [...this.fences]) listener()
   }
 
   /**

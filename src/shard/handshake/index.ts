@@ -1,6 +1,36 @@
 import { LinkCipher } from '../cipher/index.ts'
 
 /**
+ * What the listener read from a hello
+ */
+export type LinkHello = {
+  /**
+   * The dialler's nonce
+   */
+  readonly dialled: Uint8Array
+
+  /**
+   * Version both sides agreed on
+   */
+  readonly version: number
+}
+
+/**
+ * What the dialler read from a challenge
+ */
+export type LinkChallenge = {
+  /**
+   * The listener's nonce
+   */
+  readonly answered: Uint8Array
+
+  /**
+   * Version the listener picked
+   */
+  readonly version: number
+}
+
+/**
  * Proves both ends of a shard connection hold the same secret
  * @class
  */
@@ -41,9 +71,14 @@ export class LinkHandshake {
   private static readonly welcomeTag: number = 5
 
   /**
-   * Link protocol version sent in every hello
+   * Oldest link protocol this build speaks
    */
-  private static readonly version: number = 4
+  public static readonly minVersion: number = 5
+
+  /**
+   * Newest link protocol this build speaks
+   */
+  public static readonly maxVersion: number = 5
 
   /**
    * Why a dialler was turned away, by the byte that says so
@@ -81,36 +116,67 @@ export class LinkHandshake {
    */
   public static hello(dialled: Uint8Array): Uint8Array {
     return Buffer.concat([
-      Uint8Array.of(LinkHandshake.helloTag, LinkHandshake.version),
+      Uint8Array.of(
+        LinkHandshake.helloTag,
+        LinkHandshake.minVersion,
+        LinkHandshake.maxVersion,
+      ),
       dialled,
     ])
   }
 
   /**
-   * The dialler's nonce from a hello in this version, or null
+   * The dialler's nonce and the version both speak, or null
    * @param frame what the dialler sent
    */
-  public static readHello(frame: Uint8Array): Uint8Array | null {
-    if (frame.length !== 2 + LinkHandshake.nonceSize) return null
+  public static readHello(frame: Uint8Array): LinkHello | null {
+    if (frame.length !== 3 + LinkHandshake.nonceSize) return null
     if (frame[0] !== LinkHandshake.helloTag) return null
-    if (frame[1] !== LinkHandshake.version) return null
 
-    return frame.slice(2)
+    const version = LinkHandshake.agree(frame[1] ?? 0, frame[2] ?? 0)
+    if (version === null) return null
+
+    return { dialled: frame.slice(3), version }
+  }
+
+  /**
+   * Newest version inside both ranges, or null
+   * @param min oldest the other side speaks
+   * @param max newest the other side speaks
+   */
+  public static agree(min: number, max: number): number | null {
+    const version = Math.min(max, LinkHandshake.maxVersion)
+    if (version < Math.max(min, LinkHandshake.minVersion)) return null
+
+    return version
   }
 
   /**
    * An answer that asks for no proof
+   * @param version the one picked
    */
-  public static welcome(): Uint8Array {
-    return Uint8Array.of(LinkHandshake.welcomeTag)
+  public static welcome(version: number): Uint8Array {
+    return Uint8Array.of(LinkHandshake.welcomeTag, version)
   }
 
   /**
-   * Whether a frame is the listener asking for no proof
+   * Version in a welcome this side speaks, or null
    * @param frame what the listener sent
    */
-  public static isWelcome(frame: Uint8Array): boolean {
-    return frame.length === 1 && frame[0] === LinkHandshake.welcomeTag
+  public static readWelcome(frame: Uint8Array): number | null {
+    if (frame.length !== 2 || frame[0] !== LinkHandshake.welcomeTag) return null
+
+    return LinkHandshake.speaks(frame[1] ?? 0) ? (frame[1] ?? 0) : null
+  }
+
+  /**
+   * Whether this build speaks a version
+   * @param version the one picked
+   */
+  private static speaks(version: number): boolean {
+    return (
+      version >= LinkHandshake.minVersion && version <= LinkHandshake.maxVersion
+    )
   }
 
   /**
@@ -135,90 +201,107 @@ export class LinkHandshake {
 
   /**
    * The listener's answer
-   * @param dialled the dialler's nonce
+   * @param hello the dialler's nonce and the agreed version
    * @param answered the listener's nonce
    */
-  public challenge(dialled: Uint8Array, answered: Uint8Array): Uint8Array {
+  public challenge(hello: LinkHello, answered: Uint8Array): Uint8Array {
     return Buffer.concat([
-      Uint8Array.of(LinkHandshake.challengeTag),
+      Uint8Array.of(LinkHandshake.challengeTag, hello.version),
       answered,
-      this.sign('listener', dialled, answered),
+      this.sign('listener', hello.version, hello.dialled, answered),
     ])
   }
 
   /**
-   * The listener's nonce, or null
+   * The listener's nonce and version, or null
    * @param frame what the listener sent
    * @param dialled the dialler's nonce
    */
   public readChallenge(
     frame: Uint8Array,
     dialled: Uint8Array,
-  ): Uint8Array | null {
-    const size = 1 + LinkHandshake.nonceSize + LinkHandshake.proofSize
+  ): LinkChallenge | null {
+    const size = 2 + LinkHandshake.nonceSize + LinkHandshake.proofSize
     if (frame.length !== size) return null
     if (frame[0] !== LinkHandshake.challengeTag) return null
 
-    const answered = frame.slice(1, 1 + LinkHandshake.nonceSize)
-    const proof = frame.subarray(1 + LinkHandshake.nonceSize)
-    const expected = this.sign('listener', dialled, answered)
-    return crypto.timingSafeEqual(proof, expected) ? answered : null
+    const version = frame[1] ?? 0
+    if (!LinkHandshake.speaks(version)) return null
+
+    const answered = frame.slice(2, 2 + LinkHandshake.nonceSize)
+    const proof = frame.subarray(2 + LinkHandshake.nonceSize)
+    const expected = this.sign('listener', version, dialled, answered)
+    if (!crypto.timingSafeEqual(proof, expected)) return null
+
+    return { answered, version }
   }
 
   /**
    * The dialler's proof that it holds the secret
    * @param dialled the dialler's nonce
-   * @param answered the listener's nonce
+   * @param challenge the listener's nonce and version
    */
-  public proof(dialled: Uint8Array, answered: Uint8Array): Uint8Array {
+  public proof(dialled: Uint8Array, challenge: LinkChallenge): Uint8Array {
     return Buffer.concat([
       Uint8Array.of(LinkHandshake.proofTag),
-      this.sign('dialler', dialled, answered),
+      this.sign('dialler', challenge.version, dialled, challenge.answered),
     ])
   }
 
   /**
    * Whether the dialler's proof checks out
    * @param frame what the dialler sent
-   * @param dialled the dialler's nonce
+   * @param hello the dialler's nonce and the agreed version
    * @param answered the listener's nonce
    */
   public accepts(
     frame: Uint8Array,
-    dialled: Uint8Array,
+    hello: LinkHello,
     answered: Uint8Array,
   ): boolean {
     if (frame.length !== 1 + LinkHandshake.proofSize) return false
     if (frame[0] !== LinkHandshake.proofTag) return false
 
-    const expected = this.sign('dialler', dialled, answered)
+    const expected = this.sign(
+      'dialler',
+      hello.version,
+      hello.dialled,
+      answered,
+    )
     return crypto.timingSafeEqual(frame.subarray(1), expected)
   }
 
   /**
    * Frame cipher for after the handshake
+   * @param version the agreed version
    * @param dialled the dialler's nonce
    * @param answered the listener's nonce
    */
-  public cipher(dialled: Uint8Array, answered: Uint8Array): LinkCipher {
-    const key = this.sign('frames', dialled, answered)
+  public cipher(
+    version: number,
+    dialled: Uint8Array,
+    answered: Uint8Array,
+  ): LinkCipher {
+    const key = this.sign('frames', version, dialled, answered)
 
     return new LinkCipher(key)
   }
 
   /**
-   * Signs both nonces for one purpose
+   * Signs the version and both nonces for one purpose
    * @param side what the result is for
+   * @param version the agreed version
    * @param dialled the dialler's nonce
    * @param answered the listener's nonce
    */
   private sign(
     side: string,
+    version: number,
     dialled: Uint8Array,
     answered: Uint8Array,
   ): Uint8Array {
     return new Bun.CryptoHasher('sha256', this.secret)
-      .update(`netify:link:${side}`)
+      .update(`netify:link:${side}:${String(version)}`)
       .update(dialled)
       .update(answered)
       .digest()
