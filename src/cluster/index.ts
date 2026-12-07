@@ -104,6 +104,21 @@ export class Cluster {
   private static readonly settledAfter: number = 250
 
   /**
+   * What this worker runs before it exits
+   */
+  private static stopping: () => void | Promise<void> = (): void => undefined
+
+  /**
+   * Whether this worker has started stopping
+   */
+  private static finishing = false
+
+  /**
+   * Swallows Ctrl+C in a worker
+   */
+  private static readonly ignore: () => void = (): void => undefined
+
+  /**
    * Kept for respawning workers later
    */
   private readonly options: ClusterOptions
@@ -235,14 +250,14 @@ export class Cluster {
   }
 
   /**
-   * Tells the parent this worker is listening and exits if the parent goes, call it after bind
+   * Tells the parent this worker is listening and stops if the parent goes, call it after bind
    */
   public static ready(): void {
     if (process.send === undefined) return
 
     process.send(Cluster.readyMessage)
     process.once('disconnect', (): void => {
-      process.exit(0)
+      Cluster.finish()
     })
   }
 
@@ -251,19 +266,31 @@ export class Cluster {
    * @param callback usually a graceful shutdown
    */
   public static onStop(callback: () => void | Promise<void>): void {
+    Cluster.stopping = callback
     process.once('SIGTERM', (): void => {
-      void Promise.resolve()
-        .then(callback)
-        .then(
-          (): void => {
-            process.exit(0)
-          },
-          (err: unknown): void => {
-            new ConsoleLogger().warn({ err }, 'Stop callback failed')
-            process.exit(1)
-          },
-        )
+      Cluster.finish()
     })
+    if (process.send !== undefined) process.on('SIGINT', Cluster.ignore)
+  }
+
+  /**
+   * Runs the stop callback once and exits
+   */
+  private static finish(): void {
+    if (Cluster.finishing) return
+
+    Cluster.finishing = true
+    void Promise.resolve()
+      .then(Cluster.stopping)
+      .then(
+        (): void => {
+          process.exit(0)
+        },
+        (err: unknown): void => {
+          new ConsoleLogger().warn({ err }, 'Stop callback failed')
+          process.exit(1)
+        },
+      )
   }
 
   /**

@@ -66,6 +66,38 @@ describe('Cluster', (): void => {
     expect<number>(cluster.size).toBe(2)
   }, 15000)
 
+  test('keeps a worker going through Ctrl+C and stops it once the parent goes', async (): Promise<void> => {
+    const worker = Bun.spawn({
+      cmd: ['bun', `${import.meta.dir}/../fixtures/interrupt/index.ts`],
+      stdout: 'pipe',
+      stderr: 'pipe',
+      /**
+       * Gives the worker a parent to lose
+       */
+      ipc: (): void => undefined,
+    })
+    const output = worker.stdout.getReader()
+    await output.read()
+
+    worker.kill('SIGINT')
+    await Bun.sleep(200)
+    const survived = worker.exitCode === null
+    worker.disconnect()
+    let printed = ''
+    for (;;) {
+      const chunk = await output.read()
+      if (chunk.done) break
+
+      printed += new TextDecoder().decode(chunk.value)
+    }
+
+    const code = await worker.exited
+
+    expect<boolean>(survived).toBe(true)
+    expect<number>(code).toBe(0)
+    expect<string>(printed).toContain('stopped')
+  }, 10000)
+
   test('backs off a crashing worker and fails a broken stop', async (): Promise<void> => {
     const starts = join(tmpdir(), `netify-starts-${crypto.randomUUID()}`)
     const stopping = Bun.spawn({
