@@ -448,18 +448,26 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     }
 
     const size = end - input.readerIndex
+    if (size > limit + 2) {
+      throw new HttpDecoderError(
+        'Header is too large',
+        HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+      )
+    }
+
     const lines = input.readString(size).split('\n')
     for (let index = 0; index < lines.length - 1; index++) {
       const raw = lines[index] ?? ''
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
-      if (line.length > this.maxHeaderSize - this.headerSize) {
+      const lineBytes = Buffer.byteLength(line)
+      if (lineBytes > this.maxHeaderSize - this.headerSize) {
         throw new HttpDecoderError(
           'Header is too large',
           HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
         )
       }
 
-      this.headerSize += raw.length + 1
+      this.headerSize += Buffer.byteLength(raw) + 1
 
       if (line === '') {
         this.commitHeader()

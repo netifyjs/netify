@@ -509,6 +509,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private readonly wake: (peer: ReliablePeer) => void
 
   /**
+   * Runs the microtask flush for dirty peers
+   */
+  private readonly flushTask: () => void
+
+  /**
    * Checks the settings and fills in defaults
    * @param options role, lanes and limits
    */
@@ -558,6 +563,10 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     void this.connecting.promise.catch((): undefined => undefined)
     this.wake = (peer: ReliablePeer): void => {
       this.schedule(peer)
+    }
+    this.flushTask = (): void => {
+      const context = this.context
+      if (context !== null) this.flushDirty(context)
     }
   }
 
@@ -755,6 +764,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
+    if (
+      this.server !== null &&
+      (message.sender.port !== this.server.address.port ||
+        message.sender.hostname !== this.server.address.hostname)
+    ) {
+      return
+    }
+
     const bytes = message.content.toUint8Array()
     const now = performance.now()
     switch ((bytes[0] ?? 0) & 0x7f) {
@@ -861,6 +878,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     )
     for (const peer of this.registry.peers) peer.state = 'closed'
     this.registry.clear()
+    for (const peer of this.dirty) peer.dirty = false
     this.dirty.clear()
     this.acking.clear()
     this.awake.clear()
@@ -1309,6 +1327,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.registry.remove(peer)
     this.rouse(peer)
     this.awake.delete(peer)
+    peer.dirty = false
     this.dirty.delete(peer)
     this.acking.delete(peer)
     if (wasConnecting) {
@@ -1397,15 +1416,15 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * @param peer the peer
    */
   private schedule(peer: ReliablePeer): void {
-    this.rouse(peer)
+    if (peer.restingIn >= 0) this.rouse(peer)
+    if (peer.dirty) return
+
+    peer.dirty = true
     this.dirty.add(peer)
     if (this.scheduled) return
-    this.scheduled = true
 
-    queueMicrotask((): void => {
-      const context = this.context
-      if (context !== null) this.flushDirty(context)
-    })
+    this.scheduled = true
+    queueMicrotask(this.flushTask)
   }
 
   /**
@@ -1450,12 +1469,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     const now = performance.now()
     this.backed = ReliableHandler.isBacked(context)
 
-    for (const peer of this.dirty) {
+    const peers = [...this.dirty]
+    this.dirty.clear()
+    for (const peer of peers) {
+      peer.dirty = false
       this.send(context, peer, now, false)
       if (peer.owesAck) this.delayAck(context, peer)
     }
 
-    this.dirty.clear()
     context.flush()
   }
 

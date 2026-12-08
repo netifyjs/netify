@@ -121,7 +121,11 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
     this.message = null
 
     const length = message.contentLength()
-    if (length !== null && length > this.maxContentLength) {
+    if (
+      message instanceof HttpRequest &&
+      length !== null &&
+      length > this.maxContentLength
+    ) {
       this.oversized(context, message, true)
       return
     }

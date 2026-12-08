@@ -92,10 +92,17 @@ export class Bootstrap {
   /**
    * Opens a connection, resolving once the channel is active
    * @param address TCP host and port, or a Unix socket path
+   * @param before runs on the channel ahead of the handler, or null
    */
-  public async connect(address: ConnectOptions): Promise<Channel> {
-    const initializer = this.initializer
-    if (initializer === null) throw new Error('Handler is not set')
+  public async connect(
+    address: ConnectOptions,
+    before: ChannelSetup | null = null,
+  ): Promise<Channel> {
+    const handler = this.initializer
+    if (handler === null) throw new Error('Handler is not set')
+
+    const initializer =
+      before === null ? handler : Bootstrap.chain(before, handler)
 
     const opening = Promise.withResolvers<Channel>()
     void opening.promise.catch((): undefined => undefined)
@@ -123,6 +130,21 @@ export class Bootstrap {
     }
 
     return opening.promise
+  }
+
+  /**
+   * One setup that runs two in order
+   * @param first runs ahead
+   * @param second runs after it
+   */
+  private static chain(
+    first: ChannelSetup,
+    second: ChannelSetup,
+  ): ChannelSetup {
+    return (channel: Channel): void => {
+      first(channel)
+      second(channel)
+    }
   }
 
   /**

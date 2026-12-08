@@ -1,5 +1,6 @@
 import type { Channel } from '../../channel/index.ts'
 import type { Transport } from '../../channel/transport/index.ts'
+import type { DatagramOutbound } from '../outbound/index.ts'
 import type { PacketAddress } from '../packet/index.ts'
 import type { udp } from 'bun'
 
@@ -54,6 +55,11 @@ export class DatagramTransport implements Transport {
   private channel: Channel | null
 
   /**
+   * Outbound side built for this transport, or null
+   */
+  private side: DatagramOutbound | null
+
+  /**
    * Packets thrown away so far
    */
   private lost: number
@@ -67,6 +73,7 @@ export class DatagramTransport implements Transport {
     this.batch = []
     this.frames = []
     this.channel = null
+    this.side = null
     this.lost = 0
   }
 
@@ -117,6 +124,21 @@ export class DatagramTransport implements Transport {
    */
   public get dropped(): number {
     return this.lost
+  }
+
+  /**
+   * Outbound side built for this transport, or null
+   */
+  public get outbound(): DatagramOutbound | null {
+    return this.side
+  }
+
+  /**
+   * Remembers the outbound side the channel built
+   * @param outbound the channel's outbound side
+   */
+  public attach(outbound: DatagramOutbound): void {
+    this.side = outbound
   }
 
   /**
@@ -194,21 +216,26 @@ export class DatagramTransport implements Transport {
     if (handle.kind === 'connected') throw new Error('Socket is connected')
     if (handle.socket.closed) return 0
 
-    const packets: (Uint8Array | number | string)[] = []
+    const packets = this.batch
+    packets.length = 0
     for (const recipient of recipients) {
       packets.push(bytes, recipient.port, recipient.hostname)
     }
 
     let sent = 0
-    while (sent < recipients.length) {
-      sent += DatagramTransport.burst(
-        handle.socket,
-        sent === 0 ? packets : packets.slice(sent * 3),
-      )
-      if (sent >= recipients.length) break
-      if (!this.sendOne(bytes, recipients[sent] ?? null)) break
+    try {
+      while (sent < recipients.length) {
+        sent += DatagramTransport.burst(
+          handle.socket,
+          sent === 0 ? packets : packets.slice(sent * 3),
+        )
+        if (sent >= recipients.length) break
+        if (!this.sendOne(bytes, recipients[sent] ?? null)) break
 
-      sent += 1
+        sent += 1
+      }
+    } finally {
+      packets.length = 0
     }
 
     return sent

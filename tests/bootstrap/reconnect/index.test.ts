@@ -4,9 +4,10 @@ import {
   Bootstrap,
   ReconnectingClient,
   ServerBootstrap,
+  type ConnectOptions,
   type ServerChannel,
 } from '../../../src/bootstrap/index.ts'
-import type { Channel } from '../../../src/channel/index.ts'
+import { AttributeKey, type Channel } from '../../../src/channel/index.ts'
 import { MemoryLogger } from '../../fixtures/logger/index.ts'
 import { caught } from '../../fixtures/rejection/index.ts'
 
@@ -134,6 +135,38 @@ describe('ReconnectingClient', (): void => {
 
     expect<Channel[]>(connected).toEqual([current])
     expect<number>(other.channels.length).toBe(1)
+  })
+
+  test('redirects to a new server and keeps its attributes across connections', async (): Promise<void> => {
+    const first = await listen()
+    const second = await listen()
+    const key = new AttributeKey<string>('test:note')
+    const client = new ReconnectingClient(createBootstrap(), {
+      hostname,
+      port: first.port,
+    })
+    clients.push(client)
+
+    const before = await client.start()
+    client.attributes.set<string>(key, 'kept')
+    client.redirect({ hostname, port: second.port })
+    const after = await client.waitForChannel()
+    await before.closed
+
+    expect<boolean>(after !== before).toBe(true)
+    expect<ReconnectingClient | null>(ReconnectingClient.of(after)).toBe(client)
+    expect<ConnectOptions>(client.target).toEqual({
+      hostname,
+      port: second.port,
+    })
+    expect<string | null>(client.attributes.get<string>(key)).toBe('kept')
+    while (second.channels.length === 0) await Bun.sleep(1)
+    expect<number>(second.channels.length).toBe(1)
+
+    await client.stop()
+    expect<() => void>((): void => {
+      client.redirect({ hostname, port: first.port })
+    }).toThrow('Client is stopped')
   })
 
   test('backs off and gives up, counting connections that close at once', async (): Promise<void> => {

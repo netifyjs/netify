@@ -8,23 +8,34 @@ import type { ByteBufPool } from './pool/index.ts'
 export type Endian = 'big' | 'little'
 
 /**
- * Reads text out of part of a byte array
+ * Reads UTF-8 out of part of a byte array
  */
-type TextReader = (
-  this: Uint8Array,
-  encoding: 'utf8',
-  start: number,
-  end: number,
-) => string
+type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
 
 /**
- * Something that lends out its text reader
+ * Copies bytes from one byte array into another
  */
-type TextSource = {
+type ByteCopy = (
+  this: Uint8Array,
+  target: Uint8Array,
+  targetStart: number,
+  sourceStart: number,
+  sourceEnd: number,
+) => number
+
+/**
+ * Something that lends out its native byte methods
+ */
+type BufferMethods = {
   /**
-   * Its reader for any byte array
+   * Decodes a UTF-8 range from any byte array
    */
-  readonly toString: TextReader
+  readonly utf8Slice: Utf8Slice
+
+  /**
+   * Copies a byte range into another array
+   */
+  readonly copy: ByteCopy
 }
 
 /**
@@ -80,18 +91,16 @@ export class ByteBuf {
   /**
    * Reads UTF-8 out of part of any byte array
    */
-  private static readonly text: TextReader = (Buffer.prototype as TextSource)
-    .toString
+  private static readonly utf8Slice: Utf8Slice = (
+    Buffer.prototype as unknown as BufferMethods
+  ).utf8Slice
 
   /**
-   * One decoder for whole strings in every buffer
+   * Copies byte ranges natively across any Uint8Array
    */
-  private static readonly decoder: TextDecoder = new TextDecoder('utf-8', {
-    /**
-     * Keep a leading BOM
-     */
-    ignoreBOM: true,
-  })
+  private static readonly copyRange: ByteCopy = (
+    Buffer.prototype as unknown as BufferMethods
+  ).copy
 
   /**
    * Underlying bytes, swapped for a bigger array on growth
@@ -300,13 +309,33 @@ export class ByteBuf {
     end: number,
   ): void {
     const size = end - base
-    const reason =
-      writerIndex === size ? null : ByteBuf.refusal(writerIndex, 0, 0, size)
-    if (reason !== null) throw new RangeError(reason)
-    if (maxCapacity < size) throw new RangeError('Capacity is exceeded')
-    if (base < 0 || end > storage.length) {
+    if (
+      writerIndex === size &&
+      (base | 0) === base &&
+      (end | 0) === end &&
+      base >= 0 &&
+      size >= 0 &&
+      end <= storage.length &&
+      maxCapacity >= size &&
+      (maxCapacity | 0) === maxCapacity
+    ) {
+      return
+    }
+
+    if (
+      !Number.isInteger(base) ||
+      !Number.isInteger(end) ||
+      !Number.isInteger(maxCapacity) ||
+      base < 0 ||
+      end < base ||
+      end > storage.length
+    ) {
       throw new RangeError('Index is out of range')
     }
+
+    const reason = ByteBuf.refusal(writerIndex, 0, 0, size)
+    if (reason !== null) throw new RangeError(reason)
+    if (maxCapacity < size) throw new RangeError('Capacity is exceeded')
   }
 
   /**
@@ -366,8 +395,10 @@ export class ByteBuf {
    * @param value new read position
    */
   public set readerIndex(value: number) {
-    const reason = ByteBuf.refusal(value, 0, 0, this.writerPosition)
-    if (reason !== null) throw new RangeError(reason)
+    if ((value | 0) !== value || value < 0 || value > this.writerPosition) {
+      const reason = ByteBuf.refusal(value, 0, 0, this.writerPosition)
+      if (reason !== null) throw new RangeError(reason)
+    }
 
     this.readerPosition = value
   }
@@ -384,13 +415,15 @@ export class ByteBuf {
    * @param value new write position
    */
   public set writerIndex(value: number) {
-    const reason = ByteBuf.refusal(
-      value,
-      0,
-      this.readerPosition,
-      this.end - this.base,
-    )
-    if (reason !== null) throw new RangeError(reason)
+    const capacity = this.end - this.base
+    if (
+      (value | 0) !== value ||
+      value < this.readerPosition ||
+      value > capacity
+    ) {
+      const reason = ByteBuf.refusal(value, 0, this.readerPosition, capacity)
+      if (reason !== null) throw new RangeError(reason)
+    }
 
     this.writerPosition = value
   }
@@ -436,6 +469,12 @@ export class ByteBuf {
    * @param size bytes about to be written
    */
   public ensureWritable(size: number): this {
+    if ((size | 0) !== size || size < 0) {
+      if (!Number.isInteger(size) || size < 0) {
+        throw new RangeError('Index is out of range')
+      }
+    }
+
     const required = this.writerPosition + size
     const current = this.end - this.base
     if (required <= current) return this
@@ -999,8 +1038,10 @@ export class ByteBuf {
    * @param size length in bytes, not characters
    */
   public readString(size: number): string {
+    if (this.storage === ByteBuf.released) throw new Error('Frame was released')
+
     const start = this.base + this.advanceReader(size)
-    return ByteBuf.text.call(this.storage, 'utf8', start, start + size)
+    return ByteBuf.utf8Slice.call(this.storage, start, start + size)
   }
 
   /**
@@ -1192,11 +1233,6 @@ export class ByteBuf {
   }
 
   /**
-   * An empty Buffer whose native copy works on any Uint8Array
-   */
-  private static readonly copier: Buffer = Buffer.alloc(0)
-
-  /**
    * Largest read that's quicker to allocate and copy than to slice
    */
   private static readonly smallCopy: number = 192
@@ -1216,8 +1252,13 @@ export class ByteBuf {
     to: number,
     size: number,
   ): void {
-    if (size >= 16) {
-      ByteBuf.copier.copy.call(source, target, to, from, from + size)
+    if (size >= 24) {
+      if (from === 0 && size === source.length) {
+        target.set(source, to)
+        return
+      }
+
+      ByteBuf.copyRange.call(source, target, to, from, from + size)
       return
     }
 
@@ -1342,7 +1383,14 @@ export class ByteBuf {
    * Readable bytes as UTF-8, indexes untouched
    */
   public toString(): string {
-    return ByteBuf.decoder.decode(this.toUint8Array())
+    if (this.storage === ByteBuf.released) throw new Error('Frame was released')
+
+    const base = this.base
+    return ByteBuf.utf8Slice.call(
+      this.storage,
+      base + this.readerPosition,
+      base + this.writerPosition,
+    )
   }
 
   /**
@@ -1453,7 +1501,13 @@ export class ByteBuf {
    */
   private checkIndex(index: number, size: number): number {
     const capacity = this.end - this.base
-    if ((index | 0) === index && index >= 0 && index + size <= capacity) {
+    if (
+      (index | 0) === index &&
+      (size | 0) === size &&
+      index >= 0 &&
+      size >= 0 &&
+      index + size <= capacity
+    ) {
       return this.base + index
     }
 

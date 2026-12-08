@@ -38,7 +38,10 @@ export abstract class WebSocketFrame {
       this.buffer = null
     } else {
       this.source = null
-      this.buffer = content instanceof ByteBuf ? content : ByteBuf.wrap(content)
+      this.buffer =
+        content.constructor === ByteBuf || content instanceof ByteBuf
+          ? content
+          : ByteBuf.wrap(content)
     }
   }
 

@@ -85,13 +85,6 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   })
 
   /**
-   * Opcodes it takes
-   */
-  private static readonly opcodes: Set<number> = new Set<number>(
-    Object.values(WebSocketOpcode),
-  )
-
-  /**
    * Whether frames must be masked, refusing the other kind
    */
   private readonly expectMaskedFrames: boolean
@@ -141,14 +134,14 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
    * @param options masking rule and payload cap of at least 125
    */
   public constructor(options: WebSocketDecoderOptions) {
-    super()
-
     const limit =
       options.maxFramePayloadLength ??
       WebSocketFrameDecoder.defaultMaxFramePayloadLength
     if (!Number.isSafeInteger(limit) || limit < 125) {
       throw new RangeError('Frame limit is invalid')
     }
+
+    super(ByteToMessageDecoder.sized({}, limit + 14))
 
     this.expectMaskedFrames = options.expectMaskedFrames
     this.maxFramePayloadLength = limit
@@ -184,8 +177,16 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     }
 
     try {
-      const frame = this.readFrame(input)
-      if (frame !== null) out.push(frame)
+      for (;;) {
+        const frame = this.readFrame(input)
+        if (frame === null) return
+
+        out.push(frame)
+        if (frame.opcode === WebSocketOpcode.CLOSE) {
+          if (input.isReadable()) input.skipBytes(input.readableBytes)
+          return
+        }
+      }
     } catch (error) {
       this.failed = true
       input.skipBytes(input.readableBytes)
@@ -198,10 +199,13 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
    * @param input bytes gathered so far
    */
   private readFrame(input: ByteBuf): WebSocketFrame | null {
-    if (!input.isReadable(2)) return null
+    const readable = input.readableBytes
+    if (readable < 2) return null
 
     const start = input.readerIndex
-    const head = this.readHead(input.getUint8(start), input.getUint8(start + 1))
+    const bytes = input.array
+    const at = input.arrayOffset + start
+    const head = this.readHead(bytes[at] ?? 0, bytes[at + 1] ?? 0)
     const reason = this.refusal(head)
     if (reason !== null) {
       throw new CorruptedFrameError(
@@ -210,26 +214,47 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       )
     }
 
-    const extended =
-      head.shortLength === 126 ? 2 : head.shortLength === 127 ? 8 : 0
+    const shortLength = head.shortLength
+    const extended = shortLength === 126 ? 2 : shortLength === 127 ? 8 : 0
     const headerLength = 2 + extended + (head.masked ? 4 : 0)
-    if (!input.isReadable(headerLength)) return null
-    const length = this.payloadLength(input, start + 2, head.shortLength)
-    if (!input.isReadable(headerLength + length)) return null
+    if (readable < headerLength) return null
 
-    input.skipBytes(2 + extended)
+    let length: number
+    if (shortLength < 126) {
+      length = shortLength
+      if (length > this.maxFramePayloadLength) {
+        throw new CorruptedFrameError(
+          'Frame is too large',
+          WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+        )
+      }
+    } else if (shortLength === 126) {
+      length = ((bytes[at + 2] ?? 0) << 8) | (bytes[at + 3] ?? 0)
+      if (length > this.maxFramePayloadLength) {
+        throw new CorruptedFrameError(
+          'Frame is too large',
+          WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+        )
+      }
+    } else {
+      length = this.payloadLength(input, start + 2, shortLength)
+    }
+
+    if (readable < headerLength + length) return null
+
+    input.readerIndex = start + 2 + extended
     if (this.inPlace) return this.sliceFrame(head, input, length)
     if (!head.masked) {
-      const bytes = input.readBytes(length)
-      return this.createFrame(head, ByteBuf.wrap(bytes), bytes)
+      const payload = input.readBytes(length)
+      return this.createFrame(head, ByteBuf.wrap(payload), payload)
     }
 
     const payload = WebSocketFrameDecoder.unmask(
-      input.array,
-      input.arrayOffset + input.readerIndex,
+      bytes,
+      at + 2 + extended,
       length,
     )
-    input.skipBytes(4 + length)
+    input.readerIndex = start + headerLength + length
     return this.createFrame(head, ByteBuf.wrap(payload), payload)
   }
 
@@ -357,12 +382,15 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
    * @param head unpacked header bits
    */
   private refusal(head: FrameHead): string | null {
-    const control = WebSocketFrameDecoder.isControl(head.opcode)
+    const opcode = head.opcode
+    const control = opcode >= 0x8
 
     if (head.reserved !== 0) return 'Reserved bits are set'
-    if (head.masked && !this.expectMaskedFrames) return 'Frame is masked'
-    if (!head.masked && this.expectMaskedFrames) return 'Frame is not masked'
-    if (!WebSocketFrameDecoder.opcodes.has(head.opcode)) {
+    if (head.masked !== this.expectMaskedFrames) {
+      return head.masked ? 'Frame is masked' : 'Frame is not masked'
+    }
+
+    if (opcode > 2 && (opcode < 8 || opcode > 10)) {
       return 'Opcode is unknown'
     }
 

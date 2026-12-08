@@ -82,4 +82,40 @@ describe('Lane', (): void => {
     expect<number>(sender.queuedBytes).toBe(0)
     expect<number>(sender.flightStart).toBe(sender.flightEnd)
   })
+
+  test('caps ordered held bytes, assembled size and mismatched fragments', (): void => {
+    const lane = new Lane(
+      { delivery: 'reliable-ordered' },
+      { window: 16, maxMessageSize: 150, maxHeldBytes: 200 },
+    )
+    const delivered: Uint8Array[] = []
+    const deliver = (content: Uint8Array): void => {
+      delivered.push(content)
+    }
+    const piece = new Uint8Array(100).fill(7)
+
+    expect<boolean>(lane.receive(1, 0, 1, piece, deliver)).toBe(true)
+    expect<boolean>(lane.receive(2, 0, 1, piece, deliver)).toBe(true)
+    expect<boolean>(lane.receive(3, 0, 1, piece, deliver)).toBe(false)
+    expect<boolean>(lane.receive(0, 0, 1, new Uint8Array(10), deliver)).toBe(
+      true,
+    )
+    expect<number[]>(
+      delivered.map((content: Uint8Array): number => content.length),
+    ).toEqual([10, 100, 100])
+
+    expect<boolean>(lane.receive(3, 0, 2, piece, deliver)).toBe(true)
+    expect<boolean>(lane.receive(4, 1, 2, piece, deliver)).toBe(true)
+    expect<number>(delivered.length).toBe(3)
+
+    expect<boolean>(lane.receive(5, 1, 2, new Uint8Array(10), deliver)).toBe(
+      true,
+    )
+    expect<boolean>(lane.receive(6, 0, 1, new Uint8Array(12), deliver)).toBe(
+      true,
+    )
+    expect<number[]>(
+      delivered.map((content: Uint8Array): number => content.length),
+    ).toEqual([10, 100, 100, 12])
+  })
 })

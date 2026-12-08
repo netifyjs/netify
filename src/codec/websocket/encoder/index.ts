@@ -128,7 +128,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   protected override measure(message: WebSocketFrame): number {
     const length = message.content.readableBytes
     if (length > 0xffff) return -1
-    if (message.isControl && (length > 125 || !message.finalFragment)) {
+    if (message.opcode >= 0x8 && (length > 125 || !message.finalFragment)) {
       return -1
     }
 

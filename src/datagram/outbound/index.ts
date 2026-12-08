@@ -111,6 +111,11 @@ export class DatagramOutbound implements Outbound, Flushable {
   private inside: boolean
 
   /**
+   * Whether a receive burst is open
+   */
+  private bursting: boolean
+
+  /**
    * Whether the socket pushed back and a drain is due
    */
   private blocked: boolean
@@ -144,6 +149,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.writable = true
     this.wanted = false
     this.inside = false
+    this.bursting = false
     this.blocked = false
     this.failure = null
   }
@@ -163,7 +169,9 @@ export class DatagramOutbound implements Outbound, Flushable {
       throw new TypeError('Transport is not UDP')
     }
 
-    return new DatagramOutbound(transport, limits, events)
+    const outbound = new DatagramOutbound(transport, limits, events)
+    transport.attach(outbound)
+    return outbound
   }
 
   /**
@@ -230,15 +238,43 @@ export class DatagramOutbound implements Outbound, Flushable {
    * Asks for everything queued to go out, at the end of the read or turn
    */
   public flush(): void {
-    if (this.failure !== null || this.size === 0 || this.wanted) return
+    if (this.failure !== null || this.size === 0) return
 
-    this.wanted = true
     if (this.limits.flushDelay > 0) {
+      if (this.wanted) return
+      this.wanted = true
       FlushScheduler.shared.later(this, this.limits.flushDelay)
       return
     }
 
+    if (this.bursting) {
+      this.wanted = true
+      if (this.packets.length - this.first >= DatagramOutbound.batchLimit) {
+        this.send()
+      }
+
+      return
+    }
+
+    if (this.wanted) return
+    this.wanted = true
     if (!this.inside) FlushScheduler.shared.schedule(this)
+  }
+
+  /**
+   * Notes the start of a receive burst so flushes coalesce into one batch
+   */
+  public beginBurst(): void {
+    this.bursting = true
+  }
+
+  /**
+   * Finishes a receive burst and flushes everything queued during it
+   */
+  public endBurst(): void {
+    this.bursting = false
+    if (this.limits.flushDelay === 0) this.send()
+    this.keep()
   }
 
   /**
@@ -249,7 +285,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.inside = reading
     if (reading) return
 
-    if (this.limits.flushDelay === 0) this.send()
+    if (this.limits.flushDelay === 0 && !this.bursting) this.send()
     this.keep()
   }
 
@@ -378,8 +414,19 @@ export class DatagramOutbound implements Outbound, Flushable {
    * @param count how many it took
    */
   private consume(count: number): void {
-    let bytes = 0
     const end = this.first + count
+    if (end === this.packets.length) {
+      const bytes = this.size
+      this.packets.length = 0
+      this.recipients.length = 0
+      this.lent.length = 0
+      this.first = 0
+      this.lending = 0
+      this.advance(bytes)
+      return
+    }
+
+    let bytes = 0
     for (let index = this.first; index < end; index++) {
       bytes += this.packets[index]?.length ?? 0
       this.packets[index] = DatagramOutbound.gone
@@ -388,12 +435,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     }
 
     this.first = end
-    if (this.first === this.packets.length) {
-      this.packets.length = 0
-      this.recipients.length = 0
-      this.lent.length = 0
-      this.first = 0
-    } else if (this.first > 1024 && this.first * 2 > this.packets.length) {
+    if (this.first > 1024 && this.first * 2 > this.packets.length) {
       this.packets = this.packets.slice(this.first)
       this.recipients = this.recipients.slice(this.first)
       this.lent = this.lent.slice(this.first)
@@ -412,6 +454,8 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.resize(-taken)
 
     const waiters = this.waiters
+    if (waiters.length === 0) return
+
     let settled = 0
     while (settled < waiters.length) {
       const waiter = waiters[settled]

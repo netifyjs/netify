@@ -256,6 +256,20 @@ export class Pipeline {
   }
 
   /**
+   * Whether writes from the app end go straight to the head
+   */
+  public get writesToSocket(): boolean {
+    return this.tail.writesToSocket
+  }
+
+  /**
+   * Whether flushes from the app end go straight to the head
+   */
+  public get flushesToSocket(): boolean {
+    return this.tail.flushesToSocket
+  }
+
+  /**
    * Writes from the app end
    * @param message what to send
    */

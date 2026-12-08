@@ -116,6 +116,16 @@ export class HandlerContext {
   private flusher: HandlerContext | null
 
   /**
+   * Whether writes go straight to the socket head
+   */
+  private directWrite: boolean
+
+  /**
+   * Whether flushes go straight to the socket head
+   */
+  private directFlush: boolean
+
+  /**
    * @param pipeline pipeline it sits in
    * @param name name it was added under
    * @param handler the handler itself
@@ -139,6 +149,8 @@ export class HandlerContext {
     this.completer = null
     this.writer = null
     this.flusher = null
+    this.directWrite = false
+    this.directFlush = false
   }
 
   /**
@@ -161,7 +173,16 @@ export class HandlerContext {
   public get writesToSocket(): boolean {
     if (this.cachedAt !== this.pipeline.version) this.refresh()
 
-    return this.writer?.previous === null
+    return this.directWrite
+  }
+
+  /**
+   * Whether the next flush lands straight on the channel's outbound side
+   */
+  public get flushesToSocket(): boolean {
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+
+    return this.directFlush
   }
 
   /**
@@ -229,6 +250,10 @@ export class HandlerContext {
    */
   public write(message: unknown): void {
     if (this.cachedAt !== this.pipeline.version) this.refresh()
+    if (this.directWrite) {
+      this.pipeline.channel.queueOutbound(message)
+      return
+    }
 
     this.writer?.send(message)
   }
@@ -238,6 +263,10 @@ export class HandlerContext {
    */
   public flush(): void {
     if (this.cachedAt !== this.pipeline.version) this.refresh()
+    if (this.directFlush) {
+      this.pipeline.channel.flushDirect()
+      return
+    }
 
     this.flusher?.push()
   }
@@ -247,8 +276,13 @@ export class HandlerContext {
    * @param message what to send
    */
   public writeAndFlush(message: unknown): void {
-    this.write(message)
-    this.flush()
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+    if (this.directWrite) this.pipeline.channel.queueOutbound(message)
+    else this.writer?.send(message)
+
+    if (this.cachedAt !== this.pipeline.version) this.refresh()
+    if (this.directFlush) this.pipeline.channel.flushDirect()
+    else this.flusher?.push()
   }
 
   /**
@@ -344,6 +378,8 @@ export class HandlerContext {
     this.completer = this.find('channelReadComplete')
     this.writer = this.behind('write')
     this.flusher = this.behind('flush')
+    this.directWrite = this.writer?.previous === null
+    this.directFlush = this.flusher?.previous === null
     this.cachedAt = this.pipeline.version
   }
 
@@ -390,7 +426,9 @@ export class HandlerContext {
       return
     }
 
-    if (outcome instanceof Promise) outcome.then(undefined, this.rejected)
+    if (outcome !== undefined && outcome instanceof Promise) {
+      outcome.then(undefined, this.rejected)
+    }
   }
 
   /**
@@ -407,7 +445,9 @@ export class HandlerContext {
       return
     }
 
-    if (outcome instanceof Promise) outcome.then(undefined, this.rejected)
+    if (outcome !== undefined && outcome instanceof Promise) {
+      outcome.then(undefined, this.rejected)
+    }
   }
 
   /**

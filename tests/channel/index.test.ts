@@ -452,6 +452,25 @@ describe('Channel', (): void => {
     expect<unknown[]>(recorder.errors).toEqual([
       new Error('Read backlog is full'),
     ])
+
+    const deep = createChannel(new FakeTransport())
+    let count = 0
+    deep.pipeline.addLast<InboundHandler>('counter', {
+      /**
+       * Counts delivered reads
+       */
+      channelRead: (): void => {
+        count += 1
+      },
+    })
+    deep.activate()
+    deep.pauseReads()
+    for (let index = 0; index < 5000; index++) {
+      deep.receiveBytes(Uint8Array.of(1))
+    }
+
+    deep.resumeReads()
+    expect<number>(count).toBe(5000)
   })
 
   test('closes a channel whose setup throws', async (): Promise<void> => {

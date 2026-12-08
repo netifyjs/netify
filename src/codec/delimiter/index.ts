@@ -64,6 +64,16 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
   private readonly tail: number
 
   /**
+   * Single-byte delimiter value, or -1 for multi-byte or multiple delimiters
+   */
+  private readonly singleByte: number
+
+  /**
+   * Whether the delimiters are CRLF and LF
+   */
+  private readonly lineMode: boolean
+
+  /**
    * Delimiter that ended the last frame
    */
   private matched: Uint8Array
@@ -98,7 +108,20 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     this.delimiters = options.delimiters
     this.stripDelimiter = options.stripDelimiter ?? true
     this.tail = longest - 1
-    this.matched = options.delimiters[0] ?? Uint8Array.of(0)
+    const first = options.delimiters[0]
+    const second = options.delimiters[1]
+    this.singleByte =
+      options.delimiters.length === 1 && first?.length === 1
+        ? (first[0] ?? -1)
+        : -1
+    this.lineMode =
+      options.delimiters.length === 2 &&
+      first?.length === 2 &&
+      first[0] === 13 &&
+      first[1] === 10 &&
+      second?.length === 1 &&
+      second[0] === 10
+    this.matched = first ?? Uint8Array.of(0)
     this.lead = 0
     this.searched = 0
   }
@@ -177,28 +200,114 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     input: ByteBuf,
     out: ByteBuf[],
   ): void {
-    const from =
-      input.readerIndex +
-      Math.max(0, Math.min(this.searched, input.readableBytes) - this.tail)
-    const index = this.nearest(input, from)
-    if (index === -1) {
-      this.overflow(input)
+    const singleByte = this.singleByte
+    if (singleByte >= 0) {
+      this.decodeByte(input, out, singleByte)
       return
     }
 
-    this.searched = 0
-
-    const frameLength = index - input.readerIndex
-    const delimiterLength = this.matched.length
-    if (frameLength > this.maxFrameLength) {
-      throw new DecoderError('Frame is too large')
+    if (this.lineMode) {
+      this.decodeLines(input, out)
+      return
     }
 
-    if (this.stripDelimiter) {
-      out.push(this.takeFrame(input, frameLength))
-      input.skipBytes(delimiterLength)
-    } else {
-      out.push(this.takeFrame(input, frameLength + delimiterLength))
+    for (;;) {
+      const from =
+        input.readerIndex +
+        Math.max(0, Math.min(this.searched, input.readableBytes) - this.tail)
+      const index = this.nearest(input, from)
+      if (index === -1) {
+        this.overflow(input)
+        return
+      }
+
+      this.searched = 0
+
+      const frameLength = index - input.readerIndex
+      const delimiterLength = this.matched.length
+      if (frameLength > this.maxFrameLength) {
+        throw new DecoderError('Frame is too large')
+      }
+
+      if (this.stripDelimiter) {
+        out.push(this.takeFrame(input, frameLength))
+        input.skipBytes(delimiterLength)
+      } else {
+        out.push(this.takeFrame(input, frameLength + delimiterLength))
+      }
+    }
+  }
+
+  /**
+   * Extracts every complete frame ended by a single byte
+   * @param input bytes gathered so far
+   * @param out where finished frames go
+   * @param byte delimiter byte
+   */
+  private decodeByte(input: ByteBuf, out: ByteBuf[], byte: number): void {
+    const max = this.maxFrameLength
+    const strip = this.stripDelimiter
+
+    for (;;) {
+      const start = input.readerIndex
+      const readable = input.readableBytes
+      if (readable === 0) return
+
+      const from = start + Math.min(this.searched, readable)
+      const index = input.indexOf(byte, from)
+      if (index === -1) {
+        this.overflow(input)
+        return
+      }
+
+      this.searched = 0
+      const frameLength = index - start
+      if (frameLength > max) throw new DecoderError('Frame is too large')
+
+      if (strip) {
+        out.push(this.takeFrame(input, frameLength))
+        input.skipBytes(1)
+      } else {
+        out.push(this.takeFrame(input, frameLength + 1))
+      }
+    }
+  }
+
+  /**
+   * Extracts every complete CRLF or LF line in one pass per line
+   * @param input bytes gathered so far
+   * @param out where finished frames go
+   */
+  private decodeLines(input: ByteBuf, out: ByteBuf[]): void {
+    const max = this.maxFrameLength
+    const strip = this.stripDelimiter
+    const bytes = input.array
+    const base = input.arrayOffset
+
+    for (;;) {
+      const start = input.readerIndex
+      const readable = input.readableBytes
+      if (readable === 0) return
+
+      const from = start + Math.min(this.searched, readable)
+      const lf = input.indexOf(10, from)
+      if (lf === -1) {
+        this.overflow(input)
+        return
+      }
+
+      this.searched = 0
+      const crlf = lf > start && bytes[base + lf - 1] === 13
+      const frameLength = (crlf ? lf - 1 : lf) - start
+      const delimiterLength = crlf ? 2 : 1
+      if (frameLength > max) throw new DecoderError('Frame is too large')
+
+      if (strip) {
+        out.push(this.takeFrame(input, frameLength))
+        input.skipBytes(delimiterLength)
+      } else {
+        out.push(this.takeFrame(input, frameLength + delimiterLength))
+      }
     }
   }
 

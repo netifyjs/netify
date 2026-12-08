@@ -20,6 +20,11 @@ export class DatagramChannel extends Channel {
   private readonly udpTransport: DatagramTransport
 
   /**
+   * Outbound queue paired with this channel
+   */
+  private readonly sender: DatagramOutbound
+
+  /**
    * Whether received packets are reused
    */
   private readonly pooled: boolean
@@ -30,9 +35,9 @@ export class DatagramChannel extends Channel {
   private spare: DatagramPacket | null
 
   /**
-   * Who sent the last datagram, or null
+   * Direct-mapped cache of recent senders keyed by low port bits
    */
-  private lastSender: PacketAddress | null
+  private readonly senders: (PacketAddress | undefined)[]
 
   /**
    * Fires read complete once the socket's burst is over
@@ -57,14 +62,19 @@ export class DatagramChannel extends Channel {
   ) {
     super(transport, { ...options, outbound: DatagramOutbound.of })
 
+    const outbound = transport.outbound
+    if (outbound === null) throw new Error('Outbound is missing')
+
     this.udpTransport = transport
+    this.sender = outbound
     this.pooled = pooled
     this.spare = null
-    this.lastSender = null
+    this.senders = new Array<PacketAddress | undefined>(256)
     this.bursting = false
     this.burstEnd = (): void => {
       this.bursting = false
       this.completeRead()
+      this.sender.endBurst()
     }
     transport.bind(this)
   }
@@ -75,11 +85,13 @@ export class DatagramChannel extends Channel {
    * @param size bytes it counts for
    */
   public override receive(message: unknown, size: number): void {
-    this.receivePart(message, size)
-    if (this.bursting) return
+    if (!this.bursting) {
+      this.bursting = true
+      this.sender.beginBurst()
+      setImmediate(this.burstEnd)
+    }
 
-    this.bursting = true
-    setImmediate(this.burstEnd)
+    this.receivePart(message, size)
   }
 
   /**
@@ -94,7 +106,7 @@ export class DatagramChannel extends Channel {
     port: number,
   ): void {
     const sender = this.senderOf(hostname, port)
-    if (!this.pooled || this.isReadPaused) {
+    if (!this.pooled || this.isReadPaused || this.isReading) {
       this.receive(
         new DatagramPacket(ByteBuf.wrap(bytes), null, sender),
         bytes.length,
@@ -208,11 +220,12 @@ export class DatagramChannel extends Channel {
    * @param port the sender's port
    */
   private senderOf(hostname: string, port: number): PacketAddress {
-    const last = this.lastSender
-    if (last?.port === port && last.hostname === hostname) return last
+    const slot = port & 255
+    const cached = this.senders[slot]
+    if (cached?.port === port && cached.hostname === hostname) return cached
 
     const sender: PacketAddress = { hostname, port }
-    this.lastSender = sender
+    this.senders[slot] = sender
     return sender
   }
 }

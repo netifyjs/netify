@@ -360,6 +360,11 @@ export class ReliablePeer {
   public closing: boolean
 
   /**
+   * Whether this peer is already queued in the handler's dirty set
+   */
+  public dirty: boolean
+
+  /**
    * Your own data, the handler never touches it
    */
   public data: unknown
@@ -746,6 +751,7 @@ export class ReliablePeer {
     this.lastSentAt = Number.NEGATIVE_INFINITY
     this.failed = false
     this.closing = false
+    this.dirty = false
     this.restingIn = -1
     this.data = null
     this.cipher = null
@@ -866,7 +872,12 @@ export class ReliablePeer {
     const reason = this.refusal(target, bytes)
     if (reason !== null) throw new RangeError(reason)
 
-    target.enqueue(lane, target.reliable ? this.split(bytes) : [bytes])
+    if (bytes.length <= this.payloadSize || !target.reliable) {
+      target.enqueueOne(lane, bytes)
+    } else {
+      target.enqueue(lane, this.split(bytes))
+    }
+
     this.wake(this)
   }
 
@@ -895,7 +906,10 @@ export class ReliablePeer {
       return 'Message is too large'
     }
 
-    const pieces = Math.max(1, Math.ceil(bytes.length / this.payloadSize))
+    const pieces =
+      bytes.length <= this.payloadSize
+        ? 1
+        : Math.ceil(bytes.length / this.payloadSize)
     const cost = bytes.length + pieces * Lane.messageOverhead
     if (lane.queuedBytes + cost > this.options.maxQueuedBytes) {
       return 'Send queue is full'
@@ -1662,7 +1676,9 @@ export class ReliablePeer {
         shift += 7
       }
 
-      if (offset + length > end) return Receipt.malformed
+      if (offset + length > end || length > this.options.maxMessageSize) {
+        return Receipt.malformed
+      }
 
       this.readingLane = laneIndex
       const taken = lane.receive(

@@ -54,11 +54,29 @@ export abstract class HttpMessage {
    * Content-Length as a number, or null
    */
   public contentLength(): number | null {
-    const value = this.headers.get('content-length')?.trim() ?? ''
-    if (!/^\d+$/.test(value)) return null
+    const raw = this.headers.get('content-length')
+    if (raw === null) return null
 
-    const length = Number(value)
-    return Number.isSafeInteger(length) ? length : null
+    const trimmed = raw.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const length = Number(trimmed)
+      return Number.isSafeInteger(length) ? length : null
+    }
+
+    if (!trimmed.includes(',')) return null
+
+    let agreed: number | null = null
+    for (const part of trimmed.split(',')) {
+      const text = part.trim()
+      if (!/^\d+$/.test(text)) return null
+
+      const value = Number(text)
+      if (!Number.isSafeInteger(value)) return null
+      if (agreed === null) agreed = value
+      else if (agreed !== value) return null
+    }
+
+    return agreed
   }
 
   /**

@@ -26,7 +26,12 @@ export class FlushScheduler {
   /**
    * Flushes waiting for the end of this turn, each target asks once
    */
-  private readonly due: Flushable[]
+  private due: Flushable[]
+
+  /**
+   * Spare array swapped in during a sweep
+   */
+  private spare: Flushable[]
 
   /**
    * Whether a sweep is already on its way
@@ -54,15 +59,20 @@ export class FlushScheduler {
   public constructor() {
     this.reads = 0
     this.due = []
+    this.spare = []
     this.booked = false
     this.delayed = new Map<number, Set<Flushable>>()
     this.sweep = (): void => {
       const due = this.due
+      this.due = this.spare
+      this.spare = due
       this.booked = false
 
-      for (const target of due) target.send()
-
-      due.length = 0
+      try {
+        for (const target of due) target.send()
+      } finally {
+        due.length = 0
+      }
     }
     this.expire = (delay: number): void => {
       const waiting = this.delayed.get(delay)

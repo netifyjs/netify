@@ -198,6 +198,16 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   private lent: boolean[]
 
   /**
+   * Single waiting message before the queue is used, or null
+   */
+  private pending: Queued | null
+
+  /**
+   * Whether the single waiting message is lent for the read
+   */
+  private pendingLent: boolean
+
+  /**
    * Index of the oldest waiting message
    */
   private first: number
@@ -226,6 +236,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * Whether a flush was asked for and not yet sent
    */
   private wanted: boolean
+
+  /**
+   * Whether this outbound is currently tracked in the shared due set
+   */
+  private inDue: boolean
 
   /**
    * Whether the channel's own read is running
@@ -270,12 +285,15 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.waiters = []
     this.queue = []
     this.lent = []
+    this.pending = null
+    this.pendingLent = false
     this.first = 0
     this.lending = 0
     this.size = 0
     this.written = 0
     this.writable = true
     this.wanted = false
+    this.inDue = false
     this.inside = false
     this.blocked = false
     this.parked = false
@@ -329,17 +347,17 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * @param message a frame, a ByteBuf, bytes or a string
    */
   public write(message: unknown): void {
-    if (message instanceof Uint8Array) {
+    if (message instanceof BinaryWebSocketFrame) {
+      this.addBuffer(message.content)
+    } else if (message instanceof Uint8Array) {
       this.add(message, message.length, false)
     } else if (typeof message === 'string') {
       this.add(message, message.length, false)
-    } else if (message instanceof ByteBuf) {
-      this.addBuffer(message)
-    } else if (message instanceof BinaryWebSocketFrame) {
-      this.addBuffer(message.content)
     } else if (message instanceof TextWebSocketFrame) {
       const text = message.text()
       this.add(text, text.length, false)
+    } else if (message instanceof ByteBuf) {
+      this.addBuffer(message)
     } else if (message instanceof PingWebSocketFrame) {
       const control = ControlMessage.ping(
         message.content.toUint8Array().slice(),
@@ -382,7 +400,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (this.failure !== null || this.size === 0 || this.wanted) return
 
     this.wanted = true
-    WebSocketOutbound.due.add(this)
+    if (this.subscribed.size > 0) {
+      this.inDue = true
+      WebSocketOutbound.due.add(this)
+    }
+
     if (this.limits.flushDelay > 0) {
       FlushScheduler.shared.later(this, this.limits.flushDelay)
       return
@@ -410,7 +432,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (!this.wanted) return
 
     this.wanted = false
-    WebSocketOutbound.due.delete(this)
+    if (this.inDue) {
+      this.inDue = false
+      WebSocketOutbound.due.delete(this)
+    }
+
     if (this.failure !== null || this.blocked) return
 
     this.push()
@@ -453,13 +479,19 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
 
     this.failure = error
     this.wanted = false
-    WebSocketOutbound.due.delete(this)
+    if (this.inDue) {
+      this.inDue = false
+      WebSocketOutbound.due.delete(this)
+    }
+
     FlushScheduler.shared.cancel(this)
     for (const topic of this.subscribed) this.topics.leave(topic, this)
     this.subscribed.clear()
     this.parked = false
     this.queue = []
     this.lent = []
+    this.pending = null
+    this.pendingLent = false
     this.first = 0
     this.lending = 0
     this.size = 0
@@ -496,6 +528,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (this.failure !== null) return false
 
     this.subscribed.add(topic)
+    if (this.wanted && !this.inDue) {
+      this.inDue = true
+      WebSocketOutbound.due.add(this)
+    }
+
     this.topics.join(topic, this)
     if (!this.parked) return this.socket.subscribe(topic)
 
@@ -554,6 +591,22 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       return
     }
 
+    if (this.pending === null && this.queue.length === 0) {
+      this.pending = message
+      this.pendingLent = lent
+      if (lent) this.lending += 1
+      this.size += size
+      this.refresh()
+      return
+    }
+
+    if (this.pending !== null) {
+      this.queue.push(this.pending)
+      this.lent.push(this.pendingLent)
+      this.pending = null
+      this.pendingLent = false
+    }
+
     this.queue.push(message)
     this.lent.push(lent)
     if (lent) this.lending += 1
@@ -565,12 +618,58 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * Hands queued messages to Bun, corked if there's more than one
    */
   private push(): void {
+    if (this.pending !== null) {
+      this.pushPending(this.pending)
+      return
+    }
+
     if (this.inside || this.queue.length - this.first < 2) {
       this.pushAll()
       return
     }
 
     this.socket.cork(this.sender)
+  }
+
+  /**
+   * Hands the single waiting message straight to Bun
+   * @param message the waiting message
+   */
+  private pushPending(message: Queued): void {
+    const status = this.attempt(message)
+    if (status === 'closed') {
+      this.events.failed(new Error('Channel is closed'))
+      return
+    }
+
+    if (status === 'refused') {
+      this.block()
+      return
+    }
+
+    const size =
+      message instanceof ControlMessage ? message.size : message.length
+    this.pending = null
+    if (this.pendingLent) {
+      this.pendingLent = false
+      this.lending -= 1
+    }
+
+    this.written += size
+    this.size -= size
+    if (this.waiters.length > 0) this.settleWaiters()
+
+    if (message instanceof ControlMessage && message.kind === 'close') {
+      this.fail(new Error('Channel is closed'))
+      return
+    }
+
+    if (status === 'taken') {
+      this.block()
+      return
+    }
+
+    this.caughtUp()
   }
 
   /**
@@ -665,7 +764,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
 
     this.written += size
     this.size -= size
-    this.settleWaiters()
+    if (this.waiters.length > 0) this.settleWaiters()
   }
 
   /**
@@ -715,6 +814,15 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    */
   private keep(): void {
     if (this.lending === 0) return
+    if (this.pending !== null) {
+      if (this.pendingLent && this.pending instanceof Uint8Array) {
+        this.pending = this.pending.slice()
+        this.pendingLent = false
+      }
+
+      this.lending = 0
+      return
+    }
 
     for (let index = this.first; index < this.queue.length; index++) {
       const message = this.queue[index]

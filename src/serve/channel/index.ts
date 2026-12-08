@@ -103,7 +103,7 @@ export class WebSocketChannel extends Channel {
    * @param bytes the message
    */
   public receiveBinary(bytes: Uint8Array): void {
-    if (!this.pooled || this.isReadPaused) {
+    if (!this.pooled || this.isReadPaused || this.isReading) {
       this.receive(new BinaryWebSocketFrame(ByteBuf.wrap(bytes)), bytes.length)
       return
     }

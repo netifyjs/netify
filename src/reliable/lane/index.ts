@@ -452,6 +452,26 @@ export class Lane {
   }
 
   /**
+   * Queues a single unfragmented message
+   * @param lane this lane's number
+   * @param payload the message bytes
+   */
+  public enqueueOne(lane: number, payload: Uint8Array): void {
+    this.queue.push({
+      lane,
+      id: this.nextId,
+      index: 0,
+      count: 1,
+      payload,
+      lastSent: Number.NEGATIVE_INFINITY,
+      sends: 0,
+      acked: false,
+    })
+    this.nextId = (this.nextId + 1) & 0xffff
+    this.queuedBytes += payload.length + Lane.messageOverhead
+  }
+
+  /**
    * Queues a message, already cut into fragments if it needed it
    * @param lane this lane's number
    * @param pieces the message, one piece unless it was fragmented
@@ -670,6 +690,8 @@ export class Lane {
     payload: Uint8Array,
     deliver: Deliver,
   ): boolean {
+    if (payload.length > this.maxMessageSize) return false
+
     const ahead = (id - this.nextDeliver) & 0xffff
     if (ahead >= 0x8000) return true
     if (ahead >= this.window) return false
@@ -679,12 +701,15 @@ export class Lane {
       return true
     }
 
-    if (ahead === 0 && count === 1) {
+    if (ahead === 0 && count === 1 && index === 0) {
       deliver(payload)
       this.nextDeliver = (this.nextDeliver + 1) & 0xffff
     } else {
+      if (this.heldBytes + payload.length > this.maxHeldBytes) return false
+
       const slot = id & (this.held.length - 1)
       this.held[slot] = { index, count, payload: payload.slice() }
+      this.heldBytes += payload.length
       if (ahead !== this.ready) return true
     }
 
@@ -710,24 +735,55 @@ export class Lane {
     while (ready > 0) {
       const first = this.nextDeliver
       const head = held[first & mask]
-      if (head === undefined || head.count > ready) break
+      if (head === undefined) break
+      if (head.index !== 0) {
+        held[first & mask] = undefined
+        this.heldBytes -= head.payload.length
+        this.nextDeliver = (first + 1) & 0xffff
+        ready -= 1
+        continue
+      }
 
-      this.nextDeliver = (first + head.count) & 0xffff
-      ready -= head.count
+      if (head.count > ready) break
       if (head.count === 1) {
         held[first & mask] = undefined
+        this.heldBytes -= head.payload.length
+        this.nextDeliver = (first + 1) & 0xffff
+        ready -= 1
         deliver(head.payload)
         continue
       }
 
       const pieces: Piece[] = []
+      let total = 0
+      let valid = true
       for (let offset = 0; offset < head.count; offset++) {
         const piece = held[(first + offset) & mask]
-        held[(first + offset) & mask] = undefined
-        if (piece !== undefined) pieces.push(piece)
+        if (piece?.index !== offset || piece.count !== head.count) {
+          valid = false
+          break
+        }
+
+        total += piece.payload.length
+        pieces.push(piece)
       }
 
-      deliver(Lane.join(pieces))
+      if (!valid) {
+        held[first & mask] = undefined
+        this.heldBytes -= head.payload.length
+        this.nextDeliver = (first + 1) & 0xffff
+        ready -= 1
+        continue
+      }
+
+      for (let offset = 0; offset < head.count; offset++) {
+        held[(first + offset) & mask] = undefined
+      }
+
+      this.heldBytes -= total
+      this.nextDeliver = (first + head.count) & 0xffff
+      ready -= head.count
+      if (total <= this.maxMessageSize) deliver(Lane.join(pieces))
     }
 
     this.ready = ready

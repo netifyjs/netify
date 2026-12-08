@@ -1,5 +1,6 @@
 import type { HeadersInit, Server } from 'bun'
 
+import { Admission } from '../../bootstrap/admission/index.ts'
 import type { Logger } from '../../logger/index.ts'
 import type { WebSocketState } from '../transport/index.ts'
 
@@ -107,10 +108,11 @@ export class UpgradeGate {
    * @param address the peer's IP, as the gate counted it
    */
   public release(address: string): void {
+    const group = Admission.groupOf(address)
     this.open -= 1
-    const left = (this.perAddress.get(address) ?? 1) - 1
-    if (left <= 0) this.perAddress.delete(address)
-    else this.perAddress.set(address, left)
+    const left = (this.perAddress.get(group) ?? 1) - 1
+    if (left <= 0) this.perAddress.delete(group)
+    else this.perAddress.set(group, left)
   }
 
   /**
@@ -131,17 +133,18 @@ export class UpgradeGate {
     }
 
     const address = server.requestIP(request)?.address ?? ''
+    const group = Admission.groupOf(address)
     if (this.open >= maxConnections) {
       return new Response(null, { status: 503 })
     }
 
-    const fromAddress = this.perAddress.get(address) ?? 0
+    const fromAddress = this.perAddress.get(group) ?? 0
     if (fromAddress >= maxConnectionsPerAddress) {
       return new Response(null, { status: 429 })
     }
 
     this.open += 1
-    this.perAddress.set(address, fromAddress + 1)
+    this.perAddress.set(group, fromAddress + 1)
     if (upgrade === null) {
       return this.accept(request, server, url, address, null, null)
     }

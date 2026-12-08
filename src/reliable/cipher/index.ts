@@ -224,6 +224,10 @@ export class PacketCipher {
    */
   public seal(packet: Uint8Array): Uint8Array {
     const counter = this.counter
+    if (counter >= Number.MAX_SAFE_INTEGER) {
+      throw new Error('Packet counter is exhausted')
+    }
+
     this.counter += 1
     const nonce = this.nonce
     nonce.writeUInt32BE(Math.floor(counter / 0x1_0000_0000), 4)
@@ -266,8 +270,13 @@ export class PacketCipher {
       return null
     }
 
-    const counter =
-      nonce.readUInt32BE(4) * 0x1_0000_0000 + nonce.readUInt32BE(8)
+    const high = nonce.readUInt32BE(4)
+    if (high >= 0x20_0000) {
+      this.refusals += 1
+      return null
+    }
+
+    const counter = high * 0x1_0000_0000 + nonce.readUInt32BE(8)
     if (!this.admit(counter)) {
       this.refusals += 1
       return null
@@ -291,10 +300,12 @@ export class PacketCipher {
       return true
     }
 
-    const first =
-      counter - newest > replayWindow ? counter - replayWindow : newest
-    for (let skipped = first + 1; skipped < counter; skipped++) {
-      opened[skipped & (replayWindow - 1)] = 0
+    if (counter - newest >= replayWindow) {
+      opened.fill(0)
+    } else {
+      for (let skipped = newest + 1; skipped < counter; skipped++) {
+        opened[skipped & (replayWindow - 1)] = 0
+      }
     }
 
     opened[slot] = 1

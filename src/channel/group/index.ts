@@ -103,10 +103,14 @@ export class ChannelGroup implements Iterable<Channel> {
     matcher: ChannelMatcher | null = null,
   ): number {
     const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
-    let count = 0
+    if (matcher === null) {
+      for (const channel of this.channels) channel.send(shared)
+      return this.channels.size
+    }
 
+    let count = 0
     for (const channel of this.channels) {
-      if (matcher !== null && !matcher(channel)) continue
+      if (!matcher(channel)) continue
 
       channel.send(shared)
       count += 1

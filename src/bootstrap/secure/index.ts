@@ -52,8 +52,8 @@ export class SecureDispatcher extends Dispatcher {
        * Starts the clock, then builds the channel
        */
       open: (socket: Socket<SocketData>): void => {
-        this.arm(socket)
         this.open(socket)
+        if (socket.data !== undefined) this.arm(socket)
       },
       /**
        * Stops the clock on a finished handshake
@@ -80,6 +80,7 @@ export class SecureDispatcher extends Dispatcher {
       this.handshaking.delete(socket)
       socket.terminate()
     }, this.handshakeTimeout)
+    timer.unref()
 
     this.handshaking.set(socket, timer)
   }

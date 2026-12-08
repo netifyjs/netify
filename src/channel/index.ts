@@ -252,6 +252,11 @@ export class Channel {
   private reading: boolean
 
   /**
+   * Whether the backlog drain loop is running right now
+   */
+  private releasing: boolean
+
+  /**
    * Whether channelActive fired and channelInactive hasn't
    */
   private active: boolean
@@ -299,6 +304,7 @@ export class Channel {
     this.received = 0
     this.pauses = 0
     this.reading = false
+    this.releasing = false
     this.active = false
     this.shutting = false
     this.finished = false
@@ -353,6 +359,13 @@ export class Channel {
    */
   public get isWritable(): boolean {
     return this.outbound.isWritable
+  }
+
+  /**
+   * Whether a read is running on this channel right now
+   */
+  protected get isReading(): boolean {
+    return this.reading
   }
 
   /**
@@ -430,14 +443,16 @@ export class Channel {
    * @param message what to send
    */
   public write(message: unknown): void {
-    this.pipeline.write(message)
+    if (this.pipeline.writesToSocket) this.queueOutbound(message)
+    else this.pipeline.write(message)
   }
 
   /**
    * Asks for everything written so far to go out
    */
   public flush(): void {
-    this.pipeline.flush()
+    if (this.pipeline.flushesToSocket) this.outbound.flush()
+    else this.pipeline.flush()
   }
 
   /**
@@ -445,7 +460,30 @@ export class Channel {
    * @param message what to send
    */
   public writeAndFlush(message: unknown): void {
-    this.pipeline.writeAndFlush(message)
+    if (this.pipeline.writesToSocket) this.queueOutbound(message)
+    else this.pipeline.write(message)
+
+    if (this.pipeline.flushesToSocket) this.outbound.flush()
+    else this.pipeline.flush()
+  }
+
+  /**
+   * Queues a message straight onto the outbound side, forwarding errors to the pipeline
+   * @param message what to send
+   */
+  public queueOutbound(message: unknown): void {
+    try {
+      this.outbound.write(message)
+    } catch (error) {
+      this.pipeline.fireExceptionCaught(error)
+    }
+  }
+
+  /**
+   * Flushes the outbound side directly
+   */
+  public flushDirect(): void {
+    this.outbound.flush()
   }
 
   /**
@@ -659,7 +697,13 @@ export class Channel {
       this.reading = false
     }
 
-    if (this.first < this.backlog.length && this.pauses === 0) this.release()
+    if (
+      this.first < this.backlog.length &&
+      !this.releasing &&
+      this.pauses === 0
+    ) {
+      this.release()
+    }
   }
 
   /**
@@ -689,24 +733,30 @@ export class Channel {
    * Hands held reads to the pipeline while it isn't paused
    */
   private release(): void {
-    while (
-      this.first < this.backlog.length &&
-      this.pauses === 0 &&
-      !this.reading &&
-      !this.finished
-    ) {
-      const held = this.backlog[this.first]
-      this.first += 1
-      if (held === undefined) continue
+    if (this.releasing) return
 
-      this.backlogBytes -= held.size
-      this.read(held.message, held.resume, true)
+    this.releasing = true
+    try {
+      while (
+        this.first < this.backlog.length &&
+        this.pauses === 0 &&
+        !this.reading &&
+        !this.finished
+      ) {
+        const held = this.backlog[this.first]
+        this.first += 1
+        if (held === undefined) continue
+
+        this.backlogBytes -= held.size
+        this.read(held.message, held.resume, true)
+      }
+    } finally {
+      this.releasing = false
+      if (this.first >= this.backlog.length) {
+        this.backlog = []
+        this.first = 0
+      }
     }
-
-    if (this.first < this.backlog.length) return
-
-    this.backlog = []
-    this.first = 0
   }
 
   /**

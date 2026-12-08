@@ -1275,8 +1275,9 @@ export class ShardLink {
     this.idle = null
     this.closed = false
     this.flusher = (): void => {
-      for (const peer of this.dirty) this.transmit(peer)
+      const peers = [...this.dirty]
       this.dirty.clear()
+      for (const peer of peers) this.transmit(peer)
     }
 
     this.responders.set(
@@ -2387,7 +2388,14 @@ export class ShardLink {
     for (let start = 0; start < queue.length; start += limit) {
       const batch =
         queue.length <= limit ? queue : queue.slice(start, start + limit)
-      const bytes = serialize(batch, { binaryType: 'nodebuffer' })
+      let bytes: Uint8Array
+      try {
+        bytes = serialize(batch, { binaryType: 'nodebuffer' })
+      } catch {
+        this.frameSingly(peer, batch)
+        continue
+      }
+
       if (bytes.length <= this.maxMessageSize) {
         this.emit(peer, ShardLink.messageKind, bytes)
       } else {
@@ -2403,7 +2411,18 @@ export class ShardLink {
    */
   private frameSingly(peer: Peer, batch: readonly ShardMessage[]): void {
     for (const message of batch) {
-      const single = serialize([message], { binaryType: 'nodebuffer' })
+      let single: Uint8Array
+      try {
+        single = serialize([message], { binaryType: 'nodebuffer' })
+      } catch (err) {
+        this.logger.warn({ err }, 'Shard message could not be serialised')
+        if (message.kind === 'request') {
+          this.settle(message.id, null, 'Message could not be serialised')
+        }
+
+        continue
+      }
+
       if (single.length <= this.maxMessageSize) {
         this.emit(peer, ShardLink.messageKind, single)
       } else if (message.kind === 'request') {

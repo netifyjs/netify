@@ -1,5 +1,10 @@
 import type { Bootstrap, ConnectOptions } from '../client/index.ts'
-import type { Channel } from '../../channel/index.ts'
+import {
+  AttributeKey,
+  AttributeMap,
+  type Channel,
+} from '../../channel/index.ts'
+import type { ChannelSetup } from '../../channel/setup/index.ts'
 
 /**
  * Exponential backoff settings, all optional
@@ -97,14 +102,30 @@ export class ReconnectingClient {
   private static readonly settledAfter: number = 1000
 
   /**
+   * Where each of its channels points back to it
+   */
+  private static readonly key: AttributeKey<ReconnectingClient> =
+    new AttributeKey<ReconnectingClient>('netify:reconnect')
+
+  /**
+   * State that outlives each connection
+   */
+  public readonly attributes: AttributeMap
+
+  /**
    * Set up with handlers already, used for connect
    */
   private readonly bootstrap: Bootstrap
 
   /**
+   * Marks each new channel as one of its own
+   */
+  private readonly tag: ChannelSetup
+
+  /**
    * Where it reconnects to
    */
-  private readonly address: ConnectOptions
+  private address: ConnectOptions
 
   /**
    * Retry timing with defaults filled in
@@ -164,6 +185,10 @@ export class ReconnectingClient {
 
     this.bootstrap = bootstrap
     this.address = address
+    this.attributes = new AttributeMap()
+    this.tag = (channel: Channel): void => {
+      channel.attributes.set<ReconnectingClient>(ReconnectingClient.key, this)
+    }
     this.events = events
     this.backoff = {
       initialDelay: options.initialDelay ?? 100,
@@ -195,6 +220,21 @@ export class ReconnectingClient {
     if ((options.maxAttempts ?? 1) < 1) return 'Attempts are invalid'
 
     return null
+  }
+
+  /**
+   * The client that opened a channel, or null
+   * @param channel any connection
+   */
+  public static of(channel: Channel): ReconnectingClient | null {
+    return channel.attributes.get<ReconnectingClient>(ReconnectingClient.key)
+  }
+
+  /**
+   * Where it connects to now
+   */
+  public get target(): ConnectOptions {
+    return this.address
   }
 
   /**
@@ -255,6 +295,29 @@ export class ReconnectingClient {
   }
 
   /**
+   * Hangs up and connects somewhere else straight away
+   * @param address the new target
+   */
+  public redirect(address: ConnectOptions): void {
+    if (!this.running) throw new Error('Client is stopped')
+
+    this.address = address
+    this.attempts = 0
+    this.run += 1
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.timer = null
+
+    const channel = this.current
+    this.current = null
+    if (channel !== null) {
+      this.events.onDisconnect?.(channel)
+      void channel.close()
+    }
+
+    void this.attempt()
+  }
+
+  /**
    * One connect try, closing the result if stop came in meanwhile
    */
   private async attempt(): Promise<void> {
@@ -264,7 +327,7 @@ export class ReconnectingClient {
     const run = this.run
     let channel: Channel
     try {
-      channel = await this.bootstrap.connect(this.address)
+      channel = await this.bootstrap.connect(this.address, this.tag)
     } catch (error) {
       if (run === this.run) this.retry(error)
       return

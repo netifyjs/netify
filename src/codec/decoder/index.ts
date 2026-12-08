@@ -130,6 +130,19 @@ export abstract class ByteToMessageDecoder<
       return
     }
 
+    if (
+      (this.busy || this.waiting !== null) &&
+      (this.cumulation?.readableBytes ?? 0) + message.readableBytes >
+        this.maxCumulation
+    ) {
+      this.cumulation = null
+      for (const item of this.held) ByteToMessageDecoder.recycle(item)
+      this.held = []
+      context.fireExceptionCaught(new DecoderError('Buffer is full'))
+      void context.close()
+      return
+    }
+
     this.cumulate(message)
     if (this.busy || this.waiting !== null) return
 
@@ -177,13 +190,22 @@ export abstract class ByteToMessageDecoder<
     }
 
     const batch = this.batch
-    if (
-      batch !== null &&
-      input !== null &&
-      this.position < batch.length &&
-      this.rewind?.(input, batch[this.position] as O) === true
-    ) {
-      this.batch = null
+    this.batch = null
+    if (batch !== null && this.position < batch.length) {
+      if (
+        input !== null &&
+        this.rewind?.(input, batch[this.position] as O) === true
+      ) {
+        for (let rest = this.position; rest < batch.length; rest++) {
+          ByteToMessageDecoder.recycle(batch[rest])
+        }
+      } else {
+        for (let rest = this.position; rest < batch.length; rest++) {
+          const item = batch[rest]
+          context.fireChannelRead(item)
+          ByteToMessageDecoder.recycle(item)
+        }
+      }
     }
 
     if (input?.isReadable() === true) context.fireChannelRead(input)
@@ -365,6 +387,8 @@ export abstract class ByteToMessageDecoder<
 
       if (failure !== null) {
         this.cumulation = null
+        for (const item of this.held) ByteToMessageDecoder.recycle(item)
+        this.held = []
         context.fireExceptionCaught(failure)
         void context.close()
         return
@@ -399,13 +423,7 @@ export abstract class ByteToMessageDecoder<
         return
       }
 
-      if (tracked && this.batch !== out) {
-        for (let rest = index + 1; rest < out.length; rest++) {
-          ByteToMessageDecoder.recycle(out[rest])
-        }
-
-        return
-      }
+      if (tracked && this.batch !== out) return
     }
 
     if (tracked) this.batch = null

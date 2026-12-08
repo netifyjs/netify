@@ -278,6 +278,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private borrowedTo: number
 
   /**
+   * Queued entries still lent from the current read
+   */
+  private lending: number
+
+  /**
    * Bytes waiting in total
    */
   private size: number
@@ -356,6 +361,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.borrowedBytes = null
     this.borrowedFrom = 0
     this.borrowedTo = 0
+    this.lending = 0
     this.size = 0
     this.written = 0
     this.writable = true
@@ -436,7 +442,13 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * @param size bytes wanted
    */
   public reserve(size: number): number {
-    if (this.failure !== null || size > StreamOutbound.stagingLimit) return -1
+    if (
+      this.failure !== null ||
+      size <= 0 ||
+      size > StreamOutbound.stagingLimit
+    ) {
+      return -1
+    }
     if (this.size + size > this.limits.maxPendingBytes) return -1
 
     let arena = this.arena
@@ -462,6 +474,10 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       if (arena !== null && arena.top === this.stagedTo) arena.top -= back
       this.stagedTo -= back
       this.size -= back
+      if (this.stagedTo === this.stagedFrom) {
+        this.close()
+        return
+      }
     }
 
     if (this.writable && this.size > this.limits.highWaterMark) {
@@ -558,6 +574,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.entries = []
     this.first = 0
     this.borrowedBytes = null
+    this.lending = 0
     this.size = 0
     for (const waiter of this.waiters.splice(0)) waiter.result.reject(error)
   }
@@ -589,7 +606,12 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     const offset =
       length <= StreamOutbound.stagingLimit ? this.reserve(length) : -1
     if (offset >= 0) {
-      ByteBuf.copyBytes(source, start, this.staging, offset, length)
+      if (start === 0 && length === source.length && length >= 24) {
+        this.staging.set(source, offset)
+      } else {
+        ByteBuf.copyBytes(source, start, this.staging, offset, length)
+      }
+
       this.commit()
       return
     }
@@ -761,6 +783,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       }
 
       remaining -= entry.bytes.length
+      if (entry.lent) this.lending -= 1
       entry.arena?.release()
       this.first += 1
     }
@@ -785,6 +808,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.resize(-taken)
 
     const waiters = this.waiters
+    if (waiters.length === 0) return
+
     let settled = 0
     while (settled < waiters.length) {
       const waiter = waiters[settled]
@@ -802,6 +827,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    */
   private keep(): void {
     this.lend()
+    if (this.lending === 0) return
+
     for (let index = this.first; index < this.entries.length; index++) {
       const entry = this.entries[index]
       if (entry?.lent !== true) continue
@@ -809,6 +836,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       entry.bytes = entry.bytes.slice()
       entry.lent = false
     }
+
+    this.lending = 0
   }
 
   /**
@@ -823,6 +852,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       arena: null,
       lent: true,
     })
+    this.lending += 1
     this.borrowedBytes = null
   }
 
