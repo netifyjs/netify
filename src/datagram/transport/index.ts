@@ -113,7 +113,7 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Packets dropped on the way out
+   * Packets dropped on the way in or out
    */
   public get dropped(): number {
     return this.lost

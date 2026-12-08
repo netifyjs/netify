@@ -56,6 +56,7 @@ export type {
   Flushable,
   LifecycleCallbacks,
   Outbound,
+  OutboundDecorator,
   OutboundEvents,
   OutboundFactory,
   OutboundHandler,
@@ -63,6 +64,13 @@ export type {
   Outcome,
   Transport,
 } from './channel/index.ts'
+export {
+  EmbeddedCatcher,
+  EmbeddedChannel,
+  EmbeddedOutbound,
+  EmbeddedTransport,
+} from './embedded/index.ts'
+export type { EmbeddedOptions } from './embedded/index.ts'
 export { ConsoleLogger } from './logger/index.ts'
 export type {
   ConsoleLoggerOptions,

@@ -152,24 +152,26 @@ describe('StreamOutbound', (): void => {
     expect<number[]>(other.written()).toEqual(new Array<number>(300).fill(7))
   })
 
-  test('rewinds the shared slab once nothing in it is waiting', async (): Promise<void> => {
-    const stuck = new FakeTransport(0)
+  test('copies a channel that stays stalled out of the shared slab and stages the rest alone', async (): Promise<void> => {
+    const stuck = new FakeTransport(1)
     const blocked = createBuffer(stuck)
     const echo = createBuffer(new RangeTransport())
 
     stage(blocked, [5, 5])
     await flush(blocked)
-    const behind = stage(echo, [1])
+    await Bun.sleep(250)
+    const freed = stage(echo, [1])
     await flush(echo)
+    stage(blocked, [6])
+    blocked.flush()
     const still = stage(echo, [1])
     await flush(echo)
-    blocked.fail(new Error('Channel is closed'))
-    const rewound = stage(echo, [1])
-    await flush(echo)
+    stuck.budget = Number.POSITIVE_INFINITY
+    blocked.drain()
 
-    expect<number>(still).toBeGreaterThan(behind)
-    expect<number>(rewound).toBe(0)
-    expect<number[]>(stuck.written()).toEqual([])
+    expect<number[]>([freed, still]).toEqual([0, 0])
+    expect<number[]>(stuck.written()).toEqual([5, 5, 6])
+    expect<number>(blocked.pendingBytes).toBe(0)
   })
 
   test('copies a buffer lent during a read once it outlives the read', async (): Promise<void> => {

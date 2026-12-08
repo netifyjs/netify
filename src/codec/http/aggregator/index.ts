@@ -19,6 +19,11 @@ import { HttpResponseStatus } from '../status/index.ts'
  */
 export class HttpObjectAggregator extends InboundHandlerAdapter {
   /**
+   * Most a declared length reserves up front
+   */
+  public static readonly initialCapacity: number = 64 * 1024
+
+  /**
    * Body size cap in bytes
    */
   private readonly maxContentLength: number
@@ -158,7 +163,13 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
     }
 
     if (content.content.isReadable()) {
-      this.content ??= ByteBuf.allocate(Math.max(this.expected, size))
+      this.content ??= ByteBuf.allocate(
+        Math.max(
+          size,
+          Math.min(this.expected, HttpObjectAggregator.initialCapacity),
+        ),
+        this.maxContentLength,
+      )
       this.content.writeBytes(content.content)
     }
 

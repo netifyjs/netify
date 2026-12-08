@@ -4,6 +4,7 @@ import {
   createDecipheriv,
   createPrivateKey,
   createPublicKey,
+  createSecretKey,
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
@@ -79,12 +80,12 @@ export class PacketCipher {
   /**
    * Encrypts outgoing packets
    */
-  private readonly sendKey: Buffer
+  private readonly sendKey: KeyObject
 
   /**
    * Decrypts incoming packets
    */
-  private readonly receiveKey: Buffer
+  private readonly receiveKey: KeyObject
 
   /**
    * Next nonce counter, never reused under one key
@@ -116,8 +117,8 @@ export class PacketCipher {
    * @param keys send and receive keys
    */
   public constructor(keys: SessionKeys) {
-    this.sendKey = keys.send
-    this.receiveKey = keys.receive
+    this.sendKey = createSecretKey(keys.send)
+    this.receiveKey = createSecretKey(keys.receive)
     this.counter = 0
     this.nonce = Buffer.alloc(12)
     this.newest = -1

@@ -2,12 +2,15 @@ import type { SocketListener, TCPSocketListenOptions, TLSOptions } from 'bun'
 
 import {
   Dispatcher,
+  type DispatcherEvents,
   type SocketData,
   type SocketOptions,
 } from '../dispatcher/index.ts'
 import type { Channel } from '../../channel/index.ts'
 import type { ChannelSetup } from '../../channel/setup/index.ts'
+import { Admission } from '../admission/index.ts'
 import { ServerChannel } from '../listener/index.ts'
+import { SecureDispatcher } from '../secure/index.ts'
 
 /**
  * Listen on a TCP port
@@ -59,9 +62,14 @@ export type ServerOptions = {
   readonly maxConnections?: number
 
   /**
-   * Open connections allowed from one IP, stops a single host hogging the server
+   * Open connections allowed from one IP or IPv6 /64, stops a single host hogging the server
    */
   readonly maxConnectionsPerAddress?: number
+
+  /**
+   * Milliseconds a TLS handshake may take, 10 seconds by default and 0 for no limit
+   */
+  readonly handshakeTimeout?: number
 }
 
 /**
@@ -83,6 +91,11 @@ export class ServerBootstrap {
    * Every IPv4 interface
    */
   public static readonly defaultHostname: string = '0.0.0.0'
+
+  /**
+   * Default of 10 seconds for a TLS handshake
+   */
+  public static readonly defaultHandshakeTimeout: number = 10_000
 
   /**
    * Builds each child's pipeline, or null
@@ -146,13 +159,8 @@ export class ServerBootstrap {
     }
 
     const children = new Set<Channel>()
-    const perAddress = new Map<string, number>()
-    const maxTotal =
-      this.serverSettings.maxConnections ?? Number.POSITIVE_INFINITY
-    const maxPerAddress =
-      this.serverSettings.maxConnectionsPerAddress ?? Number.POSITIVE_INFINITY
-    let open = 0
-    const dispatcher = new Dispatcher(initializer, this.childSettings, {
+    const events: DispatcherEvents = {
+      ...this.admission(),
       /**
        * Tracks the child from accept
        * @param channel the new child
@@ -175,29 +183,8 @@ export class ServerBootstrap {
       failed: (): void => {
         return
       },
-      /**
-       * Turns away connections past the overall or per IP limit
-       * @param address the peer's IP
-       */
-      admit: (address: string): boolean => {
-        const fromAddress = perAddress.get(address) ?? 0
-        if (open >= maxTotal || fromAddress >= maxPerAddress) return false
-
-        open += 1
-        perAddress.set(address, fromAddress + 1)
-        return true
-      },
-      /**
-       * Frees the slot an admitted connection held
-       * @param address the peer's IP
-       */
-      release: (address: string): void => {
-        open -= 1
-        const left = (perAddress.get(address) ?? 1) - 1
-        if (left <= 0) perAddress.delete(address)
-        else perAddress.set(address, left)
-      },
-    })
+    }
+    const dispatcher = this.dispatcher(initializer, events)
 
     let server: ServerChannel
     try {
@@ -207,6 +194,58 @@ export class ServerBootstrap {
     }
 
     return Promise.resolve(server)
+  }
+
+  /**
+   * Admission hooks for the connection limits, or none without limits
+   */
+  private admission(): Pick<DispatcherEvents, 'admit' | 'release'> {
+    const maxTotal =
+      this.serverSettings.maxConnections ?? Number.POSITIVE_INFINITY
+    const maxPerAddress =
+      this.serverSettings.maxConnectionsPerAddress ?? Number.POSITIVE_INFINITY
+    const unlimited = Number.POSITIVE_INFINITY
+    if (maxTotal === unlimited && maxPerAddress === unlimited) return {}
+
+    const admission = new Admission(maxTotal, maxPerAddress)
+    return {
+      /**
+       * Turns away connections past the overall or per peer limit
+       * @param address the peer's IP
+       */
+      admit: (address: string): boolean => admission.admit(address),
+      /**
+       * Frees the slot an admitted connection held
+       * @param address the peer's IP
+       */
+      release: (address: string): void => {
+        admission.release(address)
+      },
+    }
+  }
+
+  /**
+   * A dispatcher that times TLS handshakes, or a plain one
+   * @param initializer adds handlers to each child
+   * @param events hears about children opening
+   */
+  private dispatcher(
+    initializer: ChannelSetup,
+    events: DispatcherEvents,
+  ): Dispatcher {
+    const handshakeTimeout =
+      this.serverSettings.handshakeTimeout ??
+      ServerBootstrap.defaultHandshakeTimeout
+    if (this.serverSettings.tls === undefined || handshakeTimeout <= 0) {
+      return new Dispatcher(initializer, this.childSettings, events)
+    }
+
+    return new SecureDispatcher(
+      initializer,
+      this.childSettings,
+      events,
+      handshakeTimeout,
+    )
   }
 
   /**

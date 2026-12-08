@@ -11,6 +11,7 @@ import type { Channel } from '../../channel/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import type { Outcome } from '../../channel/handler/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
+import type { Pipeline } from '../../channel/pipeline/index.ts'
 import type { ServerChannel } from '../../bootstrap/listener/index.ts'
 import { Cluster } from '../../cluster/index.ts'
 import { LengthFieldBasedFrameDecoder } from '../../codec/length/index.ts'
@@ -418,6 +419,88 @@ type Retry = {
 }
 
 /**
+ * Keeps connections that haven't proved themselves few and their frames small
+ * @class
+ */
+class LinkGate {
+  /**
+   * Largest frame before a connection is trusted
+   */
+  public static readonly handshakeFrame: number = 256
+
+  /**
+   * Largest frame once it is
+   */
+  private readonly frameLimit: number
+
+  /**
+   * Untrusted connections allowed at once
+   */
+  private readonly limit: number
+
+  /**
+   * Untrusted connections open now
+   */
+  private strangers: number
+
+  /**
+   * @param frameLimit largest frame a trusted connection sends
+   * @param limit untrusted connections allowed at once
+   */
+  public constructor(frameLimit: number, limit: number) {
+    this.frameLimit = frameLimit
+    this.limit = limit
+    this.strangers = 0
+  }
+
+  /**
+   * Length framing that takes frames up to a size
+   * @param maxFrameLength largest frame let through
+   */
+  public static frames(maxFrameLength: number): LengthFieldBasedFrameDecoder {
+    return new LengthFieldBasedFrameDecoder({
+      /**
+       * Anything longer closes the connection
+       */
+      maxFrameLength,
+      /**
+       * Four byte length in front of each frame
+       */
+      lengthFieldLength: 4,
+      /**
+       * Handlers get the frame without its length
+       */
+      initialBytesToStrip: 4,
+    })
+  }
+
+  /**
+   * Counts a new untrusted connection, false if there are too many
+   */
+  public enter(): boolean {
+    if (this.strangers >= this.limit) return false
+
+    this.strangers += 1
+    return true
+  }
+
+  /**
+   * Stops counting an untrusted connection
+   */
+  public leave(): void {
+    this.strangers -= 1
+  }
+
+  /**
+   * Lets full sized frames through on a trusted connection
+   * @param pipeline the connection's handlers
+   */
+  public widen(pipeline: Pipeline): void {
+    pipeline.replace('frames', 'frames', LinkGate.frames(this.frameLimit))
+  }
+}
+
+/**
  * Passes frames from other shards to the link
  * @class
  */
@@ -448,6 +531,11 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   private readonly refused: () => void
 
   /**
+   * Caps untrusted connections and widens frames on trust
+   */
+  private readonly gate: LinkGate
+
+  /**
    * Opens the dialler's frames, or null
    */
   private cipher: LinkCipher | null
@@ -473,12 +561,18 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   private timer: Timer | null
 
   /**
+   * Whether the gate counts this connection
+   */
+  private counted: boolean
+
+  /**
    * Guards one incoming connection
    * @param link where messages go
    * @param handshake checks the secret, or null
    * @param timeout milliseconds the dialler gets
    * @param sealed whether to seal frames
    * @param refused called on refusal
+   * @param gate caps untrusted connections
    */
   public constructor(
     link: ShardLink,
@@ -486,6 +580,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
     timeout: number,
     sealed: boolean,
     refused: () => void,
+    gate: LinkGate,
   ) {
     super()
 
@@ -494,24 +589,30 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
     this.timeout = timeout
     this.sealed = sealed
     this.refused = refused
+    this.gate = gate
     this.cipher = null
     this.hello = null
     this.answered = null
     this.trusted = false
     this.timer = null
+    this.counted = false
   }
 
   /**
-   * Starts the handshake clock
+   * Starts the handshake clock, or turns the dialler away if too many are waiting
    * @param context the new connection
    */
   public override channelActive(context: HandlerContext): Outcome {
-    if (!this.trusted) {
-      this.timer = setTimeout((): void => {
-        this.refuse(context, 'Link was refused')
-      }, this.timeout)
-      this.timer.unref()
+    if (!this.gate.enter()) {
+      this.refuse(context, 'Link was refused')
+      return
     }
+
+    this.counted = true
+    this.timer = setTimeout((): void => {
+      this.refuse(context, 'Link was refused')
+    }, this.timeout)
+    this.timer.unref()
 
     context.fireChannelActive()
   }
@@ -564,8 +665,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
 
       if (handshake === null) {
         context.writeAndFlush(LinkHandshake.welcome(hello.version))
-        this.trusted = true
-        this.settle()
+        this.trust(context)
         return
       }
 
@@ -589,8 +689,17 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
       )
     }
 
+    this.trust(context)
+  }
+
+  /**
+   * Takes the dialler in and lets its full sized frames through
+   * @param context the connection
+   */
+  private trust(context: HandlerContext): void {
     this.trusted = true
     this.settle()
+    this.gate.widen(context.pipeline)
   }
 
   /**
@@ -606,9 +715,11 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   }
 
   /**
-   * Clears the handshake clock
+   * Clears the handshake clock and stops counting the connection
    */
   private settle(): void {
+    if (this.counted) this.gate.leave()
+    this.counted = false
     if (this.timer === null) return
 
     clearTimeout(this.timer)
@@ -1049,6 +1160,11 @@ export class ShardLink {
   private readonly handshake: LinkHandshake | null
 
   /**
+   * Caps connections still proving themselves
+   */
+  private readonly gate: LinkGate
+
+  /**
    * Whether remote links may skip the secret
    */
   private readonly insecure: boolean
@@ -1135,6 +1251,10 @@ export class ShardLink {
     this.socket = null
     this.instance = instance
     this.handshake = ShardLink.handshakeFor(options)
+    this.gate = new LinkGate(
+      this.maxMessageSize + 5 + LinkCipher.overhead,
+      ShardLink.maxShards,
+    )
     this.insecure = options.insecure ?? false
     this.logger = options.logger ?? new ConsoleLogger()
     this.tally = {
@@ -1957,6 +2077,7 @@ export class ShardLink {
             (): void => {
               this.tally.refused += 1
             },
+            this.gate,
           ),
         )
       })
@@ -2007,18 +2128,14 @@ export class ShardLink {
   }
 
   /**
-   * Adds the length framing to a pipeline
+   * Adds handshake sized length framing to a pipeline
    * @param channel the channel
    */
   private frame(channel: Channel): void {
     channel.pipeline
       .addLast<LengthFieldBasedFrameDecoder>(
         'frames',
-        new LengthFieldBasedFrameDecoder({
-          maxFrameLength: this.maxMessageSize + 5 + LinkCipher.overhead,
-          lengthFieldLength: 4,
-          initialBytesToStrip: 4,
-        }),
+        LinkGate.frames(LinkGate.handshakeFrame),
       )
       .addLast<LengthFieldPrepender>(
         'length',
@@ -2574,6 +2691,7 @@ export class ShardLink {
     if (peer.timer !== null) clearTimeout(peer.timer)
     peer.timer = null
     peer.dialling = null
+    this.gate.widen(channel.pipeline)
     this.retries.delete(shard)
     this.tally.connects += 1
     peer.cipher = agreement.cipher

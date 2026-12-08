@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  Admission,
   Bootstrap,
+  FirstReadHandler,
   ServerBootstrap,
   type BindOptions,
   type ClientOptions,
@@ -278,5 +280,69 @@ describe('Bootstrap', (): void => {
     expect<number>(count).toBe(1)
     expect<boolean>(active).toBe(true)
     expect<boolean>(first.channel.isActive).toBe(false)
+    expect<string[]>(
+      [
+        '2001:db8:1:2:aaaa::1',
+        '2001:0db8:0001:0002:ffff:0:0:9',
+        '2001:db8:1:3::1',
+        '::ffff:10.0.0.1',
+        '10.0.0.1',
+      ].map((address: string): string => Admission.groupOf(address)),
+    ).toEqual([
+      '2001:db8:1:2::/64',
+      '2001:db8:1:2::/64',
+      '2001:db8:1:3::/64',
+      '::ffff:10.0.0.1',
+      '10.0.0.1',
+    ])
+  }, 5000)
+
+  test('hangs up on silent peers and stalled TLS handshakes', async (): Promise<void> => {
+    const certificate = await createCertificate()
+    const names: string[][] = []
+    const quiet = await bind(
+      new ServerBootstrap()
+        .childOptions({ firstReadTimeout: 100, logger: new MemoryLogger() })
+        .childHandler((channel: Channel): void => {
+          channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
+          void channel.closed.then((): void => {
+            names.push(channel.pipeline.names())
+          })
+        }),
+    )
+    const secure = await echoServer({ tls: certificate, handshakeTimeout: 100 })
+    const silent = await connect({ hostname, port: quiet.port })
+    const chatty = await connect({ hostname, port: quiet.port })
+    const stalled = Promise.withResolvers<undefined>()
+    await Bun.connect({
+      hostname,
+      port: secure.port,
+      socket: {
+        /**
+         * Never starts the handshake
+         */
+        data: (): void => undefined,
+        /**
+         * The server gave up on it
+         */
+        close: (): void => {
+          stalled.resolve(undefined)
+        },
+      },
+    })
+
+    const echoed = await roundTrip(chatty, 'hi')
+    await Promise.all([silent.channel.closed, stalled.promise])
+    await Bun.sleep(150)
+    const open = chatty.channel.isActive
+    await chatty.channel.close()
+    while (names.length < 2) await Bun.sleep(1)
+
+    expect<string>(echoed).toBe('hi')
+    expect<boolean>(open).toBe(true)
+    expect<string[][]>(names).toEqual([
+      [FirstReadHandler.handlerName, 'echo'],
+      ['echo'],
+    ])
   }, 5000)
 })

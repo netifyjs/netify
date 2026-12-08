@@ -91,6 +91,34 @@ describe('HttpServerCodec', (): void => {
     expect<string[]>(client.errors()).toEqual(['Status line is invalid'])
   })
 
+  test('answers 408 to a head that takes too long', async (): Promise<void> => {
+    const quick = (): HttpServerCodec =>
+      new HttpServerCodec({
+        /**
+         * Short enough to wait out
+         */
+        headerTimeout: 50,
+      })
+    const slow = new Harness(quick())
+    const prompt = new Harness(quick())
+
+    await slow.feed('GET / HTTP/1.1\r\n', 'Host: x')
+    await prompt.feed('GET /one HTTP/1.1\r\nHo')
+    await Bun.sleep(5)
+    await prompt.feed('st: x\r\n\r\nGET /two HTTP/1.1\r\n\r\n')
+    await Bun.sleep(150)
+
+    expect<string>(slow.transport.text()).toBe(refusal('408 Request Timeout'))
+    expect<boolean>(slow.transport.ended).toBe(true)
+    expect<string[]>(slow.errors()).toEqual(['Header timed out'])
+    expect<number>(prompt.recorder.messages.length).toBe(4)
+    expect<boolean>(prompt.transport.ended).toBe(false)
+    expect<string[]>(prompt.errors()).toEqual([])
+    expect<() => HttpServerCodec>(
+      (): HttpServerCodec => new HttpServerCodec({ headerTimeout: -1 }),
+    ).toThrow('Timeout is invalid')
+  })
+
   test('keeps the answer out of a half written response', async (): Promise<void> => {
     const done = new Harness(new HttpServerCodec())
     const half = new Harness(new HttpServerCodec())

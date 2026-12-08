@@ -43,6 +43,11 @@ class ScriptedSocket implements WebSocketSink, TopicPublisher {
   public readonly topics: Set<string>
 
   /**
+   * Times Bun was asked how much it holds
+   */
+  public checks: number
+
+  /**
    * Open, empty and taking everything
    */
   public constructor() {
@@ -51,6 +56,7 @@ class ScriptedSocket implements WebSocketSink, TopicPublisher {
     this.sent = []
     this.script = []
     this.topics = new Set<string>()
+    this.checks = 0
   }
 
   /**
@@ -120,6 +126,7 @@ class ScriptedSocket implements WebSocketSink, TopicPublisher {
    * Bytes Bun pretends to hold
    */
   public getBufferedAmount(): number {
+    this.checks += 1
     return this.buffered
   }
 
@@ -291,5 +298,34 @@ describe('WebSocketOutbound', (): void => {
     expect<(Uint8Array | string)[]>(socket.sent).toEqual(['one', 'two'])
     expect<boolean>(outbound.isParked).toBe(false)
     expect<boolean>(socket.topics.has('room')).toBe(true)
+  })
+
+  test('checks a backed up topic once a tick unless Bun could reach its ceiling', async (): Promise<void> => {
+    const publisher = new ScriptedSocket()
+    const socket = new ScriptedSocket()
+    const topics = new WebSocketTopics(1024, WebSocketOutbound.settle, 4096)
+    const { outbound } = build(socket, topics)
+    outbound.subscribe('room')
+    socket.buffered = 2048
+
+    for (let index = 0; index < 100; index++) {
+      topics.publish(publisher, 'room', Uint8Array.of(index), null)
+    }
+
+    const deferred = !outbound.isParked
+    await Promise.resolve()
+    const checks = socket.checks
+    const parked = outbound.isParked
+    socket.buffered = 0
+    outbound.drain()
+    const unparked = !outbound.isParked
+    socket.buffered = 2048
+    topics.publish(publisher, 'room', new Uint8Array(4096), null)
+
+    expect<boolean>(deferred).toBe(true)
+    expect<number>(checks).toBe(1)
+    expect<boolean>(parked).toBe(true)
+    expect<boolean>(unparked).toBe(true)
+    expect<boolean>(outbound.isParked).toBe(true)
   })
 })

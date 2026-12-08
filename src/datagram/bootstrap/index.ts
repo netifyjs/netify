@@ -1,10 +1,8 @@
-import { ByteBuf } from '../../buffer/index.ts'
 import type { ChannelOptions } from '../../channel/index.ts'
 import { ConsoleLogger } from '../../logger/index.ts'
 import type { ChannelSetup } from '../../channel/setup/index.ts'
 import { SocketBuffers, type SocketBufferKind } from '../buffers/index.ts'
 import { DatagramChannel } from '../channel/index.ts'
-import { DatagramPacket } from '../packet/index.ts'
 import { DatagramTransport, type UdpHandle } from '../transport/index.ts'
 import type { udp } from 'bun'
 import { isIPv6 } from 'node:net'
@@ -32,6 +30,11 @@ export type DatagramBindOptions = {
    * Bytes of datagrams the kernel holds on the way out, the system's default if left out
    */
   readonly sendBufferSize?: number
+
+  /**
+   * Reuses each received packet once channelRead returns, off by default
+   */
+  readonly pooled?: boolean
 }
 
 /**
@@ -146,7 +149,12 @@ export class DatagramBootstrap {
 
     this.tune(socket, options)
 
-    return this.open({ kind: 'bound', socket }, binding, initializer)
+    return this.open(
+      { kind: 'bound', socket },
+      binding,
+      initializer,
+      options.pooled ?? false,
+    )
   }
 
   /**
@@ -189,7 +197,12 @@ export class DatagramBootstrap {
 
     this.tune(socket, options)
 
-    return this.open({ kind: 'connected', socket }, binding, initializer)
+    return this.open(
+      { kind: 'connected', socket },
+      binding,
+      initializer,
+      options.pooled ?? false,
+    )
   }
 
   /**
@@ -251,7 +264,7 @@ export class DatagramBootstrap {
   private static handler(binding: Binding): udp.SocketHandler<'uint8array'> {
     return {
       /**
-       * Wraps the bytes in a packet stamped with the sender
+       * Hands the bytes and their sender to the channel
        */
       data: (
         socket: udp.Socket<'uint8array'>,
@@ -259,13 +272,7 @@ export class DatagramBootstrap {
         port: number,
         address: string,
       ): void => {
-        binding.channel?.receive(
-          new DatagramPacket(ByteBuf.wrap(bytes), null, {
-            hostname: address,
-            port,
-          }),
-          bytes.length,
-        )
+        binding.channel?.receiveDatagram(bytes, address, port)
       },
       /**
        * Socket has room again, so held-back writes can go
@@ -301,15 +308,18 @@ export class DatagramBootstrap {
    * @param socket tagged socket Bun just opened
    * @param binding gets pointed at the new channel
    * @param setup adds the handlers
+   * @param pooled whether received packets are reused
    */
   private open(
     socket: UdpHandle,
     binding: Binding,
     setup: ChannelSetup<DatagramChannel>,
+    pooled: boolean,
   ): DatagramChannel {
     const channel = new DatagramChannel(
       new DatagramTransport(socket),
       this.settings,
+      pooled,
     )
     binding.channel = channel
 

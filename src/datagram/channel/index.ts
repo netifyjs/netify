@@ -1,7 +1,7 @@
-import { ByteBuf } from '../../buffer/index.ts'
+import { ByteBuf, ByteBufPool } from '../../buffer/index.ts'
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
 import { DatagramOutbound } from '../outbound/index.ts'
-import type { PacketAddress } from '../packet/index.ts'
+import { DatagramPacket, type PacketAddress } from '../packet/index.ts'
 import type { DatagramTransport } from '../transport/index.ts'
 
 /**
@@ -10,9 +10,29 @@ import type { DatagramTransport } from '../transport/index.ts'
  */
 export class DatagramChannel extends Channel {
   /**
+   * Home for packet contents, keeps nothing so released bytes aren't held
+   */
+  private static readonly discard: ByteBufPool = new ByteBufPool(0)
+
+  /**
    * The UDP transport underneath
    */
   private readonly udpTransport: DatagramTransport
+
+  /**
+   * Whether received packets are reused
+   */
+  private readonly pooled: boolean
+
+  /**
+   * Packet ready for the next datagram, or null
+   */
+  private spare: DatagramPacket | null
+
+  /**
+   * Who sent the last datagram, or null
+   */
+  private lastSender: PacketAddress | null
 
   /**
    * Fires read complete once the socket's burst is over
@@ -28,11 +48,19 @@ export class DatagramChannel extends Channel {
    * Normally built by DatagramBootstrap rather than by hand
    * @param transport wraps the bound UDP socket
    * @param options same knobs as any other channel
+   * @param pooled whether received packets are reused
    */
-  public constructor(transport: DatagramTransport, options: ChannelOptions) {
+  public constructor(
+    transport: DatagramTransport,
+    options: ChannelOptions,
+    pooled = false,
+  ) {
     super(transport, { ...options, outbound: DatagramOutbound.of })
 
     this.udpTransport = transport
+    this.pooled = pooled
+    this.spare = null
+    this.lastSender = null
     this.bursting = false
     this.burstEnd = (): void => {
       this.bursting = false
@@ -55,7 +83,36 @@ export class DatagramChannel extends Channel {
   }
 
   /**
-   * Packets thrown away on a full queue or a failed send
+   * Hands a datagram to the pipeline, in a reused packet if it can
+   * @param bytes the payload
+   * @param hostname where it came from
+   * @param port the sender's port
+   */
+  public receiveDatagram(
+    bytes: Uint8Array,
+    hostname: string,
+    port: number,
+  ): void {
+    const sender = this.senderOf(hostname, port)
+    if (!this.pooled || this.isReadPaused) {
+      this.receive(
+        new DatagramPacket(ByteBuf.wrap(bytes), null, sender),
+        bytes.length,
+      )
+      return
+    }
+
+    const packet =
+      this.spare ?? new DatagramPacket(ByteBuf.forPool(DatagramChannel.discard))
+    this.spare = null
+    DatagramPacket.wrapInto(bytes, sender, packet)
+
+    this.receive(packet, bytes.length)
+    if (packet.content.release() && !ByteBuf.debugFrames) this.spare = packet
+  }
+
+  /**
+   * Packets thrown away on a full queue, a failed send or a full read backlog
    */
   public get droppedPackets(): number {
     return this.udpTransport.dropped
@@ -136,5 +193,26 @@ export class DatagramChannel extends Channel {
     return interfaceAddress === null
       ? this.udpTransport.socket.dropMembership(group)
       : this.udpTransport.socket.dropMembership(group, interfaceAddress)
+  }
+
+  /**
+   * Drops and counts a packet the backlog has no room for
+   */
+  protected override overflow(): void {
+    this.udpTransport.lose(1)
+  }
+
+  /**
+   * Sender of a datagram, the last one again if nothing changed
+   * @param hostname where it came from
+   * @param port the sender's port
+   */
+  private senderOf(hostname: string, port: number): PacketAddress {
+    const last = this.lastSender
+    if (last?.port === port && last.hostname === hostname) return last
+
+    const sender: PacketAddress = { hostname, port }
+    this.lastSender = sender
+    return sender
   }
 }

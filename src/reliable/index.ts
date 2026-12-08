@@ -51,6 +51,7 @@ export type {
   PeerStats,
   ReceiptKind,
 } from './peer/index.ts'
+export { SubnetTally } from './subnet/index.ts'
 export { Terms } from './terms/index.ts'
 export {
   PacketKind,

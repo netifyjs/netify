@@ -3,6 +3,7 @@ import { type Flushable, FlushScheduler } from '../flush/index.ts'
 import type { Transport } from '../transport/index.ts'
 import { StagingArena } from './arena/index.ts'
 import { QueueFullError } from './error/index.ts'
+import { type Tidy, Upkeep } from './upkeep/index.ts'
 
 /**
  * Who hears about a buffer's state changing
@@ -131,6 +132,15 @@ export type OutboundFactory = (
 ) => Outbound
 
 /**
+ * Wraps a channel's outbound side in another one
+ */
+export type OutboundDecorator<T extends Outbound = Outbound> = (
+  inner: Outbound,
+  limits: OutboundLimits,
+  events: OutboundEvents,
+) => T
+
+/**
  * Bytes queued for the socket
  */
 type Entry = {
@@ -142,7 +152,7 @@ type Entry = {
   /**
    * Staging slab the bytes sit in, or null
    */
-  readonly arena: StagingArena | null
+  arena: StagingArena | null
 
   /**
    * Whether the bytes belong to the read that's running
@@ -169,7 +179,7 @@ type Waiter = {
  * Outgoing bytes of a stream socket, sent in as few writes as it can
  * @class
  */
-export class StreamOutbound implements Outbound, Flushable {
+export class StreamOutbound implements Outbound, Flushable, Tidy {
   /**
    * Size of each shared staging slab
    */
@@ -298,6 +308,26 @@ export class StreamOutbound implements Outbound, Flushable {
   private blocked: boolean
 
   /**
+   * Upkeep visits since the socket last refused bytes
+   */
+  private blockedFor: number
+
+  /**
+   * Whether a long block moved its bytes out of shared slabs
+   */
+  private stalled: boolean
+
+  /**
+   * Whether it staged anything since the last upkeep visit
+   */
+  private recent: boolean
+
+  /**
+   * Whether upkeep is visiting it
+   */
+  private watched: boolean
+
+  /**
    * Error it stopped with, or null
    */
   private failure: Error | null
@@ -332,6 +362,10 @@ export class StreamOutbound implements Outbound, Flushable {
     this.wanted = false
     this.inside = false
     this.blocked = false
+    this.blockedFor = 0
+    this.stalled = false
+    this.recent = false
+    this.watched = false
     this.failure = null
   }
 
@@ -514,6 +548,7 @@ export class StreamOutbound implements Outbound, Flushable {
     this.failure = error
     this.wanted = false
     FlushScheduler.shared.cancel(this)
+    Upkeep.shared.forget(this)
     this.close()
 
     for (let index = this.first; index < this.entries.length; index++) {
@@ -611,7 +646,7 @@ export class StreamOutbound implements Outbound, Flushable {
 
       this.consume(taken)
       if (taken < attempted) {
-        this.blocked = true
+        this.block()
         return
       }
     }
@@ -635,8 +670,7 @@ export class StreamOutbound implements Outbound, Flushable {
       return
     }
 
-    this.blocked = true
-    this.seal()
+    this.block()
   }
 
   /**
@@ -656,8 +690,7 @@ export class StreamOutbound implements Outbound, Flushable {
       return
     }
 
-    this.blocked = true
-    this.seal()
+    this.block()
   }
 
   /**
@@ -794,6 +827,71 @@ export class StreamOutbound implements Outbound, Flushable {
   }
 
   /**
+   * Visits from upkeep, moving a stuck socket's bytes out of shared slabs and dropping an idle slab
+   */
+  public tidy(): boolean {
+    if (this.failure !== null) {
+      this.watched = false
+      return false
+    }
+
+    if (this.blocked) {
+      this.blockedFor += 1
+      if (this.blockedFor > 1 && !this.stalled) this.unpin()
+      return true
+    }
+
+    if (this.recent || this.size > 0) {
+      this.recent = false
+      return true
+    }
+
+    if (this.arena === null) this.own = null
+    this.stalled = false
+    this.watched = false
+    return false
+  }
+
+  /**
+   * Notes the socket refusing bytes and asks upkeep to keep an eye on it
+   */
+  private block(): void {
+    this.blocked = true
+    this.blockedFor = 0
+    this.seal()
+    this.watch()
+  }
+
+  /**
+   * Puts it on upkeep's round
+   */
+  private watch(): void {
+    if (this.watched) return
+
+    this.watched = true
+    Upkeep.shared.watch(this)
+  }
+
+  /**
+   * Copies queued bytes out of shared slabs and stages in its own from now on
+   */
+  private unpin(): void {
+    this.stalled = true
+    this.seal()
+
+    const entries = this.entries
+    for (let index = this.first; index < entries.length; index++) {
+      const entry = entries[index]
+      const arena = entry?.arena ?? null
+      if (entry === undefined || arena?.isShared !== true) continue
+
+      entry.bytes = entry.bytes.slice()
+      entry.arena = null
+      arena.release()
+    }
+  }
+
+  /**
    * Moves the open staged or borrowed run into the queue
    */
   private seal(): void {
@@ -827,7 +925,9 @@ export class StreamOutbound implements Outbound, Flushable {
       previous !== null &&
       previous.top !== this.stagedTo &&
       this.stagedTo !== this.stagedFrom
-    if (this.own === null && (this.limits.flushDelay > 0 || interleaved)) {
+    const alone = this.limits.flushDelay > 0 || interleaved || this.stalled
+    this.recent = true
+    if (this.own === null && alone) {
       this.own = StagingArena.solo(StreamOutbound.stagingLimit)
     }
 
@@ -859,6 +959,7 @@ export class StreamOutbound implements Outbound, Flushable {
     )
     this.own = grown
     grown.hold()
+    this.watch()
     return grown
   }
 

@@ -378,6 +378,28 @@ describe('ShardLink', (): void => {
     const open = await ShardLink.open({ peers, timeout: 500, id: 3 })
     first.handle('add', (data: unknown): number => Number(data) + 1)
 
+    const start = performance.now()
+    const hungUp = Promise.withResolvers<number>()
+    const stranger = await Bun.connect({
+      hostname: '127.0.0.1',
+      port: base,
+      socket: {
+        /**
+         * Nothing comes back
+         */
+        data: (): void => undefined,
+        /**
+         * The link gave up on it
+         */
+        close: (): void => {
+          hungUp.resolve(performance.now() - start)
+        },
+      },
+    })
+    stranger.write(Uint8Array.of(0, 16, 0, 0))
+
+    expect<number>(await hungUp.promise).toBeLessThan(250)
+
     const answer = await second.request<number>(0, 'add', 1)
     const forged = await caught(wrong.request<number>(0, 'add', 1))
     const bare = await caught(open.request<number>(0, 'add', 1))

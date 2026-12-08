@@ -2,7 +2,10 @@ import { ByteBuf } from '../buffer/index.ts'
 import { AttributeMap } from './attribute/index.ts'
 import {
   type Outbound,
+  type OutboundDecorator,
+  type OutboundEvents,
   type OutboundFactory,
+  type OutboundLimits,
   StreamOutbound,
 } from './outbound/index.ts'
 import { Pipeline } from './pipeline/index.ts'
@@ -33,6 +36,7 @@ export type {
 export { StreamOutbound } from './outbound/index.ts'
 export type {
   Outbound,
+  OutboundDecorator,
   OutboundEvents,
   OutboundFactory,
   OutboundLimits,
@@ -90,6 +94,11 @@ export type ChannelOptions = {
    * Builds the outbound side, a stream buffer by default
    */
   readonly outbound?: OutboundFactory
+
+  /**
+   * Stops reading while writes are backed up, off by default
+   */
+  readonly pauseWhenUnwritable?: boolean
 }
 
 /**
@@ -178,9 +187,19 @@ export class Channel {
   private readonly transport: Transport
 
   /**
+   * Water marks, cap and delay the outbound side keeps to
+   */
+  private readonly limits: OutboundLimits
+
+  /**
+   * How the outbound side reports writability and failures
+   */
+  private readonly events: OutboundEvents
+
+  /**
    * Where outgoing bytes wait
    */
-  private readonly outbound: Outbound
+  private outbound: Outbound
 
   /**
    * Resolves closed
@@ -253,6 +272,11 @@ export class Channel {
   private reported: boolean
 
   /**
+   * Whether reads are paused for backed up writes
+   */
+  private choked: boolean
+
+  /**
    * @param transport socket underneath
    * @param options limits, logger and outbound side
    */
@@ -279,24 +303,29 @@ export class Channel {
     this.shutting = false
     this.finished = false
     this.reported = true
-    this.outbound = build(
-      transport,
-      {
-        highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
-        lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
-        maxPendingBytes:
-          options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
-        flushDelay: options.flushDelay ?? 0,
+    this.choked = false
+    this.limits = {
+      highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
+      lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
+      maxPendingBytes:
+        options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
+      flushDelay: options.flushDelay ?? 0,
+    }
+    this.events = {
+      writability:
+        options.pauseWhenUnwritable === true
+          ? (): void => {
+              this.throttle()
+              this.writabilityChanged()
+            }
+          : (): void => {
+              this.writabilityChanged()
+            },
+      failed: (error: Error): void => {
+        this.writeFailed(error)
       },
-      {
-        writability: (): void => {
-          this.writabilityChanged()
-        },
-        failed: (error: Error): void => {
-          this.writeFailed(error)
-        },
-      },
-    )
+    }
+    this.outbound = build(transport, this.limits, this.events)
 
     const sink: Sink = {
       write: (message: unknown): void => {
@@ -487,6 +516,17 @@ export class Channel {
   }
 
   /**
+   * Wraps the outbound side in another one, like a write shaper
+   * @param decorator builds the wrapper around what's there now
+   */
+  public decorate<T extends Outbound>(decorator: OutboundDecorator<T>): T {
+    const outbound = decorator(this.outbound, this.limits, this.events)
+
+    this.outbound = outbound
+    return outbound
+  }
+
+  /**
    * Holds reads back, counted against resumeReads
    */
   public pauseReads(): void {
@@ -623,19 +663,26 @@ export class Channel {
   }
 
   /**
-   * Keeps a read back for later, closing if too much piles up
+   * Keeps a read back for later, overflowing if too much piles up
    * @param message what arrived
    * @param size bytes it counts for
    */
   private hold(message: unknown, size: number): void {
     if (this.backlogBytes + size > this.maxBacklogBytes) {
-      this.pipeline.fireExceptionCaught(new Error('Read backlog is full'))
-      this.hangUp()
+      this.overflow()
       return
     }
 
     this.backlog.push({ message, size, resume: null })
     this.backlogBytes += size
+  }
+
+  /**
+   * Deals with a read the backlog has no room for, hanging up by default
+   */
+  protected overflow(): void {
+    this.pipeline.fireExceptionCaught(new Error('Read backlog is full'))
+    this.hangUp()
   }
 
   /**
@@ -660,6 +707,24 @@ export class Channel {
 
     this.backlog = []
     this.first = 0
+  }
+
+  /**
+   * Pauses reads while writes are backed up and resumes them once they drain
+   */
+  private throttle(): void {
+    const choked = !this.outbound.isWritable
+    if (choked === this.choked) return
+
+    this.choked = choked
+    if (choked) {
+      this.pauseReads()
+      return
+    }
+
+    queueMicrotask((): void => {
+      this.resumeReads()
+    })
   }
 
   /**

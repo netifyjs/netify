@@ -1,6 +1,7 @@
 import type { InboundHandler } from '../../handler/index.ts'
 import type { Logger } from '../../../logger/index.ts'
 import type { HandlerContext } from '../../context/index.ts'
+import { DecoderError } from '../../../codec/error/index.ts'
 
 /**
  * The app end of every pipeline, where unhandled things end up
@@ -21,10 +22,16 @@ export class TailHandler implements InboundHandler {
   private readonly logger: Logger
 
   /**
+   * Whether a bad frame was logged already
+   */
+  private garbled: boolean
+
+  /**
    * @param logger where it logs
    */
   public constructor(logger: Logger) {
     this.logger = logger
+    this.garbled = false
   }
 
   /**
@@ -50,10 +57,32 @@ export class TailHandler implements InboundHandler {
       return
     }
 
+    if (error instanceof DecoderError) {
+      this.undecodable(context, error)
+      return
+    }
+
     this.logger.warn(
       { err: error, channel: context.channel.id },
       'Error was not handled',
     )
+  }
+
+  /**
+   * Closes a channel that sent bytes nobody could decode, logging the first
+   * @param context the tail's slot
+   * @param error what the decoder threw
+   */
+  private undecodable(context: HandlerContext, error: DecoderError): void {
+    if (!this.garbled) {
+      this.garbled = true
+      this.logger.debug(
+        { err: error, channel: context.channel.id },
+        'Inbound bytes were not decoded',
+      )
+    }
+
+    void context.channel.close()
   }
 
   /**

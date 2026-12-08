@@ -111,7 +111,10 @@ export class ReliableBootstrap {
    */
   public async bind(address: DatagramBindOptions): Promise<ReliableServer> {
     const handler = new ReliableHandler({ ...this.settings, role: 'server' })
-    const channel = await this.datagram(handler).bind(address)
+    const channel = await this.datagram(handler).bind({
+      pooled: true,
+      ...address,
+    })
 
     return { channel, handler }
   }
@@ -126,7 +129,10 @@ export class ReliableBootstrap {
       role: 'client',
       server,
     })
-    const channel = await this.datagram(handler).bind({ port: 0 })
+    const channel = await this.datagram(handler).bind({
+      port: 0,
+      pooled: true,
+    })
 
     try {
       const peer = await handler.connected

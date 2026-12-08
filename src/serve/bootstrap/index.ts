@@ -70,9 +70,14 @@ export type WebSocketBootstrapOptions = {
   readonly idleTimeout?: number
 
   /**
-   * Bytes Bun queues per socket before netify holds sends back itself, 16 MiB by default
+   * Bytes Bun queues per socket before it drops messages, 16 MiB by default
    */
   readonly backpressureLimit?: number
+
+  /**
+   * Bytes Bun may hold for a socket before netify queues its topics itself, 1 MiB by default
+   */
+  readonly parkLimit?: number
 
   /**
    * Close a socket that goes past backpressureLimit, off by default
@@ -196,6 +201,11 @@ export class WebSocketBootstrap {
   public static readonly defaultBackpressureLimit = 16 * 1024 * 1024
 
   /**
+   * Bytes Bun may hold for a socket by default before its topics are parked
+   */
+  public static readonly defaultParkLimit = 1024 * 1024
+
+  /**
    * Pipeline setup, or null
    */
   private initializer: ChannelSetup<WebSocketChannel> | null
@@ -256,11 +266,17 @@ export class WebSocketBootstrap {
       return Promise.reject(new Error('Handler is not set'))
     }
 
+    const settings = this.serverSettings
+    const ceiling =
+      settings.backpressureLimit ?? WebSocketBootstrap.defaultBackpressureLimit
     const children = new Set<WebSocketChannel>()
     const topics = new WebSocketTopics(
-      this.serverSettings.backpressureLimit ??
-        WebSocketBootstrap.defaultBackpressureLimit,
+      Math.min(
+        settings.parkLimit ?? WebSocketBootstrap.defaultParkLimit,
+        ceiling,
+      ),
       WebSocketOutbound.settle,
+      ceiling,
     )
     let server: Server<WebSocketState>
     try {
@@ -352,7 +368,7 @@ export class WebSocketBootstrap {
         /**
          * Bytes queued before backpressure
          */
-        backpressureLimit: topics.limit,
+        backpressureLimit: topics.ceiling,
         /**
          * Whether to drop slow readers
          */

@@ -146,7 +146,9 @@ describe('WebSocketFrameDecoder', (): void => {
   })
 
   test('keeps a held frame intact in place', async (): Promise<void> => {
-    const harness = serverHarness(1024, true)
+    const harness = new Harness(
+      new WebSocketFrameDecoder({ expectMaskedFrames: true }),
+    )
     const first = masked(0x82, [1, 2, 3])
     const later = masked(0x82, Array.from<number>({ length: 100 }).fill(9))
 

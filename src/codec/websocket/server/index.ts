@@ -30,7 +30,7 @@ export type WebSocketServerOptions = {
   readonly maxFramePayloadLength?: number
 
   /**
-   * Hand out frames as slices of the read buffer, off by default
+   * Hand out frames as slices of the read buffer, on by default
    */
   readonly inPlace?: boolean
 }
@@ -83,7 +83,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
     this.maxFramePayloadLength =
       settings.maxFramePayloadLength ??
       WebSocketFrameDecoder.defaultMaxFramePayloadLength
-    this.inPlace = settings.inPlace ?? false
+    this.inPlace = settings.inPlace ?? true
     this.upgraded = false
   }
 

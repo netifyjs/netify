@@ -7,6 +7,7 @@ import {
   type HandlerContext,
   type OutboundHandler,
 } from '../../../src/channel/index.ts'
+import { DecoderError } from '../../../src/codec/index.ts'
 import {
   AsyncFaultyHandler,
   EchoHandler,
@@ -148,7 +149,7 @@ describe('Pipeline', (): void => {
     expect<string>(transport.text()).toBe('<ping<!hi')
   })
 
-  test('routes read and write errors and closes a reset connection', async (): Promise<void> => {
+  test('routes read and write errors and closes a reset or garbled connection', async (): Promise<void> => {
     const errors: unknown[] = []
     for (const faulty of [new FaultyHandler(), new AsyncFaultyHandler()]) {
       const recorder = new Recorder('end')
@@ -211,10 +212,23 @@ describe('Pipeline', (): void => {
     )
     await dropped.closed
 
-    expect<boolean>(line.ended).toBe(true)
+    const garbledLogger = new MemoryLogger()
+    const garbledLine = new FakeTransport()
+    const garbled = createChannel(garbledLine, garbledLogger)
+    garbled.pipeline.fireExceptionCaught(new DecoderError('Frame is too large'))
+    garbled.pipeline.fireExceptionCaught(new DecoderError('Frame is too large'))
+    await garbled.closed
+
+    expect<boolean[]>([line.ended, garbledLine.ended]).toEqual([true, true])
     expect<string[]>(
-      logger.entries.map((entry): string => `${entry.level}:${entry.message}`),
-    ).toEqual(['warn:Error was not handled', 'debug:Connection was reset'])
+      [...logger.entries, ...garbledLogger.entries].map(
+        (entry): string => `${entry.level}:${entry.message}`,
+      ),
+    ).toEqual([
+      'warn:Error was not handled',
+      'debug:Connection was reset',
+      'debug:Inbound bytes were not decoded',
+    ])
   })
 
   test('hands typed messages to a simple handler', (): void => {

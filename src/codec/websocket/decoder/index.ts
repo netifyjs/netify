@@ -29,7 +29,7 @@ export type WebSocketDecoderOptions = {
   readonly maxFramePayloadLength?: number
 
   /**
-   * Unmask and slice frames in the read buffer, off by default
+   * Unmask and slice frames in the read buffer, on by default
    */
   readonly inPlace?: boolean
 }
@@ -152,7 +152,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
 
     this.expectMaskedFrames = options.expectMaskedFrames
     this.maxFramePayloadLength = limit
-    this.inPlace = options.inPlace ?? false
+    this.inPlace = options.inPlace ?? true
     this.fragmented = false
     this.failed = false
     this.closed = false

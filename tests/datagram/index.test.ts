@@ -285,6 +285,93 @@ describe('DatagramBootstrap', (): void => {
     expect<string[]>(server.texts()).toEqual(['a'.repeat(40), 'b'.repeat(40)])
   })
 
+  test('drops packets past the read backlog and keeps the socket open', async (): Promise<void> => {
+    const heard: string[] = []
+    const errors = new PacketCollector()
+    const server = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger(), maxBacklogBytes: 2048 })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<ChannelHandler>('pauser', {
+          /**
+           * Notes the packet and pauses reads after the first
+           * @param context gives the channel to pause
+           * @param message a packet
+           */
+          channelRead: (
+            context: HandlerContext,
+            message: DatagramPacket,
+          ): void => {
+            heard.push(message.content.toString().charAt(0))
+            if (heard.length === 1) context.channel.pauseReads()
+          },
+        })
+        child.pipeline.addLast<PacketCollector>('errors', errors)
+      })
+      .bind({ hostname })
+    channels.push(server)
+    const client = await bind(new PacketCollector())
+
+    for (let index = 0; index < 10; index++) {
+      client.write(
+        new DatagramPacket(String(index).repeat(1000), server.localAddress),
+      )
+    }
+
+    client.flush()
+    while (server.droppedPackets < 7) await Bun.sleep(1)
+    server.resumeReads()
+    client.writeAndFlush(new DatagramPacket('after', server.localAddress))
+    while (heard.length < 4) await Bun.sleep(1)
+
+    expect<boolean>(server.isActive).toBe(true)
+    expect<string[]>(heard).toEqual(['0', '1', '2', 'a'])
+    expect<string[]>(errors.errors).toEqual([])
+  })
+
+  test('reuses received packets unless a handler retains one', async (): Promise<void> => {
+    const seen: DatagramPacket[] = []
+    const texts: string[] = []
+    const server = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger() })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<ChannelHandler>('keeper', {
+          /**
+           * Notes each packet and keeps the first
+           * @param context not used
+           * @param message a packet
+           */
+          channelRead: (
+            context: HandlerContext,
+            message: DatagramPacket,
+          ): void => {
+            if (seen.length === 0) message.content.retain()
+            seen.push(message)
+            texts.push(message.content.toString())
+          },
+        })
+      })
+      .bind({ hostname, pooled: true })
+    channels.push(server)
+    const client = await bind(new PacketCollector())
+
+    for (const label of ['a', 'b', 'c']) {
+      client.write(new DatagramPacket(label, server.localAddress))
+    }
+
+    client.flush()
+    while (texts.length < 3) await Bun.sleep(1)
+
+    expect<string[]>(texts).toEqual(['a', 'b', 'c'])
+    expect<boolean[]>([seen[0] === seen[1], seen[1] === seen[2]]).toEqual([
+      false,
+      !ByteBuf.debugFrames,
+    ])
+    expect<string | undefined>(seen[0]?.content.toString()).toBe('a')
+    expect<PacketAddress | null | undefined>(seen[0]?.sender).toEqual(
+      client.localAddress,
+    )
+  })
+
   test('connects to an IPv6 peer with no local address given', async (): Promise<void> => {
     const heard = new PacketCollector()
     const replies = new PacketCollector()

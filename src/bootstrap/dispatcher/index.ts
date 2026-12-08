@@ -1,5 +1,6 @@
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
 import { SocketTransport } from '../../channel/transport/index.ts'
+import { FirstReadHandler } from '../deadline/index.ts'
 import type { Socket, SocketHandler } from 'bun'
 
 /**
@@ -30,6 +31,11 @@ export type SocketOptions = {
    * Milliseconds of silence before the connection is closed, off by default
    */
   readonly idleTimeout?: number
+
+  /**
+   * Milliseconds a new connection gets to send its first bytes, off by default
+   */
+  readonly firstReadTimeout?: number
 } & ChannelOptions
 
 /**
@@ -98,7 +104,18 @@ export class Dispatcher {
     options: SocketOptions,
     events: DispatcherEvents,
   ) {
-    this.initializer = initializer
+    const deadline = options.firstReadTimeout ?? 0
+
+    this.initializer =
+      deadline > 0
+        ? (channel: Channel): void => {
+            channel.pipeline.addFirst<FirstReadHandler>(
+              FirstReadHandler.handlerName,
+              new FirstReadHandler(deadline),
+            )
+            initializer(channel)
+          }
+        : initializer
     this.options = options
     this.events = events
   }
@@ -152,14 +169,7 @@ export class Dispatcher {
        * Counts as a failure if the channel never got built
        */
       close: (socket: Socket<SocketData>, error?: Error): void => {
-        const channel = socket.data
-        if (channel === undefined) {
-          this.events.failed(error ?? new Error('Connection was closed'))
-          return
-        }
-
-        if (error !== undefined) channel.failed(error)
-        channel.ended()
+        this.close(socket, error)
       },
     }
   }
@@ -168,7 +178,7 @@ export class Dispatcher {
    * Builds the channel, runs the initializer and closes it again if that throws
    * @param socket freshly opened by Bun
    */
-  private open(socket: Socket<SocketData>): void {
+  protected open(socket: Socket<SocketData>): void {
     const address = socket.remoteAddress
     if (this.events.admit?.(address) === false) {
       socket.terminate()
@@ -189,5 +199,21 @@ export class Dispatcher {
     channel.activate(this.initializer)
     if (channel.isActive) this.events.opened(channel)
     else this.events.failed(new Error('Channel setup failed'))
+  }
+
+  /**
+   * Ends the channel, or reports a socket that never got one
+   * @param socket closed by Bun
+   * @param error why it closed, if it failed
+   */
+  protected close(socket: Socket<SocketData>, error?: Error): void {
+    const channel = socket.data
+    if (channel === undefined) {
+      this.events.failed(error ?? new Error('Connection was closed'))
+      return
+    }
+
+    if (error !== undefined) channel.failed(error)
+    channel.ended()
   }
 }

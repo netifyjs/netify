@@ -10,6 +10,7 @@ import type { HttpMessage } from '../../message/head/index.ts'
 import { LastHttpContent } from '../../message/last/index.ts'
 import { HttpRequest } from '../../message/request/index.ts'
 import type { ByteBuf } from '../../../../buffer/index.ts'
+import { HeadDeadline } from '../deadline/index.ts'
 
 /**
  * Size limits for HttpObjectDecoder
@@ -29,6 +30,11 @@ export type HttpDecoderOptions = {
    * Biggest chunk piece passed on
    */
   readonly maxChunkSize?: number
+
+  /**
+   * Ms a head gets to arrive in full, off by default
+   */
+  readonly headerTimeout?: number
 }
 
 /**
@@ -87,6 +93,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private readonly maxChunkSize: number
 
   /**
+   * Clock on a head that's still arriving, or null
+   */
+  private readonly deadline: HeadDeadline | null
+
+  /**
    * Current state, bad once something has gone wrong
    */
   private state: DecoderState
@@ -132,6 +143,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private remaining: number
 
   /**
+   * Readable bytes already searched for the end of a line
+   */
+  private scanned: number
+
+  /**
    * Sets up a decoder with the given limits
    * @param options defaults are used for anything left out
    */
@@ -148,6 +164,15 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       options.maxHeaderSize ?? HttpObjectDecoder.defaultMaxHeaderSize
     this.maxChunkSize =
       options.maxChunkSize ?? HttpObjectDecoder.defaultMaxChunkSize
+    this.deadline =
+      options.headerTimeout === undefined || options.headerTimeout === 0
+        ? null
+        : new HeadDeadline(
+            options.headerTimeout,
+            (context: HandlerContext): void => {
+              this.expire(context)
+            },
+          )
     this.state = 'initial'
     this.message = null
     this.headers = new HttpHeaders()
@@ -157,10 +182,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.lengths = null
     this.codings = null
     this.remaining = 0
+    this.scanned = 0
   }
 
   /**
-   * Each limit has to be a positive whole number
+   * Each limit has to be a positive whole number, and the timeout one a timer can hold
    * @param options what the caller passed in
    */
   private refusal(options: HttpDecoderOptions): string | null {
@@ -173,6 +199,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     for (const limit of limits) {
       if (limit === undefined) continue
       if (!Number.isInteger(limit) || limit <= 0) return 'Limit is invalid'
+    }
+
+    const timeout = options.headerTimeout ?? 0
+    if (!(timeout >= 0 && timeout <= HeadDeadline.longest)) {
+      return 'Timeout is invalid'
     }
 
     return null
@@ -193,6 +224,47 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     }
 
     super.channelInactive(context)
+    this.deadline?.cancel()
+  }
+
+  /**
+   * Stops the head clock on the way out
+   * @param context its slot, on the way out
+   */
+  public override handlerRemoved(context: HandlerContext): void {
+    this.deadline?.cancel()
+    super.handlerRemoved(context)
+  }
+
+  /**
+   * Error for a head that took too long
+   */
+  private static late(): HttpDecoderError {
+    return new HttpDecoderError(
+      'Header timed out',
+      HttpResponseStatus.REQUEST_TIMEOUT,
+    )
+  }
+
+  /**
+   * Stops decoding for good once a head runs out of time
+   * @param context where the error and the close go
+   */
+  private expire(context: HandlerContext): void {
+    this.state = 'bad'
+    this.message = null
+
+    this.timedOut(context, HttpObjectDecoder.late())
+  }
+
+  /**
+   * Gives up on a head that took too long
+   * @param context where the error and the close go
+   * @param error carries a 408
+   */
+  protected timedOut(context: HandlerContext, error: HttpDecoderError): void {
+    context.fireExceptionCaught(error)
+    void context.close()
   }
 
   /**
@@ -215,7 +287,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Moves the state machine on, giving up for good after any error
-   * @param context unused here
+   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    * @param out heads and body chunks go here
    */
@@ -230,10 +302,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     }
 
     try {
-      this.advance(input, out)
+      this.advance(context, input, out)
     } catch (error) {
       this.state = 'bad'
       this.message = null
+      this.scanned = 0
       input.skipBytes(input.readableBytes)
       throw error
     }
@@ -286,17 +359,22 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Picks the reader for the current state
+   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    * @param out heads and body chunks go here
    */
-  private advance(input: ByteBuf, out: HttpObject[]): void {
+  private advance(
+    context: HandlerContext,
+    input: ByteBuf,
+    out: HttpObject[],
+  ): void {
     switch (this.state) {
       case 'initial':
-        this.readInitialLine(input)
+        this.readInitialLine(context, input)
         return
       case 'headers':
       case 'trailers':
-        this.readHeaderLine(input, out)
+        this.readHeaderLine(context, input, out)
         return
       case 'fixed':
         this.readFixed(input, out)
@@ -321,30 +399,42 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Reads the first line, skipping blank lines before it
+   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    */
-  private readInitialLine(input: ByteBuf): void {
+  private readInitialLine(context: HandlerContext, input: ByteBuf): void {
     const line = this.readLine(
       input,
       this.maxInitialLineLength,
       'Line is too long',
       HttpResponseStatus.REQUEST_URI_TOO_LONG,
     )
-    if (line === null || line === '') return
+    if (line === null) {
+      this.deadline?.start(context)
+      return
+    }
+
+    if (line === '') return
 
     const message = this.createMessage(line)
     this.message = message
     this.begin(message.headers, 'headers')
+    if (!input.isReadable()) this.deadline?.start(context)
   }
 
   /**
    * Waits for the blank line, then parses every header in the block at once
+   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    * @param out gets the head or the trailers
    */
-  private readHeaderLine(input: ByteBuf, out: HttpObject[]): void {
+  private readHeaderLine(
+    context: HandlerContext,
+    input: ByteBuf,
+    out: HttpObject[],
+  ): void {
     const limit = this.maxHeaderSize - this.headerSize
-    const end = HttpObjectDecoder.blockEnd(input)
+    const end = this.blockEnd(input)
     if (end === -1) {
       if (input.readableBytes > limit + 2) {
         throw new HttpDecoderError(
@@ -353,6 +443,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         )
       }
 
+      if (this.state === 'headers') this.deadline?.start(context)
       return
     }
 
@@ -387,16 +478,21 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Index right after the blank line, or -1 if it hasn't arrived
-   * @param input bytes to scan
+   * @param input bytes to scan, picking up at the last unfinished line
    */
-  private static blockEnd(input: ByteBuf): number {
-    let start = input.readerIndex
+  private blockEnd(input: ByteBuf): number {
+    let start = input.readerIndex + this.scanned
 
     for (;;) {
       const newline = input.indexOf(0x0a, start)
-      if (newline === -1) return -1
+      if (newline === -1) {
+        this.scanned = start - input.readerIndex
+        return -1
+      }
+
       const length = newline - start
       if (length === 0 || (length === 1 && input.getUint8(start) === 0x0d)) {
+        this.scanned = 0
         return newline + 1
       }
 
@@ -486,6 +582,8 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
     const message = this.message
     if (message === null) throw new DecoderError('Message is missing')
+
+    this.deadline?.stop()
 
     const mode = this.bodyMode(message)
     out.push(message)
@@ -768,14 +866,17 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     error: string,
     status: HttpResponseStatus | null = null,
   ): string | null {
-    const end = input.indexOf(0x0a)
+    const end = input.indexOf(0x0a, input.readerIndex + this.scanned)
     if (end === -1) {
+      this.scanned = input.readableBytes
       if (input.readableBytes > limit + 1) {
         throw HttpObjectDecoder.overlong(error, status)
       }
 
       return null
     }
+
+    this.scanned = 0
 
     const length = end - input.readerIndex
     const carriage = length > 0 && input.getUint8(end - 1) === 0x0d

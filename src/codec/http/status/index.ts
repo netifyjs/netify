@@ -94,6 +94,12 @@ export class HttpResponseStatus {
     HttpResponseStatus.valueOf(404)
 
   /**
+   * 408 Request Timeout
+   */
+  public static readonly REQUEST_TIMEOUT: HttpResponseStatus =
+    HttpResponseStatus.valueOf(408)
+
+  /**
    * 413 Request Entity Too Large
    */
   public static readonly REQUEST_ENTITY_TOO_LARGE: HttpResponseStatus =

@@ -1,5 +1,6 @@
 import type { PacketAddress } from '../../datagram/packet/index.ts'
 import type { ReliablePeer } from '../peer/index.ts'
+import { SubnetTally } from '../subnet/index.ts'
 
 /**
  * Peers by address, looked up without building a string per packet
@@ -17,6 +18,11 @@ export class PeerRegistry {
   private readonly all: Set<ReliablePeer>
 
   /**
+   * Peer counts by host, or by /64 for IPv6
+   */
+  private readonly subnets: SubnetTally
+
+  /**
    * The last peer found, packets tend to come in runs
    */
   private last: ReliablePeer | null
@@ -27,6 +33,7 @@ export class PeerRegistry {
   public constructor() {
     this.hosts = new Map<string, Map<number, ReliablePeer>>()
     this.all = new Set<ReliablePeer>()
+    this.subnets = new SubnetTally()
     this.last = null
   }
 
@@ -64,6 +71,14 @@ export class PeerRegistry {
   }
 
   /**
+   * Peers on the same host as an address, or in its /64 for IPv6
+   * @param address host and port
+   */
+  public near(address: PacketAddress): number {
+    return this.subnets.count(address.hostname)
+  }
+
+  /**
    * Adds a peer, replacing any at the same address
    * @param peer the peer
    */
@@ -76,8 +91,9 @@ export class PeerRegistry {
     }
 
     const old = ports.get(port)
-    if (old !== undefined) this.all.delete(old)
+    if (old !== undefined) this.forget(old)
     ports.set(port, peer)
+    if (!this.all.has(peer)) this.subnets.add(hostname, 1)
     this.all.add(peer)
     this.last = peer
   }
@@ -87,7 +103,7 @@ export class PeerRegistry {
    * @param peer the peer
    */
   public remove(peer: ReliablePeer): void {
-    this.all.delete(peer)
+    this.forget(peer)
     if (this.last === peer) this.last = null
 
     const ports = this.hosts.get(peer.address.hostname)
@@ -102,6 +118,15 @@ export class PeerRegistry {
   public clear(): void {
     this.hosts.clear()
     this.all.clear()
+    this.subnets.clear()
     this.last = null
+  }
+
+  /**
+   * Drops a peer from the walk and its subnet's count
+   * @param peer the peer
+   */
+  private forget(peer: ReliablePeer): void {
+    if (this.all.delete(peer)) this.subnets.add(peer.address.hostname, -1)
   }
 }

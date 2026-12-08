@@ -1,7 +1,8 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 
 import type { PacketAddress } from '../../datagram/packet/index.ts'
 import { cookieSize } from '../packet/index.ts'
+import { SubnetTally } from '../subnet/index.ts'
 
 /**
  * Hands out and checks connect cookies without keeping any state per client
@@ -19,14 +20,39 @@ export class CookieJar {
   public static readonly capacity = 262_144
 
   /**
-   * Random per server
+   * Cookies one host may spend per stretch by default
    */
-  private readonly secret: Buffer
+  public static readonly hostCapacity = 256
+
+  /**
+   * Bytes digest needs to write into
+   */
+  private static readonly digestSize: number = 64
+
+  /**
+   * HMAC keyed with a random per-server secret, copied for each cookie
+   */
+  private readonly keyed: Bun.CryptoHasher
 
   /**
    * Reused input buffer
    */
   private readonly input: Buffer
+
+  /**
+   * Reused digest output
+   */
+  private readonly output: Uint8Array
+
+  /**
+   * Cookies each host may spend per stretch
+   */
+  private readonly perHost: number
+
+  /**
+   * Cookies spent this stretch by host, or by /64 for IPv6
+   */
+  private readonly hosts: SubnetTally
 
   /**
    * Cookies already used in this stretch
@@ -45,10 +71,14 @@ export class CookieJar {
 
   /**
    * Picks a fresh secret
+   * @param perHost cookies each host may spend per stretch
    */
-  public constructor() {
-    this.secret = randomBytes(32)
+  public constructor(perHost: number = CookieJar.hostCapacity) {
+    this.keyed = new Bun.CryptoHasher('sha256', randomBytes(32))
     this.input = Buffer.alloc(10)
+    this.output = new Uint8Array(CookieJar.digestSize)
+    this.perHost = perHost
+    this.hosts = new SubnetTally()
     this.spent = new Set<string>()
     this.older = new Set<string>()
     this.turnedAt = CookieJar.now()
@@ -68,28 +98,53 @@ export class CookieJar {
    * @param time seconds the cookie was issued at
    */
   public issue(address: PacketAddress, salt: number, time: number): Buffer {
+    return Buffer.from(this.sign(address, salt, time))
+  }
+
+  /**
+   * Spends a cookie, false if the jar or the sender's share of it is full
+   * @param cookie the bytes a client sent back
+   * @param address where the client is, or null to skip its share
+   */
+  public spend(
+    cookie: Uint8Array,
+    address: PacketAddress | null = null,
+  ): boolean {
+    this.turn()
+    if (this.spent.size >= CookieJar.capacity) return false
+    if (address !== null && !this.charge(address)) return false
+
+    this.spent.add(CookieJar.keyOf(cookie))
+    return true
+  }
+
+  /**
+   * Counts a spend against the sender's host, false if it's used its share
+   * @param address where the client is
+   */
+  private charge(address: PacketAddress): boolean {
+    if (this.hosts.count(address.hostname) >= this.perHost) return false
+
+    this.hosts.add(address.hostname, 1)
+    return true
+  }
+
+  /**
+   * The cookie for this client at this time, in the reused output
+   * @param address where the client is
+   * @param salt the client's handshake number
+   * @param time seconds the cookie was issued at
+   */
+  private sign(address: PacketAddress, salt: number, time: number): Uint8Array {
     const input = this.input
     input.writeUInt32BE(salt >>> 0, 0)
     input.writeUInt32BE(time >>> 0, 4)
     input.writeUInt16BE(address.port & 0xffff, 8)
 
-    return createHmac('sha256', this.secret)
-      .update(input)
-      .update(address.hostname)
-      .digest()
-      .subarray(0, cookieSize)
-  }
+    const output = this.output
+    this.keyed.copy().update(input).update(address.hostname).digest(output)
 
-  /**
-   * Spends a cookie, false if full
-   * @param cookie the bytes a client sent back
-   */
-  public spend(cookie: Uint8Array): boolean {
-    this.turn()
-    if (this.spent.size >= CookieJar.capacity) return false
-
-    this.spent.add(CookieJar.keyOf(cookie))
-    return true
+    return output.subarray(0, cookieSize)
   }
 
   /**
@@ -101,6 +156,7 @@ export class CookieJar {
 
     this.older = age > 2 * CookieJar.lifetime ? new Set<string>() : this.spent
     this.spent = new Set<string>()
+    this.hosts.clear()
     this.turnedAt = CookieJar.now()
   }
 
@@ -132,7 +188,7 @@ export class CookieJar {
     const age = CookieJar.now() - time
     if (age < 0 || age > CookieJar.lifetime) return false
 
-    if (!timingSafeEqual(this.issue(address, salt, time), cookie)) return false
+    if (!timingSafeEqual(this.sign(address, salt, time), cookie)) return false
 
     const key = CookieJar.keyOf(cookie)
     return !this.spent.has(key) && !this.older.has(key)

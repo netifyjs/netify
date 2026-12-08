@@ -186,6 +186,45 @@ describe('Channel', (): void => {
     ])
   })
 
+  test('pauses reads while writes are backed up if asked to', async (): Promise<void> => {
+    const transport = new FakeTransport(0)
+    const channel = new Channel(transport, {
+      /**
+       * Keeps logs out of the test output
+       */
+      logger: new MemoryLogger(),
+      /**
+       * Unwritable above this
+       */
+      highWaterMark: 4,
+      /**
+       * Writable again below this
+       */
+      lowWaterMark: 2,
+      /**
+       * Stops reading while unwritable
+       */
+      pauseWhenUnwritable: true,
+    })
+    const recorder = new Recorder('a')
+    channel.pipeline.addLast<Recorder>('a', recorder)
+    channel.activate()
+
+    channel.writeAndFlush(Uint8Array.of(1, 2, 3, 4, 5))
+    await Bun.sleep(0)
+    channel.receiveBytes(Uint8Array.of(9))
+    const paused = [channel.isReadPaused, transport.paused]
+    const early = recorder.messages.length
+    transport.budget = Number.POSITIVE_INFINITY
+    channel.drained()
+    await Bun.sleep(0)
+
+    expect<boolean[]>(paused).toEqual([true, true])
+    expect<number>(early).toBe(0)
+    expect<boolean>(channel.isReadPaused).toBe(false)
+    expect<number>(recorder.messages.length).toBe(1)
+  })
+
   test('queues large writes by reference and keeps their order', async (): Promise<void> => {
     const transport = new RangeTransport(100)
     const large = new Uint8Array(5000).fill(97)

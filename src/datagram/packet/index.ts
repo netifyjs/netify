@@ -31,9 +31,9 @@ export class DatagramPacket {
   public readonly recipient: PacketAddress | null
 
   /**
-   * Origin of a received packet, or null
+   * Where a received packet came from, or null
    */
-  public readonly sender: PacketAddress | null
+  private origin: PacketAddress | null
 
   /**
    * Strings and raw bytes get wrapped in a ByteBuf for you
@@ -48,7 +48,30 @@ export class DatagramPacket {
   ) {
     this.content = DatagramPacket.bufferOf(content)
     this.recipient = recipient
-    this.sender = sender
+    this.origin = sender
+  }
+
+  /**
+   * Origin of a received packet, or null
+   */
+  public get sender(): PacketAddress | null {
+    return this.origin
+  }
+
+  /**
+   * Refills a pooled packet with what just arrived instead of making one
+   * @param bytes all of it counts as readable
+   * @param sender where it came from
+   * @param target the packet to reuse
+   */
+  public static wrapInto(
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    target: DatagramPacket,
+  ): DatagramPacket {
+    ByteBuf.wrapInto(bytes, target.content)
+    target.origin = sender
+    return target
   }
 
   /**

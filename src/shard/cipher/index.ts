@@ -1,4 +1,9 @@
-import { createCipheriv, createDecipheriv } from 'node:crypto'
+import {
+  type KeyObject,
+  createCipheriv,
+  createDecipheriv,
+  createSecretKey,
+} from 'node:crypto'
 
 /**
  * Seals and opens the frames one shard sends another
@@ -18,7 +23,7 @@ export class LinkCipher {
   /**
    * Shared by both ends of the connection
    */
-  private readonly key: Uint8Array
+  private readonly key: KeyObject
 
   /**
    * Frame counter for nonces
@@ -35,7 +40,7 @@ export class LinkCipher {
    * @param key 32 bytes both ends derived
    */
   public constructor(key: Uint8Array) {
-    this.key = key
+    this.key = createSecretKey(key)
     this.nonce = Buffer.alloc(LinkCipher.nonceSize)
     this.counter = 0n
   }

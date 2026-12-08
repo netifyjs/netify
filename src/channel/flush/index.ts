@@ -24,9 +24,9 @@ export class FlushScheduler {
   private reads: number
 
   /**
-   * Flushes waiting for the end of this turn
+   * Flushes waiting for the end of this turn, each target asks once
    */
-  private readonly due: Set<Flushable>
+  private readonly due: Flushable[]
 
   /**
    * Whether a sweep is already on its way
@@ -53,16 +53,16 @@ export class FlushScheduler {
    */
   public constructor() {
     this.reads = 0
-    this.due = new Set<Flushable>()
+    this.due = []
     this.booked = false
     this.delayed = new Map<number, Set<Flushable>>()
     this.sweep = (): void => {
+      const due = this.due
       this.booked = false
 
-      for (const target of this.due) {
-        this.due.delete(target)
-        target.send()
-      }
+      for (const target of due) target.send()
+
+      due.length = 0
     }
     this.expire = (delay: number): void => {
       const waiting = this.delayed.get(delay)
@@ -89,12 +89,10 @@ export class FlushScheduler {
 
   /**
    * Sends a flush at the end of the turn, or once this tick's code is done
-   * @param target what to send
+   * @param target what to send, asked for once per send
    */
   public schedule(target: Flushable): void {
-    if (this.due.has(target)) return
-
-    this.due.add(target)
+    this.due.push(target)
     if (this.booked) return
 
     this.booked = true
@@ -119,11 +117,10 @@ export class FlushScheduler {
   }
 
   /**
-   * Drops a flush that no longer needs sending
+   * Drops a delayed flush that no longer needs sending
    * @param target what was waiting
    */
   public cancel(target: Flushable): void {
-    this.due.delete(target)
     for (const waiting of this.delayed.values()) {
       waiting.delete(target)
     }

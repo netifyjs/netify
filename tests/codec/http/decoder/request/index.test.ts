@@ -25,7 +25,7 @@ const bodyOf = (harness: Harness): string =>
 describe('HttpRequestDecoder', (): void => {
   test('decodes pipelined requests', async (): Promise<void> => {
     const raw = new TextEncoder().encode(
-      'POST /one?q=1 HTTP/1.1\r\nHost: example\r\nContent-Length: 11\r\n\r\nhello worldGET /two HTTP/1.1\r\n\r\n',
+      'POST /one?q=1 HTTP/1.1\r\nHost: example\r\nX-Fold: a\r\n b\nContent-Length: 11\r\n\r\nhello worldGET /two HTTP/1.1\r\n\r\n',
     )
     const whole = new Harness(new HttpRequestDecoder())
     const split = new Harness(new HttpRequestDecoder())
@@ -46,29 +46,41 @@ describe('HttpRequestDecoder', (): void => {
       expect<string | null | undefined>(requests[0]?.headers.get('host')).toBe(
         'example',
       )
+      expect<string | null | undefined>(
+        requests[0]?.headers.get('x-fold'),
+      ).toBe('a b')
       expect<string>(bodyOf(harness)).toBe('hello world')
       expect<boolean>(last instanceof LastHttpContent).toBe(true)
     }
   })
 
   test('decodes a chunked body with trailers', async (): Promise<void> => {
-    const harness = new Harness(new HttpRequestDecoder())
-
-    await harness.feed(
+    const chunks = [
       'POST /c HTTP/1.1\r\nContent-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\n5\r',
       '\nhello\r\n6;ext=1\r\n wor',
       'ld\r\n0\r\nChecksum: abc\r',
       '\n\r\n',
+    ]
+    const split = new Harness(new HttpRequestDecoder())
+    const dripped = new Harness(new HttpRequestDecoder())
+
+    await split.feed(...chunks)
+    await dripped.feed(
+      ...[...new TextEncoder().encode(chunks.join(''))].map(
+        (byte: number): number[] => [byte],
+      ),
     )
 
-    const request = harness.recorder.messages[0]
-    const last = harness.recorder.messages.at(-1)
-    if (!(request instanceof HttpRequest)) throw new Error('Not a request')
-    if (!(last instanceof LastHttpContent)) throw new Error('Not last')
-    expect<string>(bodyOf(harness)).toBe('hello world')
-    expect<boolean>(request.headers.has('content-length')).toBe(false)
-    expect<boolean>(request.isKeepAlive()).toBe(false)
-    expect<string | null>(last.trailers.get('checksum')).toBe('abc')
+    for (const harness of [split, dripped]) {
+      const request = harness.recorder.messages[0]
+      const last = harness.recorder.messages.at(-1)
+      if (!(request instanceof HttpRequest)) throw new Error('Not a request')
+      if (!(last instanceof LastHttpContent)) throw new Error('Not last')
+      expect<string>(bodyOf(harness)).toBe('hello world')
+      expect<boolean>(request.headers.has('content-length')).toBe(false)
+      expect<boolean>(request.isKeepAlive()).toBe(false)
+      expect<string | null>(last.trailers.get('checksum')).toBe('abc')
+    }
   })
 
   test('enforces size limits', async (): Promise<void> => {

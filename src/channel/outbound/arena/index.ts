@@ -77,6 +77,13 @@ export class StagingArena {
   }
 
   /**
+   * Whether other channels write into it too
+   */
+  public get isShared(): boolean {
+    return this.shared
+  }
+
+  /**
    * Whether a run of this many bytes fits past the top
    * @param size bytes wanted
    */

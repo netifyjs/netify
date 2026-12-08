@@ -460,33 +460,40 @@ describe('WebSocketBootstrap', (): void => {
   })
 
   test('keeps publishes in order for a backed up socket', async (): Promise<void> => {
-    const server = await start(new RoomHandler(), { backpressureLimit: 1024 })
-    const { received } = await connect(server.port)
-    await until((): boolean => server.subscriberCount('room') === 1)
-    const [channel] = server.channels
-    if (channel === undefined) throw new Error('No channel')
+    const limits: WebSocketBootstrapOptions[] = [
+      { backpressureLimit: 1024 },
+      { parkLimit: 1024 },
+    ]
 
-    for (const index of range(50)) channel.write(numbered(index, 65536))
-    channel.flush()
-    server.publish('room', numbered(100, 1))
-    const writable = channel.isWritable
-    const subscribers = server.subscriberCount('room')
-    channel.writeAndFlush(numbered(101, 1))
-    server.publish('room', numbered(102, 1))
-    await until((): boolean => received.length === 53)
-    server.publish('room', numbered(103, 1))
-    await until((): boolean => received.length === 54)
+    for (const options of limits) {
+      const server = await start(new RoomHandler(), options)
+      const { received } = await connect(server.port)
+      await until((): boolean => server.subscriberCount('room') === 1)
+      const [channel] = server.channels
+      if (channel === undefined) throw new Error('No channel')
 
-    expect<boolean>(writable).toBe(false)
-    expect<number>(subscribers).toBe(1)
-    expect<boolean>(channel.isSubscribed('room')).toBe(true)
-    expect<number[]>(firstBytes(received)).toEqual([
-      ...range(50),
-      100,
-      101,
-      102,
-      103,
-    ])
+      for (const index of range(50)) channel.write(numbered(index, 65536))
+      channel.flush()
+      server.publish('room', numbered(100, 1))
+      const writable = channel.isWritable
+      const subscribers = server.subscriberCount('room')
+      channel.writeAndFlush(numbered(101, 1))
+      server.publish('room', numbered(102, 1))
+      await until((): boolean => received.length === 53)
+      server.publish('room', numbered(103, 1))
+      await until((): boolean => received.length === 54)
+
+      expect<boolean>(writable).toBe(false)
+      expect<number>(subscribers).toBe(1)
+      expect<boolean>(channel.isSubscribed('room')).toBe(true)
+      expect<number[]>(firstBytes(received)).toEqual([
+        ...range(50),
+        100,
+        101,
+        102,
+        103,
+      ])
+    }
   })
 
   test('sends flushed writes before a publish and never copies them', async (): Promise<void> => {

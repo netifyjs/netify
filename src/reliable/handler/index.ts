@@ -140,6 +140,11 @@ export type ReliableOptions = {
   readonly maxPeers?: number
 
   /**
+   * Peers allowed from one host, or one /64 for IPv6, 64 by default
+   */
+  readonly maxPeersPerAddress?: number
+
+  /**
    * Biggest message after joining fragments, 256 KiB by default
    */
   readonly maxMessageSize?: number
@@ -280,6 +285,11 @@ type Settings = {
   readonly maxPeers: number
 
   /**
+   * Same as ReliableOptions.maxPeersPerAddress
+   */
+  readonly maxPeersPerAddress: number
+
+  /**
    * Same as ReliableOptions.maxMessageSize
    */
   readonly maxMessageSize: number
@@ -344,6 +354,16 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   public static readonly connectInterval = 100
 
   /**
+   * Milliseconds before a new salt from a peer's address can replace it
+   */
+  public static readonly resaltAfter: number = 1000
+
+  /**
+   * Cookies a host may spend per stretch for each peer it's allowed
+   */
+  private static readonly spendsPerPeer: number = 32
+
+  /**
    * Milliseconds each slot of resting peers covers
    */
   private static readonly restStep: number = 50
@@ -402,6 +422,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * Finished packets waiting to be written
    */
   private readonly outbox: Uint8Array[]
+
+  /**
+   * Messages one data packet let out, emptied after each one
+   */
+  private readonly arrivals: ReliableMessage[]
 
   /**
    * Hands out and checks connect cookies
@@ -513,7 +538,13 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.backed = false
     this.acking = new Set<ReliablePeer>()
     this.outbox = []
-    this.cookies = new CookieJar()
+    this.arrivals = []
+    this.cookies = new CookieJar(
+      Math.min(
+        CookieJar.capacity,
+        settings.maxPeersPerAddress * ReliableHandler.spendsPerPeer,
+      ),
+    )
     this.context = null
     this.timer = null
     this.ackTimer = null
@@ -590,6 +621,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       tick: options.tick ?? 10,
       ackDelay: options.ackDelay ?? 1,
       maxPeers: options.maxPeers ?? 4096,
+      maxPeersPerAddress: options.maxPeersPerAddress ?? 64,
       maxMessageSize: options.maxMessageSize ?? 256 * 1024,
       maxQueuedBytes: options.maxQueuedBytes ?? 4 * 1024 * 1024,
       maxResends: options.maxResends ?? 64,
@@ -659,6 +691,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     }
 
     if (settings.maxSendRate < 0) return 'Send rate is negative'
+    if (settings.maxPeersPerAddress < 1) return 'Peers per address is too low'
     return null
   }
 
@@ -906,13 +939,18 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    const messages: ReliableMessage[] = []
-    const receipt = peer.receive(bytes, now, messages)
-    if (receipt !== Receipt.taken) this.count(receipt)
-    if (peer.hasWork) this.schedule(peer)
-    else if (peer.owesAck) this.delayAck(context, peer)
+    const messages: ReliableMessage[] =
+      this.arrivals.length === 0 ? this.arrivals : []
+    try {
+      const receipt = peer.receive(bytes, now, messages)
+      if (receipt !== Receipt.taken) this.count(receipt)
+      if (peer.hasWork) this.schedule(peer)
+      else if (peer.owesAck) this.delayAck(context, peer)
 
-    for (const received of messages) context.fireChannelRead(received)
+      for (const received of messages) context.fireChannelRead(received)
+    } finally {
+      messages.length = 0
+    }
   }
 
   /**
@@ -959,6 +997,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
+    if (
+      existing !== undefined &&
+      now - existing.createdAt < ReliableHandler.resaltAfter
+    ) {
+      this.handshakesRefused += 1
+      return
+    }
+
     const time = readUint32(bytes, ConnectField.time)
     const cookie = bytes.subarray(
       ConnectField.cookie,
@@ -981,9 +1027,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    const reason = this.barred(bytes, theirs, existing)
+    const reason = this.barred(bytes, sender, theirs, existing)
     if (reason !== 0) {
-      this.cookies.spend(cookie)
+      this.cookies.spend(cookie, sender)
       this.refuse(context, sender, salt, reason)
       if (reason === RefuseReason.full) return
 
@@ -998,7 +1044,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       this.terms.meet(theirs),
     )
     const armed = this.arm(peer, bytes)
-    if (!this.cookies.spend(cookie) || !armed) {
+    if (!this.cookies.spend(cookie, sender) || !armed) {
       this.refuse(
         context,
         sender,
@@ -1014,11 +1060,13 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   /**
    * Why a client that proved its address can't come in, or 0
    * @param bytes its connect packet
+   * @param sender where it is
    * @param theirs the client's limits
    * @param existing the old peer at that address, or undefined
    */
   private barred(
     bytes: Uint8Array,
+    sender: PacketAddress,
     theirs: Terms,
     existing: ReliablePeer | undefined,
   ): number {
@@ -1029,8 +1077,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return RefuseReason.encryption
     }
 
-    const full = this.registry.size >= settings.maxPeers
-    return existing === undefined && full ? RefuseReason.full : 0
+    if (existing !== undefined) return 0
+    if (this.registry.size >= settings.maxPeers) return RefuseReason.full
+
+    const crowded = this.registry.near(sender) >= settings.maxPeersPerAddress
+    return crowded ? RefuseReason.full : 0
   }
 
   /**

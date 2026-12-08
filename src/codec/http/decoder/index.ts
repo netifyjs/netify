@@ -1,3 +1,5 @@
+export { HeadDeadline } from './deadline/index.ts'
+export type { HeadExpiry } from './deadline/index.ts'
 export { HttpDecoderError } from './error/index.ts'
 export { HttpObjectDecoder } from './object/index.ts'
 export type { HttpDecoderOptions } from './object/index.ts'

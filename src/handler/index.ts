@@ -14,7 +14,8 @@ export type { MetricsOptions, MetricsSnapshot } from './metrics/index.ts'
 export {
   ChannelTrafficShapingHandler,
   GlobalTrafficShapingHandler,
+  ShapedOutbound,
   TokenBucket,
   TrafficShapingHandler,
 } from './traffic/index.ts'
-export type { TrafficShapingOptions } from './traffic/index.ts'
+export type { ShapingFailure, TrafficShapingOptions } from './traffic/index.ts'

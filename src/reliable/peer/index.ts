@@ -330,6 +330,11 @@ export class ReliablePeer {
   public readonly stats: PeerStats
 
   /**
+   * When it was set up
+   */
+  public readonly createdAt: number
+
+  /**
    * Last time it was heard from
    */
   public lastReceivedAt: number
@@ -736,7 +741,8 @@ export class ReliablePeer {
       bytesSent: 0,
       bytesReceived: 0,
     }
-    this.lastReceivedAt = performance.now()
+    this.createdAt = performance.now()
+    this.lastReceivedAt = this.createdAt
     this.lastSentAt = Number.NEGATIVE_INFINITY
     this.failed = false
     this.closing = false

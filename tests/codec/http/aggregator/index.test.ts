@@ -1,5 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 
+import { ByteBuf } from '../../../../src/buffer/index.ts'
 import {
   FullHttpRequest,
   HttpObjectAggregator,
@@ -52,6 +53,34 @@ describe('HttpObjectAggregator', (): void => {
     expect<unknown[]>(declared.recorder.messages).toEqual([])
     expect<string>(chunked.transport.text()).toStartWith('HTTP/1.1 413')
     expect<unknown[]>(chunked.recorder.messages).toEqual([])
+  })
+
+  test('grows a body instead of reserving its declared length', async (): Promise<void> => {
+    const size = 200_000
+    const harness = new Harness(
+      new HttpServerCodec(),
+      new HttpObjectAggregator(64 * 1024 * 1024),
+    )
+    const allocate = spyOn(ByteBuf, 'allocate')
+
+    await harness.feed(
+      `POST / HTTP/1.1\r\nContent-Length: ${String(size)}\r\n\r\n`,
+      'x'.repeat(100),
+    )
+    const reserved = Math.max(
+      ...allocate.mock.calls.map(
+        (call: Parameters<typeof ByteBuf.allocate>): number => call[0] ?? 0,
+      ),
+    )
+    allocate.mockRestore()
+    await harness.feed('y'.repeat(size - 100))
+
+    const request = harness.recorder.messages[0]
+    if (!(request instanceof FullHttpRequest)) throw new Error('Not full')
+    expect<number>(reserved).toBe(HttpObjectAggregator.initialCapacity)
+    expect<string>(request.content.toString()).toBe(
+      'x'.repeat(100) + 'y'.repeat(size - 100),
+    )
   })
 
   test('sends 100 Continue', async (): Promise<void> => {

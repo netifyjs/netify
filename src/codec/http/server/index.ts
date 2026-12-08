@@ -10,7 +10,7 @@ import type { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 
 /**
- * Server codec settings
+ * Server codec settings, with headerTimeout at 10 s unless set
  */
 export type HttpServerCodecOptions = HttpDecoderOptions & {
   /**
@@ -41,6 +41,19 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
     super(options)
 
     this.encoder = encoder
+  }
+
+  /**
+   * Answers 408 before hanging up on a slow head
+   * @param context where the answer and the close go
+   * @param error carries a 408
+   */
+  protected override timedOut(
+    context: HandlerContext,
+    error: HttpDecoderError,
+  ): void {
+    this.refuse(context, error)
+    context.fireExceptionCaught(error)
   }
 
   /**
@@ -104,6 +117,11 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
  */
 export class HttpServerCodec extends DuplexHandlerAdapter {
   /**
+   * 10 s for a request head
+   */
+  public static readonly defaultHeaderTimeout: number = 10_000
+
+  /**
    * Handles everything inbound
    */
   private readonly decoder: HttpRequestDecoder
@@ -115,16 +133,25 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
 
   /**
    * Sets up both halves
-   * @param options size limits for incoming requests
+   * @param options limits for incoming requests
    */
   public constructor(options: HttpServerCodecOptions = {}) {
     super()
 
+    const limits: HttpDecoderOptions = {
+      ...options,
+      /**
+       * Slow heads get cut off
+       */
+      headerTimeout:
+        options.headerTimeout ?? HttpServerCodec.defaultHeaderTimeout,
+    }
+
     this.encoder = new HttpResponseEncoder()
     this.decoder =
       options.answerBadRequests === false
-        ? new HttpRequestDecoder(options)
-        : new RefusingRequestDecoder(options, this.encoder)
+        ? new HttpRequestDecoder(limits)
+        : new RefusingRequestDecoder(limits, this.encoder)
   }
 
   /**

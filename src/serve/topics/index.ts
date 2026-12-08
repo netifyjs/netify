@@ -42,9 +42,14 @@ export type TopicPublisher = {
  */
 export class WebSocketTopics {
   /**
-   * Bytes Bun queues per socket before it drops messages
+   * Bytes Bun may hold for a socket before its topics are parked
    */
   public readonly limit: number
+
+  /**
+   * Bytes Bun queues per socket before it drops messages
+   */
+  public readonly ceiling: number
 
   /**
    * Every subscriber of each topic
@@ -62,14 +67,43 @@ export class WebSocketTopics {
   private readonly settle: () => void
 
   /**
-   * @param limit bytes Bun queues per socket before it drops messages
-   * @param settle sends writes already flushed
+   * Topics Bun pushed back on since the last check
    */
-  public constructor(limit: number, settle: () => void) {
+  private readonly due: Set<string>
+
+  /**
+   * Checks the due topics from a microtask
+   */
+  private readonly sweeper: () => void
+
+  /**
+   * Most bytes Bun may have taken since the last check
+   */
+  private unchecked: number
+
+  /**
+   * Whether a check is queued
+   */
+  private queued: boolean
+
+  /**
+   * @param limit bytes Bun may hold for a socket before its topics are parked
+   * @param settle sends writes already flushed
+   * @param ceiling bytes Bun queues per socket before it drops messages
+   */
+  public constructor(limit: number, settle: () => void, ceiling = limit) {
     this.limit = limit
+    this.ceiling = ceiling
     this.settle = settle
     this.members = new Map<string, Set<TopicSubscriber>>()
     this.parked = new Map<string, Set<TopicSubscriber>>()
+    this.due = new Set<string>()
+    this.sweeper = (): void => {
+      this.queued = false
+      this.sweep()
+    }
+    this.unchecked = 0
+    this.queued = false
   }
 
   /**
@@ -141,22 +175,51 @@ export class WebSocketTopics {
     }
 
     const result = publisher.publish(topic, content)
-    if (result <= 0) this.check(topic, except)
+    if (result <= 0) this.defer(topic, content)
 
     return result
   }
 
   /**
-   * Parks subscribers Bun is now holding past its limit
-   * @param topic the topic
-   * @param except the publisher's own subscriber, or null
+   * Queues a topic for a check, or checks straight away near the ceiling
+   * @param topic the topic Bun pushed back on
+   * @param content what was published
    */
-  private check(topic: string, except: TopicSubscriber | null): void {
+  private defer(topic: string, content: Uint8Array | string): void {
+    this.due.add(topic)
+    this.unchecked +=
+      typeof content === 'string' ? content.length * 3 : content.length
+    if (this.unchecked >= this.ceiling - this.limit) {
+      this.sweep()
+      return
+    }
+
+    if (this.queued) return
+
+    this.queued = true
+    queueMicrotask(this.sweeper)
+  }
+
+  /**
+   * Checks every due topic once
+   */
+  private sweep(): void {
+    this.unchecked = 0
+    for (const topic of this.due) this.check(topic)
+
+    this.due.clear()
+  }
+
+  /**
+   * Parks subscribers Bun is now holding past the limit
+   * @param topic the topic
+   */
+  private check(topic: string): void {
     const members = this.members.get(topic)
     if (members === undefined) return
 
     for (const subscriber of members) {
-      if (subscriber === except || subscriber.isParked) continue
+      if (subscriber.isParked) continue
       if (subscriber.bufferedAmount > this.limit) subscriber.park()
     }
   }

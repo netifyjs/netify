@@ -21,6 +21,7 @@ import {
   ReliableHandler,
   ReliableMessage,
   type ReliableOptions,
+  type ReliablePeer,
   Terms,
 } from '../../src/reliable/index.ts'
 import { MemoryLogger } from '../fixtures/logger/index.ts'
@@ -106,9 +107,11 @@ class Inbox extends InboundHandlerAdapter {
 /**
  * Binds a UDP socket with a reliable handler and an inbox
  * @param options handler settings
+ * @param local interface to bind
  */
 const open = async (
   options: ReliableOptions,
+  local: string = hostname,
 ): Promise<[DatagramChannel, ReliableHandler, Inbox]> => {
   const handler = new ReliableHandler(options)
   const inbox = new Inbox()
@@ -118,7 +121,7 @@ const open = async (
       child.pipeline.addLast<ReliableHandler>('reliable', handler)
       child.pipeline.addLast<Inbox>('inbox', inbox)
     })
-    .bind({ hostname })
+    .bind({ hostname: local })
   channels.push(channel)
   return [channel, handler, inbox]
 }
@@ -461,6 +464,83 @@ describe('ReliableHandler', (): void => {
     ])
     expect<string[]>(plainInbox.errors).toEqual(['Encryption does not match'])
     expect<string>(refusalMessage(replies[1]?.[9] ?? 0)).toBe('Key was refused')
+  })
+
+  test('caps peers per host and holds back a new salt from a known sender', async (): Promise<void> => {
+    const [server, handler] = await open({
+      role: 'server',
+      maxPeersPerAddress: 2,
+    })
+    const port = server.localAddress.port
+    const attempt = async (local: string): Promise<string> => {
+      const [, client] = await open(
+        { role: 'client', server: { hostname, port } },
+        local,
+      )
+
+      return client.connected.then(
+        (): string => 'connected',
+        (error: unknown): string => String(error),
+      )
+    }
+    const replies: Uint8Array[] = []
+    const socket = await Bun.udpSocket({
+      hostname: '127.0.0.3',
+      socket: {
+        data: (_: unknown, data: Uint8Array): void => {
+          if (((data[0] ?? 0) & 0x7f) !== PacketKind.data) replies.push(data)
+        },
+      },
+    })
+    const join = async (salt: number): Promise<void> => {
+      replies.length = 0
+      socket.send(connectPacket(salt, 0, null, null, terms), port, hostname)
+      await until((): boolean => replies.length === 1)
+      const challenge = replies[0] ?? new Uint8Array(29)
+      socket.send(
+        connectPacket(
+          salt,
+          readUint32(challenge, 9),
+          challenge.slice(13, 29),
+          null,
+          terms,
+        ),
+        port,
+        hostname,
+      )
+      await until((): boolean => replies.length === 2)
+    }
+    const salts = (): number[] =>
+      [...handler.peers]
+        .filter(
+          (peer: ReliablePeer): boolean => peer.address.port === socket.port,
+        )
+        .map((peer: ReliablePeer): number => peer.salt)
+
+    const outcomes = [
+      await attempt(hostname),
+      await attempt(hostname),
+      await attempt(hostname),
+      await attempt('127.0.0.2'),
+    ]
+    await join(7)
+    const refused = handler.snapshot().handshakesRefused
+    socket.send(connectPacket(8, 0, null, null, terms), port, hostname)
+    await until(
+      (): boolean => handler.snapshot().handshakesRefused === refused + 1,
+    )
+    const early = salts()
+    await Bun.sleep(ReliableHandler.resaltAfter)
+    await join(8)
+    socket.close()
+
+    expect<string[]>(outcomes).toEqual([
+      'connected',
+      'connected',
+      'Error: Server is full',
+      'connected',
+    ])
+    expect<number[]>([...early, ...salts()]).toEqual([7, 8])
   })
 })
 
