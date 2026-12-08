@@ -844,7 +844,11 @@ export class ByteBuf {
    */
   public readBytes(size: number): Uint8Array {
     const start = this.base + this.advanceReader(size)
-    return this.storage.slice(start, start + size)
+    if (size > ByteBuf.smallCopy) return this.storage.slice(start, start + size)
+
+    const bytes = new Uint8Array(size)
+    ByteBuf.copyBytes(this.storage, start, bytes, 0, size)
+    return bytes
   }
 
   /**
@@ -1191,6 +1195,11 @@ export class ByteBuf {
    * An empty Buffer whose native copy works on any Uint8Array
    */
   private static readonly copier: Buffer = Buffer.alloc(0)
+
+  /**
+   * Largest read that's quicker to allocate and copy than to slice
+   */
+  private static readonly smallCopy: number = 192
 
   /**
    * Copies bytes between arrays, natively unless the run is tiny
