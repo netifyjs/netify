@@ -153,6 +153,28 @@ export class ChannelGroup implements Iterable<Channel> {
   }
 
   /**
+   * Sends bytes straight to active members matching a predicate and says how many got them
+   * @param bytes whole frames
+   * @param predicate picks which members get them
+   */
+  public broadcastWhere(
+    bytes: Uint8Array | ByteBuf,
+    predicate: ChannelMatcher,
+  ): number {
+    const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+    const list = this.snapshot()
+    let count = 0
+    for (const channel of list) {
+      if (!channel.isActive || !predicate(channel)) continue
+
+      channel.send(shared)
+      count += 1
+    }
+
+    return count
+  }
+
+  /**
    * Cached member array, rebuilt once after membership changes
    */
   private snapshot(): readonly Channel[] {

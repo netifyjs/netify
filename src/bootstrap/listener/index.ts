@@ -97,6 +97,11 @@ export class ServerChannel {
   private stopped: boolean
 
   /**
+   * Whether a drain is running
+   */
+  private draining: boolean
+
+  /**
    * Resolves an active drain timer early on close, or null
    */
   private drainCancel: (() => void) | null
@@ -125,6 +130,7 @@ export class ServerChannel {
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
     this.stopped = false
+    this.draining = false
     this.drainCancel = null
     this.reloading = null
   }
@@ -162,6 +168,13 @@ export class ServerChannel {
   }
 
   /**
+   * Whether a drain is in progress
+   */
+  public get isDraining(): boolean {
+    return this.draining
+  }
+
+  /**
    * Connections still open
    */
   public get connections(): number {
@@ -188,6 +201,7 @@ export class ServerChannel {
     if (this.stopped) return this.closed
 
     this.stopped = true
+    this.draining = true
     try {
       this.stopAccepting()
 
@@ -234,6 +248,7 @@ export class ServerChannel {
 
       await this.closeChildren()
     } finally {
+      this.draining = false
       this.closing.resolve(undefined)
     }
   }
@@ -300,6 +315,7 @@ export class ServerChannel {
       this.stopAccepting()
       await this.closeChildren()
     } finally {
+      this.draining = false
       this.closing.resolve(undefined)
     }
   }

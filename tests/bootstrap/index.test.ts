@@ -507,15 +507,24 @@ describe('Bootstrap', (): void => {
     const client = await connect({ hostname, port: server.port })
     while (server.connections < 1) await Bun.sleep(1)
 
-    await server.drain({
+    expect<boolean>(server.isOpen).toBe(true)
+    expect<boolean>(server.isDraining).toBe(false)
+
+    const draining = server.drain({
       /**
        * Plenty of time for the 20 ms handler close
        */
       timeout: 1000,
     })
 
+    expect<boolean>(server.isOpen).toBe(false)
+    expect<boolean>(server.isDraining).toBe(true)
+
+    await draining
+
     expect<number>(shutdownEvents.length).toBe(1)
     expect<boolean>(server.isOpen).toBe(false)
+    expect<boolean>(server.isDraining).toBe(false)
     expect<number>(server.connections).toBe(0)
     await client.collector.inactive
 

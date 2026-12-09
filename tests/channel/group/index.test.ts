@@ -102,4 +102,54 @@ describe('ChannelGroup', (): void => {
     ).toEqual([true, false])
     expect<number>(group.size).toBe(1)
   })
+
+  test('broadcasts to active channels matching a predicate without mutating buffers', async (): Promise<void> => {
+    const matchedTransport = new FakeTransport()
+    const skippedTransport = new FakeTransport()
+    const closedTransport = new FakeTransport()
+    const inactiveTransport = new FakeTransport()
+    const matched = createChannel(matchedTransport)
+    const skipped = createChannel(skippedTransport)
+    const closed = createChannel(closedTransport)
+    const inactive = new Channel(inactiveTransport, {
+      /**
+       * No log noise in the output
+       */
+      logger: new MemoryLogger(),
+    })
+    const group = new ChannelGroup()
+      .add(matched)
+      .add(skipped)
+      .add(closed)
+      .add(inactive)
+
+    void closed.close()
+    const buffer = ByteBuf.fromString('ping')
+    const raw = Uint8Array.of(33)
+    const visited: number[] = []
+
+    const bufferCount = group.broadcastWhere(
+      buffer,
+      (channel: Channel): boolean => {
+        visited.push(channel.id)
+        return channel === matched
+      },
+    )
+    const rawCount = group.broadcastWhere(
+      raw,
+      (channel: Channel): boolean => channel === matched,
+    )
+    await matched.flushed()
+
+    expect<number>(bufferCount).toBe(1)
+    expect<number>(rawCount).toBe(1)
+    expect<number[]>(visited).toEqual([matched.id, skipped.id])
+    expect<string>(matchedTransport.text()).toBe('ping!')
+    expect<string>(skippedTransport.text()).toBe('')
+    expect<string>(closedTransport.text()).toBe('')
+    expect<string>(inactiveTransport.text()).toBe('')
+    expect<number>(buffer.readerIndex).toBe(0)
+    expect<number>(buffer.readableBytes).toBe(4)
+    expect<Uint8Array>(raw).toEqual(Uint8Array.of(33))
+  })
 })
