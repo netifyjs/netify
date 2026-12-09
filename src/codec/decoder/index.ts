@@ -31,9 +31,24 @@ export abstract class ByteToMessageDecoder<
   public static readonly defaultMaxCumulation: number = 16 * 1024 * 1024
 
   /**
+   * Minimum capacity allocated for a compacted leftover tail
+   */
+  private static readonly tailMinimum: number = 256
+
+  /**
+   * Largest compacted leftover tail given extra stitch headroom
+   */
+  private static readonly tailHeadroomLimit: number = 4096
+
+  /**
    * Bytes held over from earlier reads, or null once drained
    */
   private cumulation: ByteBuf | null
+
+  /**
+   * Remaining incoming bytes waiting behind a stitched straddling frame, or null
+   */
+  private pendingNext: ByteBuf | null
 
   /**
    * Most bytes held between reads
@@ -54,6 +69,16 @@ export abstract class ByteToMessageDecoder<
    * Whether a decode loop is running
    */
   private busy: boolean
+
+  /**
+   * Whether this decoder was removed from its pipeline
+   */
+  private removed: boolean
+
+  /**
+   * Whether the latest decode proved no further complete frames remain in input
+   */
+  private exhausted: boolean
 
   /**
    * Messages of the outermost decode, or null once they're all handed on
@@ -97,9 +122,12 @@ export abstract class ByteToMessageDecoder<
     this.maxCumulation =
       options.maxCumulation ?? ByteToMessageDecoder.defaultMaxCumulation
     this.cumulation = null
+    this.pendingNext = null
     this.scratch = []
     this.depth = 0
     this.busy = false
+    this.removed = false
+    this.exhausted = false
     this.batch = null
     this.position = 0
     this.pool = options.pooled === false ? null : new ByteBufPool()
@@ -132,15 +160,33 @@ export abstract class ByteToMessageDecoder<
 
     if (
       (this.busy || this.waiting !== null) &&
-      (this.cumulation?.readableBytes ?? 0) + message.readableBytes >
+      (this.cumulation?.readableBytes ?? 0) +
+        (this.pendingNext?.readableBytes ?? 0) +
+        message.readableBytes >
         this.maxCumulation
     ) {
       this.cumulation = null
+      this.pendingNext = null
       for (const item of this.held) ByteToMessageDecoder.recycle(item)
       this.held = []
       context.fireExceptionCaught(new DecoderError('Buffer is full'))
       void context.close()
       return
+    }
+
+    const held = this.cumulation
+    if (
+      held !== null &&
+      !this.busy &&
+      this.waiting === null &&
+      this.nextFrameLength !== undefined
+    ) {
+      const frameLength = this.nextFrameLength(held, message)
+      const needed = frameLength - held.readableBytes
+      if (frameLength > 0 && needed > 0 && needed < message.readableBytes) {
+        this.processStitched(context, held, message, frameLength, needed)
+        return
+      }
     }
 
     this.cumulate(message)
@@ -162,6 +208,7 @@ export abstract class ByteToMessageDecoder<
       this.run(context, true)
     } finally {
       this.cumulation = null
+      this.pendingNext = null
       this.busy = nested
     }
 
@@ -174,8 +221,11 @@ export abstract class ByteToMessageDecoder<
    */
   public handlerRemoved(context: HandlerContext): void {
     const input = this.cumulation
+    const pending = this.pendingNext
     this.cumulation = null
+    this.pendingNext = null
     this.waiting = null
+    this.removed = true
 
     const held = this.held
     this.held = []
@@ -208,7 +258,9 @@ export abstract class ByteToMessageDecoder<
       }
     }
 
-    if (input?.isReadable() === true) context.fireChannelRead(input)
+    if (input?.isReadable() === true) context.fireChannelRead(input.detach())
+    if (pending?.isReadable() === true)
+      context.fireChannelRead(pending.detach())
   }
 
   /**
@@ -229,6 +281,70 @@ export abstract class ByteToMessageDecoder<
    * @param message the first one not handed on
    */
   protected rewind?(input: ByteBuf, message: O): boolean
+
+  /**
+   * Total byte size of the next frame across prefix and incoming, or -1
+   * @param prefix bytes held from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  protected nextFrameLength?(prefix: ByteBuf, incoming: ByteBuf): number
+
+  /**
+   * Whether pooled frame delivery is enabled
+   */
+  protected get isPooled(): boolean {
+    return this.pool !== null
+  }
+
+  /**
+   * Whether the outermost decode call is currently running
+   */
+  protected get isOutermost(): boolean {
+    return this.depth === 1
+  }
+
+  /**
+   * Whether this decoder has been removed from its pipeline
+   */
+  protected get isRemoved(): boolean {
+    return this.removed
+  }
+
+  /**
+   * Signals that no further complete messages remain in the current input
+   */
+  protected markExhausted(): void {
+    this.exhausted = true
+  }
+
+  /**
+   * True if cumulation was replaced, resized or extended during a direct delivery
+   * @param input original buffer being scanned
+   * @param bytes backing array observed before delivery
+   * @param limit writer index observed before delivery
+   */
+  protected hasCumulationChanged(
+    input: ByteBuf,
+    bytes: Uint8Array,
+    limit: number,
+  ): boolean {
+    return (
+      this.cumulation !== input ||
+      input.array !== bytes ||
+      input.writerIndex !== limit
+    )
+  }
+
+  /**
+   * Takes a previously returned pooled frame or allocates an empty one bound to this decoder's pool
+   * @param size frame payload size in bytes
+   */
+  protected createPooledFrame(size: number): ByteBuf {
+    const pool = this.pool
+    if (pool === null) return ByteBuf.wrap(new Uint8Array(0))
+
+    return pool.take(size) ?? ByteBuf.forPool(pool)
+  }
 
   /**
    * Reads what's left once the peer is gone
@@ -335,9 +451,36 @@ export abstract class ByteToMessageDecoder<
    * @param message the new bytes
    */
   private cumulate(message: ByteBuf): void {
+    const pending = this.pendingNext
+    if (pending !== null) {
+      pending.detach()
+      if (pending.writerIndex + message.readableBytes > pending.maxCapacity) {
+        const size = pending.readableBytes + message.readableBytes
+        const merged = ByteBuf.allocate(
+          size,
+          Math.max(size, ByteBuf.defaultMaxCapacity),
+        )
+        merged.writeBytes(pending, pending.readerIndex, pending.readableBytes)
+        this.pendingNext = merged.writeBytes(message)
+        return
+      }
+
+      pending.writeBytes(message)
+      return
+    }
+
+    this.appendHeld(message)
+  }
+
+  /**
+   * Appends bytes onto cumulation directly
+   * @param message incoming bytes
+   */
+  private appendHeld(message: ByteBuf): void {
     const held = this.cumulation
     if (held === null) {
-      this.cumulation = message.detach()
+      this.cumulation =
+        this.busy || this.waiting !== null ? message.detach() : message
       return
     }
 
@@ -356,18 +499,101 @@ export abstract class ByteToMessageDecoder<
   }
 
   /**
-   * Decodes for as long as messages come out
+   * True if this decoder was removed from its pipeline
+   */
+  private wasRemoved(): boolean {
+    return this.removed
+  }
+
+  /**
+   * Reads and resets the exhausted flag after decode returns
+   */
+  private takeExhausted(): boolean {
+    const value = this.exhausted
+    this.exhausted = false
+    return value
+  }
+
+  /**
+   * Detaches and returns the remaining incoming bytes held behind a stitched frame, or null
+   */
+  private takePendingNext(): ByteBuf | null {
+    const next = this.pendingNext
+    this.pendingNext = null
+    return next
+  }
+
+  /**
+   * Finishes one straddling frame with minimal copy, then decodes the rest straight from message
+   * @param context where messages go
+   * @param held leftover partial frame
+   * @param message fresh incoming buffer
+   * @param frameLength full byte size of the straddling frame
+   * @param needed bytes required from message to complete held
+   */
+  private processStitched(
+    context: HandlerContext,
+    held: ByteBuf,
+    message: ByteBuf,
+    frameLength: number,
+    needed: number,
+  ): void {
+    if (held.writerIndex + needed > held.maxCapacity) {
+      const target = ByteBuf.allocate(
+        Math.max(frameLength, ByteToMessageDecoder.tailMinimum),
+        Math.max(frameLength, ByteBuf.defaultMaxCapacity),
+      )
+      target.writeBytes(held, held.readerIndex, held.readableBytes)
+      target.writeBytes(message, message.readerIndex, needed)
+      this.cumulation = target
+    } else {
+      held.writeBytes(message, message.readerIndex, needed)
+    }
+
+    message.skipBytes(needed)
+    this.pendingNext = message
+    this.busy = true
+    try {
+      if (this.release(context) && this.run(context, false)) {
+        const next = this.takePendingNext()
+        if (next !== null && !this.isRemoved) {
+          if (this.stopped(context)) {
+            this.appendHeld(next.detach())
+            this.defer(context)
+          } else if (this.cumulation?.isReadable() === true) {
+            this.appendHeld(next.detach())
+            this.run(context, false)
+          } else {
+            this.cumulation = next
+            this.run(context, false)
+          }
+        }
+      } else {
+        this.pendingNext = null
+      }
+    } finally {
+      this.pendingNext = null
+      this.busy = false
+    }
+
+    this.conclude(context)
+  }
+
+  /**
+   * Decodes for as long as messages come out, returning false on decode failure
    * @param context where messages go
    * @param last whether the peer is gone
    */
-  private run(context: HandlerContext, last: boolean): void {
+  private run(context: HandlerContext, last: boolean): boolean {
     for (;;) {
       const input = this.cumulation
-      if (input?.isReadable() !== true) return
+      if (input?.isReadable() !== true) return true
 
-      const before = input.readableBytes
+      const readerBefore = input.readerIndex
+      const writerBefore = input.writerIndex
       const out: O[] = this.depth === 0 ? this.scratch : []
       out.length = 0
+      this.exhausted = false
 
       let failure: DecoderError | null = null
       this.depth += 1
@@ -378,31 +604,46 @@ export abstract class ByteToMessageDecoder<
         failure = ByteToMessageDecoder.wrap(error)
       }
 
+      const exhausted = this.takeExhausted()
+      const writerBeforeDeliver = input.writerIndex
       try {
-        this.deliver(context, out)
+        if (out.length > 0) this.deliver(context, out)
       } finally {
         this.depth -= 1
       }
 
       if (failure === null && this.stopped(context)) {
         this.defer(context)
-        return
+        return true
       }
 
       if (failure !== null) {
         this.cumulation = null
+        this.pendingNext = null
         for (const item of this.held) ByteToMessageDecoder.recycle(item)
         this.held = []
         context.fireExceptionCaught(failure)
         void context.close()
-        return
+        return false
       }
 
-      if (!input.isReadable()) return
+      if (this.wasRemoved() || !input.isReadable()) return true
+      if (
+        exhausted &&
+        !last &&
+        this.cumulation === input &&
+        input.writerIndex === writerBeforeDeliver
+      ) {
+        return true
+      }
 
-      if (input.readableBytes === before) {
+      if (
+        this.cumulation === input &&
+        input.readerIndex === readerBefore &&
+        input.writerIndex === writerBefore
+      ) {
         if (out.length > 0) throw new DecoderError('Decoder did not read')
-        return
+        return true
       }
     }
   }
@@ -516,8 +757,24 @@ export abstract class ByteToMessageDecoder<
       return
     }
 
-    if (input.readerIndex > 0 && input.readerIndex >= input.capacity / 2) {
-      this.cumulation = input.copy()
+    if (this.held.length > 0) {
+      input.detach()
+      return
     }
+
+    if (input.readerIndex > 0 && input.readerIndex >= input.capacity / 2) {
+      if (held <= ByteToMessageDecoder.tailHeadroomLimit) {
+        const capacity = Math.max(held * 2, ByteToMessageDecoder.tailMinimum)
+        const next = ByteBuf.allocate(capacity)
+        next.writeBytes(input, input.readerIndex, held)
+        this.cumulation = next
+      } else {
+        this.cumulation = input.copy()
+      }
+
+      return
+    }
+
+    input.detach()
   }
 }

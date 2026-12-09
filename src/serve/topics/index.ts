@@ -167,13 +167,30 @@ export class WebSocketTopics {
     this.settle()
 
     const parked = this.parked.get(topic)
-    if (parked !== undefined) {
+    if (parked !== undefined && parked.size > 0) {
       const message = typeof content === 'string' ? content : content.slice()
-      for (const subscriber of [...parked]) {
+      for (const subscriber of parked) {
         if (subscriber !== except) subscriber.post(message)
       }
     }
 
+    const result = publisher.publish(topic, content)
+    if (result <= 0) this.defer(topic, content)
+
+    return result
+  }
+
+  /**
+   * Publishes through a retired server and tracks its backpressure
+   * @param publisher earlier server still draining sockets
+   * @param topic the topic
+   * @param content what to send
+   */
+  public publishExtra(
+    publisher: TopicPublisher,
+    topic: string,
+    content: Uint8Array | string,
+  ): number {
     const result = publisher.publish(topic, content)
     if (result <= 0) this.defer(topic, content)
 

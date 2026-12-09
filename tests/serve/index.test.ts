@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { connect as dial } from 'node:net'
+import { connect as dialTls } from 'node:tls'
 
 import {
   ChannelGroup,
@@ -21,7 +22,9 @@ import {
   type WebSocketBootstrapOptions,
   type WebSocketServer,
 } from '../../src/serve/index.ts'
+import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
+import { caught } from '../fixtures/rejection/index.ts'
 
 const servers: WebSocketServer[] = []
 
@@ -228,6 +231,84 @@ const connect = async (
   })
   return { socket, received }
 }
+
+/**
+ * Opens a TLS WebSocket client and collects what it receives
+ * @param port server port
+ * @param ca PEM certificate authority to trust
+ */
+const connectSecure = async (
+  port: number,
+  ca: string,
+): Promise<{ socket: WebSocket; received: (string | ArrayBuffer)[] }> => {
+  const socket = new WebSocket(`wss://127.0.0.1:${String(port)}/game?id=1`, {
+    /**
+     * Trust the test certificate
+     */
+    tls: {
+      /**
+       * Self-signed certificate authority
+       */
+      ca,
+      /**
+       * Matching subject name
+       */
+      serverName: 'localhost',
+    },
+  })
+  socket.binaryType = 'arraybuffer'
+  const received: (string | ArrayBuffer)[] = []
+  socket.onmessage = (event: MessageEvent<string | ArrayBuffer>): void => {
+    received.push(event.data)
+  }
+  await new Promise<void>((resolve: () => void): void => {
+    socket.onopen = (): void => {
+      resolve()
+    }
+  })
+  return { socket, received }
+}
+
+/**
+ * SHA-256 fingerprint of the certificate presented on a TLS port
+ * @param port listening TLS port
+ */
+const peerFingerprint = (port: number): Promise<string> =>
+  new Promise<string>(
+    (
+      resolve: (fingerprint: string) => void,
+      reject: (error: Error) => void,
+    ): void => {
+      const socket = dialTls(
+        {
+          /**
+           * Local loopback host
+           */
+          host: '127.0.0.1',
+          /**
+           * Target TLS port
+           */
+          port,
+          /**
+           * SNI server name
+           */
+          servername: 'localhost',
+          /**
+           * Inspect self-signed test certs directly
+           */
+          rejectUnauthorized: false,
+        },
+        (): void => {
+          const fingerprint = socket.getPeerCertificate().fingerprint256
+          socket.end()
+          resolve(fingerprint)
+        },
+      )
+      socket.once('error', (error: Error): void => {
+        reject(error)
+      })
+    },
+  )
 
 /**
  * A message with its number in the first byte
@@ -616,5 +697,106 @@ describe('WebSocketBootstrap', (): void => {
     expect<number[]>([leaving.shutdowns, staying.shutdowns]).toEqual([1, 1])
     expect<number[]>([polite.connections, stubborn.connections]).toEqual([0, 0])
     expect<boolean>(polite.isOpen).toBe(false)
+  })
+
+  test('reloads TLS certificates without dropping active WebSockets', async (): Promise<void> => {
+    const firstCert = await createCertificate()
+    const secondCert = await createCertificate()
+
+    for (const reusePort of [true, false]) {
+      const server = await start(new RoomHandler(), {
+        tls: firstCert,
+        reusePort,
+      })
+      const before = await peerFingerprint(server.port)
+      const first = await connectSecure(server.port, firstCert.cert)
+      await until((): boolean => server.subscriberCount('room') === 1)
+
+      await server.reloadTls(secondCert)
+      const after = await peerFingerprint(server.port)
+      expect<string>(after).not.toBe(before)
+
+      first.socket.send('alive')
+      await until((): boolean => first.received.length === 1)
+      expect<string | ArrayBuffer | undefined>(first.received[0]).toBe(
+        'echo: alive',
+      )
+
+      const second = await connectSecure(server.port, secondCert.cert)
+      await until((): boolean => server.subscriberCount('room') === 2)
+      server.publish('room', 'tick')
+      await until(
+        (): boolean =>
+          first.received.length === 2 && second.received.length === 1,
+      )
+      expect<string | ArrayBuffer | undefined>(first.received[1]).toBe('tick')
+      expect<string | ArrayBuffer | undefined>(second.received[0]).toBe('tick')
+
+      const bad = await caught(
+        server.reloadTls({ key: 'invalid', cert: 'invalid' }),
+      )
+      expect<string>(bad.message).toBe('TLS reload failed')
+      expect<string>(await peerFingerprint(server.port)).toBe(after)
+
+      first.socket.close()
+      second.socket.close()
+    }
+
+    const plain = await start(new RoomHandler())
+    expect<string>((await caught(plain.reloadTls(firstCert))).message).toBe(
+      'TLS is not enabled',
+    )
+
+    const closed = await start(new RoomHandler(), { tls: firstCert })
+    await closed.close()
+    expect<string>((await caught(closed.reloadTls(secondCert))).message).toBe(
+      'Server is closed',
+    )
+  }, 10000)
+
+  test('rejects pending async upgrades with 503 after drain stops accepting', async (): Promise<void> => {
+    const release = Promise.withResolvers<UpgradeVerdict>()
+    const entered = Promise.withResolvers<undefined>()
+    const server = await start(new RoomHandler(), {
+      /**
+       * Pauses the upgrade mid-flight
+       */
+      upgrade: async (): Promise<UpgradeVerdict> => {
+        entered.resolve(undefined)
+        return release.promise
+      },
+    })
+
+    const request = fetch(`http://127.0.0.1:${String(server.port)}/game`, {
+      /**
+       * WebSocket upgrade headers
+       */
+      headers: {
+        Upgrade: 'websocket',
+        Connection: 'Upgrade',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'Sec-WebSocket-Version': '13',
+      },
+    })
+    await entered.promise
+
+    const draining = server.drain({
+      /**
+       * Short drain wait
+       */
+      timeout: 200,
+    })
+    release.resolve({
+      /**
+       * Accepts after the server already stopped
+       */
+      accept: true,
+    })
+
+    const response = await request
+    await draining
+
+    expect<number>(response.status).toBe(503)
+    expect<number>(server.connections).toBe(0)
   })
 })

@@ -536,7 +536,13 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * A separate copy that can be changed freely
    */
   public copy(): HttpHeaders {
-    return new HttpHeaders(this.entries())
+    const clone = new HttpHeaders()
+    const target = clone.list
+    for (const entry of this.list) target.push(entry)
+
+    clone.special = this.special
+    clone.wireSize = this.wireSize
+    return clone
   }
 
   /**

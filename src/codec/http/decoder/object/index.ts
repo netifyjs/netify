@@ -682,78 +682,212 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       const nameLength = colon - absStart
       let name: string
       let key: string
-      if (
-        nameLength === 4 &&
-        bytes[absStart] === 0x48 &&
-        bytes[absStart + 1] === 0x6f &&
-        bytes[absStart + 2] === 0x73 &&
-        bytes[absStart + 3] === 0x74
-      ) {
-        name = 'Host'
-        key = 'host'
-      } else if (
-        nameLength === 10 &&
-        bytes[absStart] === 0x43 &&
-        bytes[absStart + 1] === 0x6f &&
-        bytes[absStart + 2] === 0x6e &&
-        bytes[absStart + 3] === 0x6e &&
-        bytes[absStart + 4] === 0x65 &&
-        bytes[absStart + 5] === 0x63 &&
-        bytes[absStart + 6] === 0x74 &&
-        bytes[absStart + 7] === 0x69 &&
-        bytes[absStart + 8] === 0x6f &&
-        bytes[absStart + 9] === 0x6e
-      ) {
-        name = 'Connection'
-        key = 'connection'
-      } else if (
-        nameLength === 10 &&
-        bytes[absStart] === 0x55 &&
-        bytes[absStart + 1] === 0x73 &&
-        bytes[absStart + 2] === 0x65 &&
-        bytes[absStart + 3] === 0x72 &&
-        bytes[absStart + 4] === 0x2d &&
-        bytes[absStart + 5] === 0x41 &&
-        bytes[absStart + 6] === 0x67 &&
-        bytes[absStart + 7] === 0x65 &&
-        bytes[absStart + 8] === 0x6e &&
-        bytes[absStart + 9] === 0x74
-      ) {
-        name = 'User-Agent'
-        key = 'user-agent'
-      } else if (
-        nameLength === 6 &&
-        bytes[absStart] === 0x41 &&
-        bytes[absStart + 1] === 0x63 &&
-        bytes[absStart + 2] === 0x63 &&
-        bytes[absStart + 3] === 0x65 &&
-        bytes[absStart + 4] === 0x70 &&
-        bytes[absStart + 5] === 0x74
-      ) {
-        name = 'Accept'
-        key = 'accept'
-      } else if (
-        nameLength === 14 &&
-        bytes[absStart] === 0x43 &&
-        bytes[absStart + 1] === 0x6f &&
-        bytes[absStart + 2] === 0x6e &&
-        bytes[absStart + 3] === 0x74 &&
-        bytes[absStart + 4] === 0x65 &&
-        bytes[absStart + 5] === 0x6e &&
-        bytes[absStart + 6] === 0x74 &&
-        bytes[absStart + 7] === 0x2d &&
-        bytes[absStart + 8] === 0x4c &&
-        bytes[absStart + 9] === 0x65 &&
-        bytes[absStart + 10] === 0x6e &&
-        bytes[absStart + 11] === 0x67 &&
-        bytes[absStart + 12] === 0x74 &&
-        bytes[absStart + 13] === 0x68
-      ) {
-        name = 'Content-Length'
-        key = 'content-length'
-      } else {
-        name = latin1Slice.call(bytes, absStart, colon)
-        key = name.toLowerCase()
+      switch (nameLength) {
+        case 4:
+          if (
+            bytes[absStart] === 0x48 &&
+            bytes[absStart + 1] === 0x6f &&
+            bytes[absStart + 2] === 0x73 &&
+            bytes[absStart + 3] === 0x74
+          ) {
+            name = 'Host'
+            key = 'host'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        case 6:
+          if (
+            bytes[absStart] === 0x41 &&
+            bytes[absStart + 1] === 0x63 &&
+            bytes[absStart + 2] === 0x63 &&
+            bytes[absStart + 3] === 0x65 &&
+            bytes[absStart + 4] === 0x70 &&
+            bytes[absStart + 5] === 0x74
+          ) {
+            name = 'Accept'
+            key = 'accept'
+          } else if (
+            bytes[absStart] === 0x43 &&
+            bytes[absStart + 1] === 0x6f &&
+            bytes[absStart + 2] === 0x6f &&
+            bytes[absStart + 3] === 0x6b &&
+            bytes[absStart + 4] === 0x69 &&
+            bytes[absStart + 5] === 0x65
+          ) {
+            name = 'Cookie'
+            key = 'cookie'
+          } else if (
+            bytes[absStart] === 0x4f &&
+            bytes[absStart + 1] === 0x72 &&
+            bytes[absStart + 2] === 0x69 &&
+            bytes[absStart + 3] === 0x67 &&
+            bytes[absStart + 4] === 0x69 &&
+            bytes[absStart + 5] === 0x6e
+          ) {
+            name = 'Origin'
+            key = 'origin'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        case 10:
+          if (
+            bytes[absStart] === 0x43 &&
+            bytes[absStart + 1] === 0x6f &&
+            bytes[absStart + 2] === 0x6e &&
+            bytes[absStart + 3] === 0x6e &&
+            bytes[absStart + 4] === 0x65 &&
+            bytes[absStart + 5] === 0x63 &&
+            bytes[absStart + 6] === 0x74 &&
+            bytes[absStart + 7] === 0x69 &&
+            bytes[absStart + 8] === 0x6f &&
+            bytes[absStart + 9] === 0x6e
+          ) {
+            name = 'Connection'
+            key = 'connection'
+          } else if (
+            bytes[absStart] === 0x55 &&
+            bytes[absStart + 1] === 0x73 &&
+            bytes[absStart + 2] === 0x65 &&
+            bytes[absStart + 3] === 0x72 &&
+            bytes[absStart + 4] === 0x2d &&
+            bytes[absStart + 5] === 0x41 &&
+            bytes[absStart + 6] === 0x67 &&
+            bytes[absStart + 7] === 0x65 &&
+            bytes[absStart + 8] === 0x6e &&
+            bytes[absStart + 9] === 0x74
+          ) {
+            name = 'User-Agent'
+            key = 'user-agent'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        case 12:
+          if (
+            bytes[absStart] === 0x43 &&
+            bytes[absStart + 1] === 0x6f &&
+            bytes[absStart + 2] === 0x6e &&
+            bytes[absStart + 3] === 0x74 &&
+            bytes[absStart + 4] === 0x65 &&
+            bytes[absStart + 5] === 0x6e &&
+            bytes[absStart + 6] === 0x74 &&
+            bytes[absStart + 7] === 0x2d &&
+            bytes[absStart + 8] === 0x54 &&
+            bytes[absStart + 9] === 0x79 &&
+            bytes[absStart + 10] === 0x70 &&
+            bytes[absStart + 11] === 0x65
+          ) {
+            name = 'Content-Type'
+            key = 'content-type'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        case 13:
+          if (
+            bytes[absStart] === 0x41 &&
+            bytes[absStart + 1] === 0x75 &&
+            bytes[absStart + 2] === 0x74 &&
+            bytes[absStart + 3] === 0x68 &&
+            bytes[absStart + 4] === 0x6f &&
+            bytes[absStart + 5] === 0x72 &&
+            bytes[absStart + 6] === 0x69 &&
+            bytes[absStart + 7] === 0x7a &&
+            bytes[absStart + 8] === 0x61 &&
+            bytes[absStart + 9] === 0x74 &&
+            bytes[absStart + 10] === 0x69 &&
+            bytes[absStart + 11] === 0x6f &&
+            bytes[absStart + 12] === 0x6e
+          ) {
+            name = 'Authorization'
+            key = 'authorization'
+          } else if (
+            bytes[absStart] === 0x43 &&
+            bytes[absStart + 1] === 0x61 &&
+            bytes[absStart + 2] === 0x63 &&
+            bytes[absStart + 3] === 0x68 &&
+            bytes[absStart + 4] === 0x65 &&
+            bytes[absStart + 5] === 0x2d &&
+            bytes[absStart + 6] === 0x43 &&
+            bytes[absStart + 7] === 0x6f &&
+            bytes[absStart + 8] === 0x6e &&
+            bytes[absStart + 9] === 0x74 &&
+            bytes[absStart + 10] === 0x72 &&
+            bytes[absStart + 11] === 0x6f &&
+            bytes[absStart + 12] === 0x6c
+          ) {
+            name = 'Cache-Control'
+            key = 'cache-control'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        case 14:
+          if (
+            bytes[absStart] === 0x43 &&
+            bytes[absStart + 1] === 0x6f &&
+            bytes[absStart + 2] === 0x6e &&
+            bytes[absStart + 3] === 0x74 &&
+            bytes[absStart + 4] === 0x65 &&
+            bytes[absStart + 5] === 0x6e &&
+            bytes[absStart + 6] === 0x74 &&
+            bytes[absStart + 7] === 0x2d &&
+            bytes[absStart + 8] === 0x4c &&
+            bytes[absStart + 9] === 0x65 &&
+            bytes[absStart + 10] === 0x6e &&
+            bytes[absStart + 11] === 0x67 &&
+            bytes[absStart + 12] === 0x74 &&
+            bytes[absStart + 13] === 0x68
+          ) {
+            name = 'Content-Length'
+            key = 'content-length'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        case 15:
+          if (
+            bytes[absStart] === 0x41 &&
+            bytes[absStart + 1] === 0x63 &&
+            bytes[absStart + 2] === 0x63 &&
+            bytes[absStart + 3] === 0x65 &&
+            bytes[absStart + 4] === 0x70 &&
+            bytes[absStart + 5] === 0x74 &&
+            bytes[absStart + 6] === 0x2d &&
+            bytes[absStart + 7] === 0x45 &&
+            bytes[absStart + 8] === 0x6e &&
+            bytes[absStart + 9] === 0x63 &&
+            bytes[absStart + 10] === 0x6f &&
+            bytes[absStart + 11] === 0x64 &&
+            bytes[absStart + 12] === 0x69 &&
+            bytes[absStart + 13] === 0x6e &&
+            bytes[absStart + 14] === 0x67
+          ) {
+            name = 'Accept-Encoding'
+            key = 'accept-encoding'
+          } else {
+            name = latin1Slice.call(bytes, absStart, colon)
+            key = name.toLowerCase()
+          }
+
+          break
+        default:
+          name = latin1Slice.call(bytes, absStart, colon)
+          key = name.toLowerCase()
       }
 
       headerCount += 1
@@ -826,7 +960,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     switch (this.state) {
       case 'untilClose':
         this.endMessage()
-        return new LastHttpContent()
+        return LastHttpContent.emptyLast
       case 'initial':
       case 'upgraded':
       case 'bad':
@@ -1124,7 +1258,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private endHeaderBlock(out: HttpObject[]): void {
     if (this.state === 'trailers') {
       this.deadline?.stop()
-      out.push(new LastHttpContent(new Uint8Array(0), this.headers))
+      out.push(
+        this.headers.size === 0
+          ? LastHttpContent.emptyLast
+          : new LastHttpContent(HttpContent.empty, this.headers),
+      )
       this.endMessage()
       return
     }
@@ -1158,7 +1296,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     } else if (mode === 'close') {
       this.state = 'untilClose'
     } else {
-      out.push(new LastHttpContent())
+      out.push(LastHttpContent.emptyLast)
       this.endMessage()
       if (this.isSwitchingProtocols(message)) this.state = 'upgraded'
     }

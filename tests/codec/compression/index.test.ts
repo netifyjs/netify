@@ -91,45 +91,110 @@ describe('CompressionCodec', (): void => {
     }
   })
 
-  test('rejects invalid flags, corrupt streams and decompression bombs', (): void => {
-    const zstd = new Harness(
-      new CompressionCodec({
-        /**
-         * Tight output cap
-         */
-        maxDecompressedBytes: 4096,
-        /**
-         * Tight expansion cap
-         */
-        maxCompressionRatio: 10,
-      }),
-    )
+  test('rejects invalid flags, corrupt streams and decompression bombs and closes the channel', (): void => {
+    const makeZstd = (): Harness =>
+      new Harness(
+        new CompressionCodec({
+          /**
+           * Tight output cap
+           */
+          maxDecompressedBytes: 4096,
+          /**
+           * Tight expansion cap
+           */
+          maxCompressionRatio: 10,
+        }),
+      )
 
-    zstd.channel.receive(ByteBuf.wrap(Uint8Array.of(0x02, 0x01)), 2)
-    zstd.channel.receive(ByteBuf.wrap(Uint8Array.of(0x01, 0xff, 0x00)), 3)
+    const badFlag = makeZstd()
+    badFlag.channel.receive(ByteBuf.wrap(Uint8Array.of(0x02, 0x01)), 2)
+    expect<boolean>(badFlag.transport.ended).toBe(true)
+    expect<boolean>(badFlag.recorder.errors[0] instanceof DecoderError).toBe(
+      true,
+    )
+    expect<string[]>(badFlag.errors()).toEqual(['Compression flag is invalid'])
+
+    const corrupt = makeZstd()
+    corrupt.channel.receive(ByteBuf.wrap(Uint8Array.of(0x01, 0xff, 0x00)), 3)
+    expect<boolean>(corrupt.transport.ended).toBe(true)
+    expect<string[]>(corrupt.errors()).toEqual(['Compressed frame is invalid'])
 
     const ratioBomb = Bun.zstdCompressSync(new Uint8Array(2048))
     const ratioFrame = new Uint8Array(ratioBomb.length + 1)
     ratioFrame[0] = CompressionCodec.compressedFlag
     ratioFrame.set(ratioBomb, 1)
-    zstd.channel.receive(ByteBuf.wrap(ratioFrame), ratioFrame.length)
+    const ratioHarness = makeZstd()
+    ratioHarness.channel.receive(ByteBuf.wrap(ratioFrame), ratioFrame.length)
+    expect<boolean>(ratioHarness.transport.ended).toBe(true)
+    expect<string[]>(ratioHarness.errors()).toEqual([
+      'Compression ratio is too high',
+    ])
 
     const sizeBomb = Bun.zstdCompressSync(new Uint8Array(8192))
     const sizeFrame = new Uint8Array(sizeBomb.length + 1)
     sizeFrame[0] = CompressionCodec.compressedFlag
     sizeFrame.set(sizeBomb, 1)
-    zstd.channel.receive(ByteBuf.wrap(sizeFrame), sizeFrame.length)
-
-    expect<boolean>(
-      zstd.recorder.errors.every(
-        (error: unknown): boolean => error instanceof DecoderError,
-      ),
-    ).toBe(true)
-    expect<string[]>(zstd.errors()).toEqual([
-      'Compression flag is invalid',
-      'Compressed frame is invalid',
-      'Compression ratio is too high',
+    const sizeHarness = makeZstd()
+    sizeHarness.channel.receive(ByteBuf.wrap(sizeFrame), sizeFrame.length)
+    expect<boolean>(sizeHarness.transport.ended).toBe(true)
+    expect<string[]>(sizeHarness.errors()).toEqual([
       'Decompressed frame is too large',
+    ])
+
+    const noFcsZstd = Uint8Array.of(
+      CompressionCodec.compressedFlag,
+      0x28,
+      0xb5,
+      0x2f,
+      0xfd,
+      0x00,
+      0x00,
+      0x09,
+      0x00,
+      0x00,
+      0x41,
+    )
+    const noFcsHarness = makeZstd()
+    noFcsHarness.channel.receive(ByteBuf.wrap(noFcsZstd), noFcsZstd.length)
+    expect<boolean>(noFcsHarness.transport.ended).toBe(true)
+    expect<string[]>(noFcsHarness.errors()).toEqual([
+      'Compressed frame is invalid',
+    ])
+
+    const skippableZstd = Uint8Array.of(
+      CompressionCodec.compressedFlag,
+      0x50,
+      0x2a,
+      0x4d,
+      0x18,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+    )
+    const skippableHarness = makeZstd()
+    skippableHarness.channel.receive(
+      ByteBuf.wrap(skippableZstd),
+      skippableZstd.length,
+    )
+    expect<boolean>(skippableHarness.transport.ended).toBe(true)
+    expect<string[]>(skippableHarness.errors()).toEqual([
+      'Compressed frame is invalid',
+    ])
+
+    const single = Bun.zstdCompressSync(new Uint8Array(64).fill(65))
+    const concatenated = new Uint8Array(1 + single.length * 2)
+    concatenated[0] = CompressionCodec.compressedFlag
+    concatenated.set(single, 1)
+    concatenated.set(single, 1 + single.length)
+    const concatHarness = makeZstd()
+    concatHarness.channel.receive(
+      ByteBuf.wrap(concatenated),
+      concatenated.length,
+    )
+    expect<boolean>(concatHarness.transport.ended).toBe(true)
+    expect<string[]>(concatHarness.errors()).toEqual([
+      'Compressed frame is invalid',
     ])
 
     const gzip = new Harness(
@@ -150,6 +215,33 @@ describe('CompressionCodec', (): void => {
     gzipFrame.set(gzipBomb, 1)
     gzip.channel.receive(ByteBuf.wrap(gzipFrame), gzipFrame.length)
 
+    expect<boolean>(gzip.transport.ended).toBe(true)
     expect<string[]>(gzip.errors()).toEqual(['Compression ratio is too high'])
+
+    const gzipSize = new Harness(
+      new CompressionCodec({
+        /**
+         * Gzip algorithm
+         */
+        algorithm: 'gzip',
+        /**
+         * Tight size cap below ratio limit
+         */
+        maxDecompressedBytes: 512,
+        /**
+         * High ratio cap so size cap triggers first
+         */
+        maxCompressionRatio: 1000,
+      }),
+    )
+    const bigGzip = Bun.gzipSync(new Uint8Array(128 * 1024))
+    const bigGzipFrame = new Uint8Array(bigGzip.length + 1)
+    bigGzipFrame[0] = CompressionCodec.compressedFlag
+    bigGzipFrame.set(bigGzip, 1)
+    gzipSize.channel.receive(ByteBuf.wrap(bigGzipFrame), bigGzipFrame.length)
+    expect<boolean>(gzipSize.transport.ended).toBe(true)
+    expect<string[]>(gzipSize.errors()).toEqual([
+      'Decompressed frame is too large',
+    ])
   })
 })

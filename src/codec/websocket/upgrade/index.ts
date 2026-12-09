@@ -1,6 +1,7 @@
 import type { Pipeline } from '../../../channel/pipeline/index.ts'
 import { HttpObjectAggregator } from '../../http/aggregator/index.ts'
 import { HttpClientCodec } from '../../http/client/index.ts'
+import { HttpCompressionHandler } from '../../http/compression/index.ts'
 import { HttpObjectDecoder } from '../../http/decoder/object/index.ts'
 import { HttpObjectEncoder } from '../../http/encoder/object/index.ts'
 import { HttpServerCodec } from '../../http/server/index.ts'
@@ -62,7 +63,8 @@ export class WebSocketUpgrade {
   private static isDisposable(handler: ChannelHandler | null): boolean {
     return (
       handler instanceof HttpObjectAggregator ||
-      handler instanceof HttpObjectEncoder
+      handler instanceof HttpObjectEncoder ||
+      handler instanceof HttpCompressionHandler
     )
   }
 

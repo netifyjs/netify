@@ -101,6 +101,16 @@ export class SharedRingBuffer {
   private readonly mask: number
 
   /**
+   * Producer write offset cached privately
+   */
+  private localWritePos: number
+
+  /**
+   * Consumer read offset cached privately
+   */
+  private localReadPos: number
+
+  /**
    * Builds views over an already validated shared buffer
    * @param buffer backing shared memory
    * @param capacity data region size in bytes
@@ -121,6 +131,8 @@ export class SharedRingBuffer {
       capacity >>> 2,
     )
     this.mask = capacity - 1
+    this.localWritePos = Atomics.load(header, SharedRingBuffer.writeSlot)
+    this.localReadPos = Atomics.load(header, SharedRingBuffer.readSlot)
   }
 
   /**
@@ -227,14 +239,16 @@ export class SharedRingBuffer {
 
     const aligned = (length + 3) & ~3
     const recordSize = 4 + aligned
-    const writePos = Atomics.load(this.header, SharedRingBuffer.writeSlot)
+    const writePos = this.localWritePos
     const readPos = Atomics.load(this.header, SharedRingBuffer.readSlot)
+    this.checkOffset(readPos)
 
     if (writePos >= readPos) {
       const tailSpace = this.capacity - writePos
       if (recordSize < tailSpace || (recordSize === tailSpace && readPos > 0)) {
         this.writeRecord(writePos, bytes, length)
         const nextWrite = (writePos + recordSize) & this.mask
+        this.localWritePos = nextWrite
         Atomics.store(this.header, SharedRingBuffer.writeSlot, nextWrite)
         return true
       }
@@ -242,6 +256,7 @@ export class SharedRingBuffer {
       if (recordSize < readPos) {
         this.writeRecord(0, bytes, length)
         this.words[writePos >>> 2] = SharedRingBuffer.wrapSentinel
+        this.localWritePos = recordSize
         Atomics.store(this.header, SharedRingBuffer.writeSlot, recordSize)
         return true
       }
@@ -251,11 +266,9 @@ export class SharedRingBuffer {
 
     if (recordSize < readPos - writePos) {
       this.writeRecord(writePos, bytes, length)
-      Atomics.store(
-        this.header,
-        SharedRingBuffer.writeSlot,
-        writePos + recordSize,
-      )
+      const nextWrite = writePos + recordSize
+      this.localWritePos = nextWrite
+      Atomics.store(this.header, SharedRingBuffer.writeSlot, nextWrite)
       return true
     }
 
@@ -266,30 +279,39 @@ export class SharedRingBuffer {
    * Reads the next frame into a fresh array, or null
    */
   public read(): Uint8Array | null {
-    let readPos = Atomics.load(this.header, SharedRingBuffer.readSlot)
+    let readPos = this.localReadPos
     const writePos = Atomics.load(this.header, SharedRingBuffer.writeSlot)
+    this.checkOffset(writePos)
     if (readPos === writePos) return null
 
     let length = this.words[readPos >>> 2] ?? 0
     if (length === SharedRingBuffer.wrapSentinel) {
+      if (readPos < writePos) throw new RangeError('Frame is corrupted')
+
       readPos = 0
+      this.localReadPos = 0
       Atomics.store(this.header, SharedRingBuffer.readSlot, 0)
       if (readPos === writePos) return null
+
       length = this.words[0] ?? 0
       if (length === SharedRingBuffer.wrapSentinel) {
         throw new RangeError('Frame is corrupted')
       }
     }
 
+    if (length > this.capacity - 8) throw new RangeError('Frame is corrupted')
+
     const aligned = (length + 3) & ~3
     const recordSize = 4 + aligned
-    if (length > this.capacity - 8 || readPos + recordSize > this.capacity) {
+    const bound = readPos < writePos ? writePos : this.capacity
+    if (readPos + recordSize > bound) {
       throw new RangeError('Frame is corrupted')
     }
 
     const start = readPos + 4
     const result = this.data.slice(start, start + length)
     const nextRead = (readPos + recordSize) & this.mask
+    this.localReadPos = nextRead
     Atomics.store(this.header, SharedRingBuffer.readSlot, nextRead)
     return result
   }
@@ -299,24 +321,32 @@ export class SharedRingBuffer {
    * @param target destination array for the frame bytes
    */
   public readInto(target: Uint8Array): number {
-    let readPos = Atomics.load(this.header, SharedRingBuffer.readSlot)
+    let readPos = this.localReadPos
     const writePos = Atomics.load(this.header, SharedRingBuffer.writeSlot)
+    this.checkOffset(writePos)
     if (readPos === writePos) return -1
 
     let length = this.words[readPos >>> 2] ?? 0
     if (length === SharedRingBuffer.wrapSentinel) {
+      if (readPos < writePos) throw new RangeError('Frame is corrupted')
+
       readPos = 0
+      this.localReadPos = 0
       Atomics.store(this.header, SharedRingBuffer.readSlot, 0)
       if (readPos === writePos) return -1
+
       length = this.words[0] ?? 0
       if (length === SharedRingBuffer.wrapSentinel) {
         throw new RangeError('Frame is corrupted')
       }
     }
 
+    if (length > this.capacity - 8) throw new RangeError('Frame is corrupted')
+
     const aligned = (length + 3) & ~3
     const recordSize = 4 + aligned
-    if (length > this.capacity - 8 || readPos + recordSize > this.capacity) {
+    const bound = readPos < writePos ? writePos : this.capacity
+    if (readPos + recordSize > bound) {
       throw new RangeError('Frame is corrupted')
     }
 
@@ -326,6 +356,7 @@ export class SharedRingBuffer {
     if (length > 0) ByteBuf.copyBytes(this.data, start, target, 0, length)
 
     const nextRead = (readPos + recordSize) & this.mask
+    this.localReadPos = nextRead
     Atomics.store(this.header, SharedRingBuffer.readSlot, nextRead)
     return length
   }
@@ -343,11 +374,21 @@ export class SharedRingBuffer {
    * @param timeout milliseconds to wait before returning
    */
   public wait(timeout?: number): 'ok' | 'not-equal' | 'timed-out' {
-    const readPos = Atomics.load(this.header, SharedRingBuffer.readSlot)
+    const readPos = this.localReadPos
 
     return timeout === undefined
       ? Atomics.wait(this.header, SharedRingBuffer.writeSlot, readPos)
       : Atomics.wait(this.header, SharedRingBuffer.writeSlot, readPos, timeout)
+  }
+
+  /**
+   * Throws if a peer-supplied header offset is misaligned or out of bounds
+   * @param position offset loaded from shared memory
+   */
+  private checkOffset(position: number): void {
+    if (position < 0 || position >= this.capacity || (position & 3) !== 0) {
+      throw new RangeError('Ring header is corrupted')
+    }
   }
 
   /**

@@ -2,6 +2,7 @@ export { WebSocketBootstrap, WebSocketServer } from './bootstrap/index.ts'
 export type {
   WebSocketBindOptions,
   WebSocketBootstrapOptions,
+  WebSocketReloadOptions,
 } from './bootstrap/index.ts'
 export { WebSocketChannel } from './channel/index.ts'
 export { UpgradeGate } from './gate/index.ts'

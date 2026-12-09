@@ -452,5 +452,33 @@ describe('ReliablePeer', (): void => {
       Receipt.refused,
       Receipt.refused,
     ])
+
+    const keys = PacketCipher.generateKeyPair()
+    const salt = new Uint8Array(8)
+    const authSender = peerOf({ pacing: false })
+    const authReceiver = peerOf({ maxPacketsPerSecond: 2 })
+    authSender.cipher = PacketCipher.derive(keys, keys.publicKey, salt, true)
+    authReceiver.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    const sealed: Uint8Array[] = []
+    authSender.send(0, 'legit-1')
+    authSender.pack(1000, sealed, false)
+    authSender.send(0, 'legit-2')
+    authSender.pack(1000, sealed, false)
+
+    const spoofed = (sealed[0] ?? new Uint8Array(0)).slice()
+    spoofed[spoofed.length - 1] =
+      ((spoofed[spoofed.length - 1] ?? 0) ^ 0xff) & 0xff
+    for (let index = 0; index < 10; index++) {
+      expect<number>(authReceiver.receive(spoofed, 1000, [])).toBe(
+        Receipt.malformed,
+      )
+    }
+
+    expect<number>(
+      authReceiver.receive(sealed[0] ?? new Uint8Array(0), 1000, []),
+    ).toBe(Receipt.taken)
+    expect<number>(
+      authReceiver.receive(sealed[1] ?? new Uint8Array(0), 1000, []),
+    ).toBe(Receipt.taken)
   })
 })

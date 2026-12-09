@@ -1,3 +1,5 @@
+import type { TLSOptions } from 'bun'
+
 import type { Channel } from '../../channel/index.ts'
 import { ShutdownEvent } from '../../channel/shutdown/index.ts'
 
@@ -39,6 +41,16 @@ export type DrainOptions = {
 }
 
 /**
+ * Extra hooks for ServerChannel
+ */
+export type ServerChannelOptions = {
+  /**
+   * Swaps TLS settings for future connections
+   */
+  readonly reloadTls?: (tls: TLSOptions) => void | Promise<void>
+}
+
+/**
  * A listening server and the connections it accepted
  * @class
  */
@@ -57,6 +69,12 @@ export class ServerChannel {
    * Stops accepting
    */
   private readonly stop: () => void
+
+  /**
+   * Swaps TLS settings for future connections, or null
+   */
+  private readonly tlsReloader:
+    ((tls: TLSOptions) => void | Promise<void>) | null
 
   /**
    * Where it listens
@@ -79,21 +97,36 @@ export class ServerChannel {
   private stopped: boolean
 
   /**
+   * Resolves an active drain timer early on close, or null
+   */
+  private drainCancel: (() => void) | null
+
+  /**
+   * In-flight TLS reload gate used to serialise concurrent reloads, or null
+   */
+  private reloading: Promise<void> | null
+
+  /**
    * @param address where it listens
    * @param children connections still open, kept up to date by the bootstrap
    * @param stop stops accepting
+   * @param options optional hooks such as TLS reload
    */
   public constructor(
     address: ServerAddress,
     children: ReadonlySet<Channel>,
     stop: () => void,
+    options: ServerChannelOptions = {},
   ) {
     this.bound = address
     this.children = children
     this.stop = stop
+    this.tlsReloader = options.reloadTls ?? null
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
     this.stopped = false
+    this.drainCancel = null
+    this.reloading = null
   }
 
   /**
@@ -155,51 +188,54 @@ export class ServerChannel {
     if (this.stopped) return this.closed
 
     this.stopped = true
-    this.stop()
+    try {
+      this.stopAccepting()
 
-    const channels = [...this.children]
-    const event = new ShutdownEvent(Date.now() + timeout)
-    for (const channel of channels) {
-      channel.pipeline.fireUserEventTriggered(event)
-    }
-
-    const signal = options.signal
-    if (channels.length > 0 && signal?.aborted !== true) {
-      const expiry = Promise.withResolvers<undefined>()
-      const timer = setTimeout((): void => {
-        expiry.resolve(undefined)
-      }, timeout)
-      timer.unref()
-
-      const onAbort = (): void => {
-        expiry.resolve(undefined)
-      }
-      if (signal !== undefined) {
-        signal.addEventListener('abort', onAbort, {
-          /**
-           * Fires at most once
-           */
-          once: true,
-        })
+      const channels = [...this.children]
+      const event = new ShutdownEvent(Date.now() + timeout)
+      for (const channel of channels) {
+        channel.pipeline.fireUserEventTriggered(event)
       }
 
-      try {
-        await Promise.race([
-          Promise.all(
-            channels.map((channel: Channel): Promise<void> => channel.closed),
-          ),
-          expiry.promise,
-        ])
-      } finally {
-        clearTimeout(timer)
+      const signal = options.signal
+      if (channels.length > 0 && signal?.aborted !== true) {
+        const expiry = Promise.withResolvers<undefined>()
+        const cancel = (): void => {
+          expiry.resolve(undefined)
+        }
+        this.drainCancel = cancel
+        const timer = setTimeout(cancel, timeout)
+        timer.unref()
+
         if (signal !== undefined) {
-          signal.removeEventListener('abort', onAbort)
+          signal.addEventListener('abort', cancel, {
+            /**
+             * Fires at most once
+             */
+            once: true,
+          })
+        }
+
+        try {
+          await Promise.race([
+            Promise.all(
+              channels.map((channel: Channel): Promise<void> => channel.closed),
+            ),
+            expiry.promise,
+          ])
+        } finally {
+          if (this.drainCancel === cancel) this.drainCancel = null
+          clearTimeout(timer)
+          if (signal !== undefined) {
+            signal.removeEventListener('abort', cancel)
+          }
         }
       }
-    }
 
-    await this.closeChildren()
-    this.closing.resolve(undefined)
+      await this.closeChildren()
+    } finally {
+      this.closing.resolve(undefined)
+    }
   }
 
   /**
@@ -216,15 +252,78 @@ export class ServerChannel {
   }
 
   /**
+   * Whether the server has already stopped accepting
+   */
+  private hasStopped(): boolean {
+    return this.stopped
+  }
+
+  /**
+   * Swaps TLS certificates for new connections while open channels stay alive
+   * @param tls replacement certificates and TLS settings
+   */
+  public async reloadTls(tls: TLSOptions): Promise<void> {
+    if (this.hasStopped()) throw new Error('Server is closed')
+    if (!this.canReloadTls()) throw new Error('TLS is not enabled')
+
+    const previous = this.reloading
+    const gate = Promise.withResolvers<undefined>()
+    this.reloading = gate.promise
+    try {
+      if (previous !== null) await previous
+      if (this.hasStopped()) throw new Error('Server is closed')
+
+      await this.performReloadTls(tls)
+      if (this.hasStopped()) {
+        this.stopAccepting()
+        throw new Error('Server is closed')
+      }
+    } finally {
+      if (this.reloading === gate.promise) this.reloading = null
+      gate.resolve(undefined)
+    }
+  }
+
+  /**
    * Stops accepting and closes every connection
    */
   public async close(): Promise<void> {
-    if (this.stopped) return this.closed
+    if (this.stopped) {
+      const cancel = this.drainCancel
+      this.drainCancel = null
+      cancel?.()
+      return this.closed
+    }
 
     this.stopped = true
+    try {
+      this.stopAccepting()
+      await this.closeChildren()
+    } finally {
+      this.closing.resolve(undefined)
+    }
+  }
+
+  /**
+   * Whether TLS reload is configured on this server
+   */
+  protected canReloadTls(): boolean {
+    return this.tlsReloader !== null
+  }
+
+  /**
+   * Executes the configured TLS reload hook
+   * @param tls replacement certificates and TLS settings
+   */
+  protected performReloadTls(tls: TLSOptions): void | Promise<void> {
+    return this.tlsReloader?.(tls)
+  }
+
+  /**
+   * Stops accepting new connections on the underlying listener
+   */
+  protected stopAccepting(): void {
     this.stop()
-    await this.closeChildren()
-    this.closing.resolve(undefined)
   }
 
   /**

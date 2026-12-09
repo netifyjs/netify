@@ -1,4 +1,4 @@
-import { ByteBuf } from '../buffer/index.ts'
+import { ByteBuf, ByteBufPool } from '../buffer/index.ts'
 import { AttributeMap } from './attribute/index.ts'
 import {
   type Outbound,
@@ -162,6 +162,11 @@ export class Channel {
   private static readonly idle: () => void = (): void => undefined
 
   /**
+   * Discard pool used by reusable inbound byte wrappers
+   */
+  private static readonly inboundPool: ByteBufPool = new ByteBufPool(0)
+
+  /**
    * Unique within the process, handy in logs
    */
   public readonly id: number
@@ -282,6 +287,11 @@ export class Channel {
   private choked: boolean
 
   /**
+   * Reused wrapper for raw inbound socket bytes, or null
+   */
+  private inbound: ByteBuf | null
+
+  /**
    * @param transport socket underneath
    * @param options limits, logger and outbound side
    */
@@ -310,6 +320,7 @@ export class Channel {
     this.finished = false
     this.reported = true
     this.choked = false
+    this.inbound = null
     this.limits = {
       highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
       lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
@@ -366,6 +377,13 @@ export class Channel {
    */
   protected get isReading(): boolean {
     return this.reading
+  }
+
+  /**
+   * Active outbound implementation, including any decorator
+   */
+  protected get outboundSink(): Outbound {
+    return this.outbound
   }
 
   /**
@@ -620,7 +638,21 @@ export class Channel {
    * @param bytes what arrived
    */
   public receiveBytes(bytes: Uint8Array): void {
-    this.receive(ByteBuf.wrap(bytes), bytes.length)
+    if (this.finished) return
+
+    if (this.pauses > 0 || this.reading) {
+      this.receive(ByteBuf.wrap(bytes), bytes.length)
+      return
+    }
+
+    const buffer = this.inbound ?? ByteBuf.forPool(Channel.inboundPool)
+    this.inbound = null
+    ByteBuf.wrapInto(bytes, buffer, ByteBuf.defaultMaxCapacity)
+
+    this.receive(buffer, bytes.length)
+    if (buffer.pooled && buffer.release() && !ByteBuf.debugFrames) {
+      this.inbound = buffer
+    }
   }
 
   /**

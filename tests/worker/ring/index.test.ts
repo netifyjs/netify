@@ -154,4 +154,45 @@ describe('SharedRingBuffer', (): void => {
     expect<RingReport>(report).toEqual({ received: count, valid: true })
     expect<number>(ring.readableBytes).toBe(0)
   }, 15000)
+
+  test('rejects corrupted peer offsets and inflated record lengths', (): void => {
+    const ring = SharedRingBuffer.create({ capacity: 64 })
+    const peer = SharedRingBuffer.from(ring.buffer)
+    const header = new Int32Array(ring.buffer, 0, 48)
+    const words = new Uint32Array(ring.buffer, 192, 16)
+
+    Atomics.store(header, 16, 3)
+    expect<() => Uint8Array | null>((): Uint8Array | null =>
+      peer.read(),
+    ).toThrow('Ring header is corrupted')
+    expect<() => number>((): number =>
+      peer.readInto(new Uint8Array(16)),
+    ).toThrow('Ring header is corrupted')
+
+    Atomics.store(header, 16, 64)
+    expect<() => Uint8Array | null>((): Uint8Array | null =>
+      peer.read(),
+    ).toThrow('Ring header is corrupted')
+
+    Atomics.store(header, 16, 0)
+    Atomics.store(header, 32, -4)
+    expect<() => boolean>((): boolean =>
+      ring.write(Uint8Array.of(1, 2)),
+    ).toThrow('Ring header is corrupted')
+
+    Atomics.store(header, 32, 0)
+    expect<boolean>(ring.write(Uint8Array.of(1, 2, 3, 4))).toBe(true)
+    words[0] = 20
+    expect<() => Uint8Array | null>((): Uint8Array | null =>
+      peer.read(),
+    ).toThrow('Frame is corrupted')
+    expect<() => number>((): number =>
+      peer.readInto(new Uint8Array(64)),
+    ).toThrow('Frame is corrupted')
+
+    words[0] = 0xffffffff
+    expect<() => Uint8Array | null>((): Uint8Array | null =>
+      peer.read(),
+    ).toThrow('Frame is corrupted')
+  })
 })

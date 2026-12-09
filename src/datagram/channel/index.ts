@@ -148,6 +148,23 @@ export class DatagramChannel extends Channel {
   }
 
   /**
+   * Queues raw packet bytes directly on the outbound queue if undecorated
+   * @param bytes payload bytes
+   * @param recipient destination address
+   */
+  public queueRaw(bytes: Uint8Array, recipient: PacketAddress): boolean {
+    if (this.outboundSink !== this.sender) return false
+
+    try {
+      this.sender.sendRaw(bytes, recipient)
+    } catch (error) {
+      this.pipeline.fireExceptionCaught(error)
+    }
+
+    return true
+  }
+
+  /**
    * Fans one payload out in a single syscall, bypassing the pipeline
    * @param content already encoded, nothing will touch it
    * @param recipients everyone who should get a copy

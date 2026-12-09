@@ -99,6 +99,16 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
   private readonly fast: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7
 
   /**
+   * Single reusable pooled frame wrapper for direct delivery, or null
+   */
+  private spare: ByteBuf | null
+
+  /**
+   * Tiny staging bytes for reading a length field split across two chunks
+   */
+  private readonly splitScratch: Uint8Array
+
+  /**
    * Sets up a decoder for length prefixed frames
    * @param options field layout and limits
    */
@@ -125,6 +135,8 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
       this.lengthFieldLength,
       this.endian,
     )
+    this.spare = null
+    this.splitScratch = new Uint8Array(4)
   }
 
   /**
@@ -196,10 +208,89 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
       return
     }
 
+    if (this.isPooled && !this.joinFrames && this.isOutermost) {
+      const start = input.readerIndex
+      const progressed = this.scanDirect(
+        context,
+        input,
+        start,
+        start + input.readableBytes,
+      )
+      if (!progressed && !this.isRemoved) this.decodeOne(input, out)
+      return
+    }
+
     const start = input.readerIndex
     const end = this.scan(input, start, start + input.readableBytes, out)
     if (end > start) input.skipBytes(end - start)
     else this.decodeOne(input, out)
+  }
+
+  /**
+   * Delivers every whole valid frame straight through one reused ByteBuf wrapper
+   * @param context pipeline slot
+   * @param input buffered bytes
+   * @param start starting reader index
+   * @param limit writer index
+   */
+  private scanDirect(
+    context: HandlerContext,
+    input: ByteBuf,
+    start: number,
+    limit: number,
+  ): boolean {
+    const bytes = input.array
+    const base = input.arrayOffset + this.lengthFieldOffset
+    const header = this.headerLength
+    const strip = this.initialBytesToStrip
+    const channel = context.channel
+
+    let at = start
+    let frame = this.spare
+    this.spare = null
+
+    while (limit - at >= header) {
+      const frameLength =
+        this.lengthAt(bytes, base + at) + this.lengthAdjustment + header
+      const valid =
+        frameLength >= header &&
+        frameLength <= this.maxFrameLength &&
+        strip <= frameLength
+      if (!valid) {
+        if (frame !== null) this.spare = frame
+        return at > start
+      }
+
+      if (limit - at < frameLength) {
+        if (frame !== null) this.spare = frame
+        this.markExhausted()
+        return true
+      }
+
+      const next = at + frameLength
+      input.readerIndex = next
+
+      const slice = frame ?? this.createPooledFrame(frameLength - strip)
+      frame = null
+      input.sliceInto(at + strip, frameLength - strip, slice)
+      context.fireChannelRead(slice)
+      if (slice.releaseInline()) frame = slice
+
+      at = next
+      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+        if (frame !== null) this.spare = frame
+        return true
+      }
+
+      if (at < limit && channel.isReadPaused && channel.isActive) {
+        if (frame !== null) this.spare = frame
+        return true
+      }
+    }
+
+    if (frame !== null) this.spare = frame
+    this.markExhausted()
+    return true
   }
 
   /**
@@ -230,13 +321,84 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
         frameLength >= header &&
         frameLength <= this.maxFrameLength &&
         strip <= frameLength
-      if (!valid || limit - at < frameLength) break
+      if (!valid) break
+
+      if (limit - at < frameLength) {
+        this.markExhausted()
+        break
+      }
+
       if (!join) out.push(this.frameOf(input, at + strip, frameLength - strip))
       at += frameLength
     }
 
+    if (limit - at < header) this.markExhausted()
     if (join && at > start) out.push(this.frameOf(input, start, at - start))
     return at
+  }
+
+  /**
+   * Total byte length of the next frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  protected override nextFrameLength(
+    prefix: ByteBuf,
+    incoming: ByteBuf,
+  ): number {
+    if (this.fast === 0 || this.joinFrames) return -1
+
+    const prefixLength = prefix.readableBytes
+    const total = prefixLength + incoming.readableBytes
+    const header = this.headerLength
+    if (total < header) return -1
+
+    const fieldEnd = this.lengthFieldOffset + this.lengthFieldLength
+    const rawLength =
+      prefixLength >= fieldEnd
+        ? this.lengthAt(
+            prefix.array,
+            prefix.arrayOffset + prefix.readerIndex + this.lengthFieldOffset,
+          )
+        : this.splitLength(prefix, incoming)
+
+    const frameLength = rawLength + this.lengthAdjustment + header
+    if (
+      frameLength < header ||
+      frameLength > this.maxFrameLength ||
+      this.initialBytesToStrip > frameLength ||
+      total < frameLength
+    ) {
+      return -1
+    }
+
+    return frameLength
+  }
+
+  /**
+   * Reads a length field that spans the end of prefix and the start of incoming
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  private splitLength(prefix: ByteBuf, incoming: ByteBuf): number {
+    const prefixLength = prefix.readableBytes
+    const prefixBytes = prefix.array
+    const prefixStart = prefix.arrayOffset + prefix.readerIndex
+    const incomingBytes = incoming.array
+    const incomingStart = incoming.arrayOffset + incoming.readerIndex
+    const scratch = this.splitScratch
+    const width = this.lengthFieldLength
+    const offset = this.lengthFieldOffset
+
+    for (let index = 0; index < width; index++) {
+      const position = offset + index
+      scratch[index] =
+        position < prefixLength
+          ? (prefixBytes[prefixStart + position] ?? 0)
+          : (incomingBytes[incomingStart + (position - prefixLength)] ?? 0)
+    }
+
+    return this.lengthAt(scratch, 0)
   }
 
   /**

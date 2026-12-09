@@ -111,6 +111,31 @@ export type WebSocketBootstrapOptions = {
 }
 
 /**
+ * Extra hooks for WebSocketServer
+ */
+export type WebSocketReloadOptions = {
+  /**
+   * Starts a replacement Bun server with updated TLS settings
+   */
+  readonly restart?: (tls: TLSOptions) => Server<WebSocketState>
+
+  /**
+   * Active TLS settings used for rollback on failure
+   */
+  readonly tls?: TLSOptions
+
+  /**
+   * Whether several listeners can bind the port together
+   */
+  readonly reusePort?: boolean
+
+  /**
+   * Invoked as the server stops accepting new upgrades
+   */
+  readonly onStop?: () => void
+}
+
+/**
  * A running native WebSocket server
  * @class
  */
@@ -118,7 +143,7 @@ export class WebSocketServer extends ServerChannel {
   /**
    * The Bun server underneath
    */
-  private readonly server: Server<WebSocketState>
+  private server: Server<WebSocketState>
 
   /**
    * Every open channel
@@ -131,15 +156,42 @@ export class WebSocketServer extends ServerChannel {
   private readonly topics: WebSocketTopics
 
   /**
+   * Earlier servers still draining open sockets after a TLS reload
+   */
+  private readonly retired: Set<Server<WebSocketState>>
+
+  /**
+   * Starts a replacement server with new TLS settings, or null
+   */
+  private readonly restart: ((tls: TLSOptions) => Server<WebSocketState>) | null
+
+  /**
+   * Active TLS settings used for rollback on failure, or null
+   */
+  private currentTls: TLSOptions | null
+
+  /**
+   * Whether several listeners can bind the port together
+   */
+  private readonly reusePort: boolean
+
+  /**
+   * Hook called as the server stops accepting upgrades, or null
+   */
+  private readonly onStop: (() => void) | null
+
+  /**
    * Wraps the Bun server
    * @param server the Bun server
    * @param children shared with the bootstrap
    * @param topics shared with every channel
+   * @param options optional hooks such as TLS reload
    */
   public constructor(
     server: Server<WebSocketState>,
     children: ReadonlySet<WebSocketChannel>,
     topics: WebSocketTopics,
+    options: WebSocketReloadOptions = {},
   ) {
     super(
       { hostname: server.hostname ?? '', port: server.port ?? 0 },
@@ -152,6 +204,11 @@ export class WebSocketServer extends ServerChannel {
     this.server = server
     this.sockets = children
     this.topics = topics
+    this.retired = new Set<Server<WebSocketState>>()
+    this.restart = options.restart ?? null
+    this.currentTls = options.tls ?? null
+    this.reusePort = options.reusePort ?? false
+    this.onStop = options.onStop ?? null
   }
 
   /**
@@ -159,6 +216,73 @@ export class WebSocketServer extends ServerChannel {
    */
   public override get channels(): readonly WebSocketChannel[] {
     return [...this.sockets]
+  }
+
+  /**
+   * Whether TLS reload is configured on this WebSocket server
+   */
+  protected override canReloadTls(): boolean {
+    return this.restart !== null
+  }
+
+  /**
+   * Swaps TLS certificates for new connections while open sockets stay alive
+   * @param tls replacement certificates and TLS settings
+   */
+  protected override performReloadTls(tls: TLSOptions): void {
+    const restart = this.restart
+    if (restart === null) throw new Error('TLS is not enabled')
+
+    if (this.reusePort) {
+      let next: Server<WebSocketState>
+      try {
+        next = restart(tls)
+      } catch (cause) {
+        throw new Error('TLS reload failed', { cause })
+      }
+
+      if (!this.isOpen) {
+        void next.stop(false)
+        throw new Error('Server is closed')
+      }
+
+      const previous = this.server
+      this.server = next
+      this.currentTls = tls
+      this.retire(previous)
+      return
+    }
+
+    const previous = this.server
+    const previousTls = this.currentTls
+    this.retire(previous)
+
+    try {
+      const next = restart(tls)
+      if (!this.isOpen) {
+        void next.stop(false)
+        throw new Error('Server is closed')
+      }
+
+      this.server = next
+      this.currentTls = tls
+    } catch (cause) {
+      if (cause instanceof Error && cause.message === 'Server is closed') {
+        throw cause
+      }
+
+      if (this.isOpen && previousTls !== null) {
+        try {
+          this.server = restart(previousTls)
+        } catch (rollbackCause) {
+          throw new Error('TLS reload rollback failed', {
+            cause: rollbackCause,
+          })
+        }
+      }
+
+      throw new Error('TLS reload failed', { cause })
+    }
   }
 
   /**
@@ -173,7 +297,12 @@ export class WebSocketServer extends ServerChannel {
     const message =
       content instanceof ByteBuf ? content.toUint8Array() : content
 
-    return this.topics.publish(this.server, topic, message, null)
+    let sent = this.topics.publish(this.server, topic, message, null)
+    for (const stale of this.retired) {
+      sent += this.topics.publishExtra(stale, topic, message)
+    }
+
+    return sent
   }
 
   /**
@@ -181,7 +310,34 @@ export class WebSocketServer extends ServerChannel {
    * @param topic the topic
    */
   public subscriberCount(topic: string): number {
-    return this.server.subscriberCount(topic) + this.topics.count(topic)
+    let count = this.server.subscriberCount(topic) + this.topics.count(topic)
+    for (const stale of this.retired) {
+      count += stale.subscriberCount(topic)
+    }
+
+    return count
+  }
+
+  /**
+   * Stops accepting new connections on the active and retired servers
+   */
+  protected override stopAccepting(): void {
+    this.onStop?.()
+    void this.server.stop(false)
+    for (const stale of this.retired) {
+      void stale.stop(false)
+    }
+  }
+
+  /**
+   * Stops accepting on an earlier server and forgets it once its sockets drain
+   * @param previous server replaced by a reload
+   */
+  private retire(previous: Server<WebSocketState>): void {
+    this.retired.add(previous)
+    void previous.stop(false).finally((): void => {
+      this.retired.delete(previous)
+    })
   }
 }
 
@@ -267,41 +423,6 @@ export class WebSocketBootstrap {
     }
 
     const settings = this.serverSettings
-    const ceiling =
-      settings.backpressureLimit ?? WebSocketBootstrap.defaultBackpressureLimit
-    const children = new Set<WebSocketChannel>()
-    const topics = new WebSocketTopics(
-      Math.min(
-        settings.parkLimit ?? WebSocketBootstrap.defaultParkLimit,
-        ceiling,
-      ),
-      WebSocketOutbound.settle,
-      ceiling,
-    )
-    let server: Server<WebSocketState>
-    try {
-      server = this.serve(address, initializer, children, topics)
-    } catch (cause) {
-      return Promise.reject(new Error('Bind failed', { cause }))
-    }
-
-    return Promise.resolve(new WebSocketServer(server, children, topics))
-  }
-
-  /**
-   * Calls Bun.serve with the upgrade and socket callbacks wired to channels
-   * @param address host and port
-   * @param initializer builds each pipeline
-   * @param children open channels
-   * @param topics shared with every channel
-   */
-  private serve(
-    address: WebSocketBindOptions,
-    initializer: ChannelSetup<WebSocketChannel>,
-    children: Set<WebSocketChannel>,
-    topics: WebSocketTopics,
-  ): Server<WebSocketState> {
-    const settings = this.serverSettings
     const childSettings = this.childSettings
     const logger = childSettings.logger ?? new ConsoleLogger()
     const gate = new UpgradeGate({
@@ -327,6 +448,99 @@ export class WebSocketBootstrap {
        */
       logger,
     })
+    const ceiling =
+      settings.backpressureLimit ?? WebSocketBootstrap.defaultBackpressureLimit
+    const children = new Set<WebSocketChannel>()
+    const topics = new WebSocketTopics(
+      Math.min(
+        settings.parkLimit ?? WebSocketBootstrap.defaultParkLimit,
+        ceiling,
+      ),
+      WebSocketOutbound.settle,
+      ceiling,
+    )
+    let server: Server<WebSocketState>
+    try {
+      server = this.serve(
+        address,
+        initializer,
+        children,
+        topics,
+        gate,
+        settings,
+        settings.tls,
+      )
+    } catch (cause) {
+      return Promise.reject(new Error('Bind failed', { cause }))
+    }
+
+    const onStop = (): void => {
+      gate.stop()
+    }
+    if (settings.tls === undefined) {
+      return Promise.resolve(
+        new WebSocketServer(server, children, topics, {
+          /**
+           * Stops pending upgrades as the server shuts down
+           */
+          onStop,
+        }),
+      )
+    }
+
+    const bound: WebSocketBindOptions = {
+      /**
+       * Resolved interface
+       */
+      hostname: server.hostname ?? address.hostname ?? '0.0.0.0',
+      /**
+       * Resolved port
+       */
+      port: server.port ?? address.port,
+    }
+    return Promise.resolve(
+      new WebSocketServer(server, children, topics, {
+        /**
+         * Starts a replacement server on the bound address
+         * @param tls replacement certificates
+         */
+        restart: (tls: TLSOptions): Server<WebSocketState> =>
+          this.serve(bound, initializer, children, topics, gate, settings, tls),
+        /**
+         * Active TLS settings for rollback
+         */
+        tls: settings.tls,
+        /**
+         * Whether simultaneous binds are allowed
+         */
+        reusePort: settings.reusePort ?? false,
+        /**
+         * Stops pending upgrades as the server shuts down
+         */
+        onStop,
+      }),
+    )
+  }
+
+  /**
+   * Calls Bun.serve with the upgrade and socket callbacks wired to channels
+   * @param address host and port
+   * @param initializer builds each pipeline
+   * @param children open channels
+   * @param topics shared with every channel
+   * @param gate shared upgrade gate across reloads
+   * @param settings captured server settings
+   * @param tls certificates for wss, or undefined
+   */
+  private serve(
+    address: WebSocketBindOptions,
+    initializer: ChannelSetup<WebSocketChannel>,
+    children: Set<WebSocketChannel>,
+    topics: WebSocketTopics,
+    gate: UpgradeGate,
+    settings: WebSocketBootstrapOptions,
+    tls: TLSOptions | undefined,
+  ): Server<WebSocketState> {
     const controlFrames = settings.controlFrames ?? false
     const pooled = settings.pooled ?? true
 
@@ -343,7 +557,7 @@ export class WebSocketBootstrap {
        * Off unless asked for
        */
       reusePort: settings.reusePort ?? false,
-      ...(settings.tls === undefined ? {} : { tls: settings.tls }),
+      ...(tls === undefined ? {} : { tls }),
       /**
        * Upgrades requests for the path and turns away the rest
        * @param request the HTTP request

@@ -300,6 +300,16 @@ const delayRise = 1.5
 const calmSpan = 10_000
 
 /**
+ * Number of integers recorded per scanned message inside a data packet
+ */
+const scanStride = 6
+
+/**
+ * Reusable flat storage for parsed message descriptors during receive
+ */
+let scanRecords = new Int32Array(64 * scanStride)
+
+/**
  * Turns strings into bytes
  */
 const encoder = new TextEncoder()
@@ -1023,10 +1033,6 @@ export class ReliablePeer {
     now: number,
     out: ReliableMessage[],
   ): ReceiptKind {
-    if (this.maxPacketsPerSecond > 0 && !this.allowInbound(now)) {
-      return Receipt.refused
-    }
-
     const cipher = this.cipher
     const replays = cipher === null ? 0 : cipher.replays
     const body = cipher === null ? bytes : cipher.open(bytes)
@@ -1034,11 +1040,16 @@ export class ReliablePeer {
       return cipher?.replays === replays ? Receipt.malformed : Receipt.replayed
     }
 
+    if (this.maxPacketsPerSecond > 0 && !this.allowInbound(now)) {
+      return Receipt.refused
+    }
+
     const sequence = ((bytes[5] ?? 0) << 8) | (bytes[6] ?? 0)
     if (this.stale(sequence)) return Receipt.stale
 
     const start = cipher === null ? dataHeaderSize : 0
-    if (!this.scan(body, start)) return Receipt.malformed
+    const messageCount = this.scan(body, start)
+    if (messageCount < 0) return Receipt.malformed
 
     this.lastReceivedAt = now
     if (((bytes[0] ?? 0) & ackFlag) !== 0) {
@@ -1052,7 +1063,7 @@ export class ReliablePeer {
     }
 
     this.reading = out
-    const receipt = this.read(body, start)
+    const receipt = this.readScanned(body, messageCount)
     if (receipt !== Receipt.taken) return receipt
 
     this.track(sequence)
@@ -1735,85 +1746,40 @@ export class ReliablePeer {
   }
 
   /**
-   * Checks every message header and length in a packet before mutating state
+   * Checks every message header and records offsets before mutating state, returning count or -1
    * @param bytes the packet or its opened body
    * @param start where the first message begins
    */
-  private scan(bytes: Uint8Array, start: number): boolean {
+  private scan(bytes: Uint8Array, start: number): number {
     const end = bytes.length
     let offset = start
-
-    while (offset < end) {
-      const head = bytes[offset] ?? 0
-      const lane = this.lanes[head & 0x7f]
-      if (lane === undefined || offset + 4 > end) return false
-
-      offset += 3
-      if ((head & fragmentFlag) !== 0) {
-        if (offset + 2 > end) return false
-
-        const index = bytes[offset] ?? 0
-        const count = bytes[offset + 1] ?? 0
-        offset += 2
-        if (!lane.reliable || count < 2 || index >= count) return false
-        if (count > this.maxFragments) return false
-      }
-
-      let length = 0
-      let shift = 0
-      let byte = 0x80
-      while ((byte & 0x80) !== 0) {
-        if (offset >= end || shift > 14) return false
-        byte = bytes[offset] ?? 0
-        offset += 1
-        length |= (byte & 0x7f) << shift
-        shift += 7
-      }
-
-      if (offset + length > end || length > this.options.maxMessageSize) {
-        return false
-      }
-
-      offset += length
-    }
-
-    return true
-  }
-
-  /**
-   * Hands messages to their lanes, false if any was refused
-   * @param bytes the packet or its opened body
-   * @param start where the first message begins
-   */
-  private read(bytes: Uint8Array, start: number): ReceiptKind {
-    const end = bytes.length
-    let offset = start
-    let receipt: ReceiptKind = Receipt.taken
+    let messages = 0
 
     while (offset < end) {
       const head = bytes[offset] ?? 0
       const laneIndex = head & 0x7f
       const lane = this.lanes[laneIndex]
-      if (lane === undefined || offset + 4 > end) return Receipt.malformed
+      if (lane === undefined || offset + 4 > end) return -1
 
       const id = ((bytes[offset + 1] ?? 0) << 8) | (bytes[offset + 2] ?? 0)
       offset += 3
       let index = 0
       let count = 1
       if ((head & fragmentFlag) !== 0) {
+        if (offset + 2 > end) return -1
+
         index = bytes[offset] ?? 0
         count = bytes[offset + 1] ?? 0
         offset += 2
-        if (!lane.reliable || count < 2 || index >= count)
-          return Receipt.malformed
-        if (count > this.maxFragments) return Receipt.malformed
+        if (!lane.reliable || count < 2 || index >= count) return -1
+        if (count > this.maxFragments) return -1
       }
 
       let length = 0
       let shift = 0
       let byte = 0x80
       while ((byte & 0x80) !== 0) {
-        if (offset >= end || shift > 14) return Receipt.malformed
+        if (offset >= end || shift > 14) return -1
         byte = bytes[offset] ?? 0
         offset += 1
         length |= (byte & 0x7f) << shift
@@ -1821,19 +1787,55 @@ export class ReliablePeer {
       }
 
       if (offset + length > end || length > this.options.maxMessageSize) {
-        return Receipt.malformed
+        return -1
       }
 
+      const slot = messages * scanStride
+      if (slot + scanStride > scanRecords.length) {
+        const grown = new Int32Array(scanRecords.length * 2)
+        grown.set(scanRecords)
+        scanRecords = grown
+      }
+
+      scanRecords[slot] = laneIndex
+      scanRecords[slot + 1] = id
+      scanRecords[slot + 2] = index
+      scanRecords[slot + 3] = count
+      scanRecords[slot + 4] = offset
+      scanRecords[slot + 5] = length
+      messages += 1
+      offset += length
+    }
+
+    return messages
+  }
+
+  /**
+   * Hands scanned messages to their lanes without re-parsing headers
+   * @param bytes the packet or its opened body
+   * @param messageCount validated messages recorded in scanRecords
+   */
+  private readScanned(bytes: Uint8Array, messageCount: number): ReceiptKind {
+    let receipt: ReceiptKind = Receipt.taken
+    const records = scanRecords
+
+    for (let item = 0; item < messageCount; item++) {
+      const slot = item * scanStride
+      const laneIndex = records[slot] ?? 0
+      const lane = this.lanes[laneIndex]
+      if (lane === undefined) return Receipt.malformed
+
+      const offset = records[slot + 4] ?? 0
+      const length = records[slot + 5] ?? 0
       this.readingLane = laneIndex
       const taken = lane.receive(
-        id,
-        index,
-        count,
+        records[slot + 1] ?? 0,
+        records[slot + 2] ?? 0,
+        records[slot + 3] ?? 1,
         bytes.subarray(offset, offset + length),
         this.deliver,
       )
       if (!taken) receipt = Receipt.refused
-      offset += length
     }
 
     return receipt

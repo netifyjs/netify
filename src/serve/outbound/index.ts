@@ -280,6 +280,16 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   private failure: Error | null
 
   /**
+   * Most recent inbound text string cached for echo sizing, or null
+   */
+  private notedText: string | null
+
+  /**
+   * Precomputed UTF-8 byte length of notedText
+   */
+  private notedTextBytes: number
+
+  /**
    * @param socket the native socket
    * @param topics shared by every channel on the server
    * @param limits water marks, cap and delay
@@ -317,6 +327,26 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.blocked = false
     this.parked = false
     this.failure = null
+    this.notedText = null
+    this.notedTextBytes = 0
+  }
+
+  /**
+   * Remembers the UTF-8 byte length of the active inbound text message
+   * @param text inbound text message
+   * @param bytes exact UTF-8 byte length
+   */
+  public noteTextSize(text: string, bytes: number): void {
+    this.notedText = text
+    this.notedTextBytes = bytes
+  }
+
+  /**
+   * Drops the cached inbound text reference after the read finishes
+   */
+  public clearTextSize(): void {
+    this.notedText = null
+    this.notedTextBytes = 0
   }
 
   /**
@@ -373,10 +403,21 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     } else if (message instanceof BinaryWebSocketFrame) {
       this.addBuffer(message.content)
     } else if (typeof message === 'string') {
-      this.add(message, Buffer.byteLength(message, 'utf8'), false)
+      const bytes =
+        message === this.notedText
+          ? this.notedTextBytes
+          : Buffer.byteLength(message, 'utf8')
+      this.add(message, bytes, false)
     } else if (message instanceof TextWebSocketFrame) {
       const text = message.text()
-      this.add(text, Buffer.byteLength(text, 'utf8'), false)
+      const known = message.textByteLength
+      const bytes =
+        known >= 0
+          ? known
+          : text === this.notedText
+            ? this.notedTextBytes
+            : Buffer.byteLength(text, 'utf8')
+      this.add(text, bytes, false)
     } else if (message instanceof PingWebSocketFrame) {
       const control = ControlMessage.ping(
         message.content.toUint8Array().slice(),
@@ -698,8 +739,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     const bytes = this.pendingSize
     const weight = bytes === 0 ? 1 : bytes
 
-    if (message instanceof Uint8Array) {
-      const sent = this.socket.sendBinary(message)
+    if (message instanceof Uint8Array || typeof message === 'string') {
+      const sent =
+        typeof message === 'string'
+          ? this.socket.sendText(message)
+          : this.socket.sendBinary(message)
       if (
         sent > 0 ||
         (sent === 0 && bytes === 0 && this.socket.readyState === 1)

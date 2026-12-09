@@ -16,6 +16,21 @@ export class TextWebSocketFrame extends WebSocketFrame {
   }
 
   /**
+   * Rebinds an existing text frame to a fresh string and its UTF-8 byte length
+   * @param text replacement text
+   * @param byteLength UTF-8 byte length of text
+   * @param target frame instance to reuse
+   */
+  public static wrapInto(
+    text: string,
+    byteLength: number,
+    target: TextWebSocketFrame,
+  ): TextWebSocketFrame {
+    target.resetText(text, byteLength)
+    return target
+  }
+
+  /**
    * Always 0x1
    */
   public get opcode(): number {

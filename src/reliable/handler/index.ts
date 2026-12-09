@@ -1,6 +1,7 @@
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import type { Outcome } from '../../channel/handler/index.ts'
+import { DatagramChannel } from '../../datagram/channel/index.ts'
 import {
   DatagramPacket,
   type PacketAddress,
@@ -441,7 +442,12 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   /**
    * Peers with something new to send
    */
-  private readonly dirty: Set<ReliablePeer>
+  private dirty: Set<ReliablePeer>
+
+  /**
+   * Spare set swapped with dirty during flushDirty
+   */
+  private flushing: Set<ReliablePeer>
 
   /**
    * Peers owed a lone ack
@@ -577,6 +583,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.stale = 0
     this.registry = new PeerRegistry()
     this.dirty = new Set<ReliablePeer>()
+    this.flushing = new Set<ReliablePeer>()
     this.awake = new Set<ReliablePeer>()
     this.resting = new Map<number, Set<ReliablePeer>>()
     this.wokenTo = 0
@@ -959,6 +966,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.registry.clear()
     for (const peer of this.dirty) peer.dirty = false
     this.dirty.clear()
+    for (const peer of this.flushing) peer.dirty = false
+    this.flushing.clear()
     this.acking.clear()
     this.awake.clear()
     this.resting.clear()
@@ -1582,17 +1591,21 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    */
   private flushDirty(context: HandlerContext): void {
     this.scheduled = false
+    const dirty = this.dirty
+    if (dirty.size === 0) return
+
     const now = performance.now()
     this.backed = ReliableHandler.isBacked(context)
+    this.dirty = this.flushing
+    this.flushing = dirty
 
-    const peers = [...this.dirty]
-    this.dirty.clear()
-    for (const peer of peers) {
+    for (const peer of dirty) {
       peer.dirty = false
       this.send(context, peer, now, false)
       if (peer.owesAck) this.delayAck(context, peer)
     }
 
+    dirty.clear()
     context.flush()
   }
 
@@ -1674,7 +1687,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   ): void {
     const simulate = this.settings.simulate
     if (simulate === null) {
-      context.write(new DatagramPacket(bytes, address))
+      this.writePacket(context, bytes, address)
       return
     }
 
@@ -1684,16 +1697,39 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     for (let copy = 0; copy < copies; copy++) {
       const delay = simulate.latency + Math.random() * simulate.jitter
       if (delay <= 0) {
-        context.write(new DatagramPacket(bytes, address))
+        this.writePacket(context, bytes, address)
         continue
       }
 
       setTimeout((): void => {
         if (context.channel.isActive) {
-          context.writeAndFlush(new DatagramPacket(bytes, address))
+          this.writePacket(context, bytes, address)
+          context.flush()
         }
       }, delay)
     }
+  }
+
+  /**
+   * Queues a raw packet directly on DatagramOutbound if nothing intercepts writes
+   * @param context pipeline slot to reply from
+   * @param bytes finished packet bytes
+   * @param address destination address
+   */
+  private writePacket(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    address: PacketAddress,
+  ): void {
+    if (
+      context.writesToSocket &&
+      context.channel instanceof DatagramChannel &&
+      context.channel.queueRaw(bytes, address)
+    ) {
+      return
+    }
+
+    context.write(new DatagramPacket(bytes, address))
   }
 
   /**
@@ -1748,11 +1784,10 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private sendDisconnect(context: HandlerContext, peer: ReliablePeer): void {
     const bytes = disconnectPacket(peer.session)
 
-    context.write(
-      new DatagramPacket(
-        peer.cipher === null ? bytes : peer.cipher.seal(bytes),
-        peer.address,
-      ),
+    this.writePacket(
+      context,
+      peer.cipher === null ? bytes : peer.cipher.seal(bytes),
+      peer.address,
     )
   }
 

@@ -264,6 +264,23 @@ export class ByteBuf {
   }
 
   /**
+   * Drops one owner without returning the buffer to its pool, true if it can be reused directly
+   */
+  public releaseInline(): boolean {
+    if (this.home === null || this.refs <= 0) return false
+    this.refs -= 1
+    if (this.refs > 0) return false
+
+    if (ByteBuf.debugFrames) {
+      this.storage = ByteBuf.released
+      this.view = null
+      return false
+    }
+
+    return true
+  }
+
+  /**
    * Leaves its pool for good, so nothing can reuse it
    */
   public detach(): this {
@@ -295,14 +312,19 @@ export class ByteBuf {
    * Like wrap, but points an existing buffer at the bytes instead of making one
    * @param bytes all of it counts as readable
    * @param target the buffer to reuse
+   * @param maxCapacity growth cap, defaulting to bytes.length
    */
-  public static wrapInto(bytes: Uint8Array, target: ByteBuf): ByteBuf {
+  public static wrapInto(
+    bytes: Uint8Array,
+    target: ByteBuf,
+    maxCapacity: number = bytes.length,
+  ): ByteBuf {
     target.storage = bytes
     target.view = null
     target.readerPosition = 0
     target.writerPosition = bytes.length
     target.markedReaderPosition = 0
-    target.limit = bytes.length
+    target.limit = Math.max(bytes.length, maxCapacity)
     target.base = 0
     target.end = bytes.length
     target.refs = 1

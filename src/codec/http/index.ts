@@ -1,5 +1,7 @@
 export { HttpObjectAggregator } from './aggregator/index.ts'
 export { HttpClientCodec } from './client/index.ts'
+export { HttpCompressionHandler } from './compression/index.ts'
+export type { HttpCompressionOptions } from './compression/index.ts'
 export {
   HttpDecoderError,
   HttpObjectDecoder,

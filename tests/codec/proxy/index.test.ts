@@ -334,4 +334,48 @@ describe('ProxyProtocolHandler', (): void => {
       (capped.recorder.errors[0] as Error | undefined)?.message ?? '',
     ).toBe('Proxy header is too large')
   })
+
+  test('enforces headerTimeout against stalled prefixes and matches IPv4-mapped IPv6 rules symmetrically', async (): Promise<void> => {
+    const symmetric = new ProxyProtocolHandler({
+      /**
+       * IPv4-mapped IPv6 CIDR and host rules
+       */
+      trustedProxies: ['::ffff:10.0.0.0/104', '::ffff:127.0.0.1'],
+    })
+    expect<boolean>(symmetric.isTrusted('10.1.2.3')).toBe(true)
+    expect<boolean>(symmetric.isTrusted('::ffff:10.1.2.3')).toBe(true)
+    expect<boolean>(symmetric.isTrusted('127.0.0.1')).toBe(true)
+    expect<boolean>(symmetric.isTrusted('::ffff:127.0.0.1')).toBe(true)
+    expect<boolean>(symmetric.isTrusted('192.168.1.1')).toBe(false)
+
+    const allIpv6 = new ProxyProtocolHandler({
+      /**
+       * Broad IPv6 range must not match plain IPv4 peers
+       */
+      trustedProxies: ['::/0'],
+    })
+    expect<boolean>(allIpv6.isTrusted('2001:db8::1')).toBe(true)
+    expect<boolean>(allIpv6.isTrusted('198.51.100.1')).toBe(false)
+
+    const slowloris = withRemote(
+      '127.0.0.1',
+      new ProxyProtocolHandler({
+        /**
+         * Trust local loopback
+         */
+        trustedProxies: ['127.0.0.1'],
+        /**
+         * Tight header timeout for slow prefix test
+         */
+        headerTimeout: 40,
+      }),
+    )
+    slowloris.channel.receiveBytes(Uint8Array.of(0x50))
+    await Bun.sleep(80)
+
+    expect<boolean>(slowloris.transport.ended).toBe(true)
+    expect<string>(
+      (slowloris.recorder.errors[0] as Error | undefined)?.message ?? '',
+    ).toBe('Proxy header timed out')
+  })
 })

@@ -1,3 +1,5 @@
+import { gunzipSync, zstdDecompressSync } from 'node:zlib'
+
 import { ByteBuf } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
@@ -74,6 +76,11 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   private static readonly ratioFloor: number = 1024
 
   /**
+   * Maximum allowed zstd block size in bytes
+   */
+  private static readonly maxZstdBlockSize: number = 128 * 1024
+
+  /**
    * Selected compression algorithm
    */
   private readonly algorithm: CompressionAlgorithm
@@ -130,7 +137,9 @@ export class CompressionCodec extends DuplexHandlerAdapter {
     }
 
     const readable = message.readableBytes
-    if (readable < 1) throw new DecoderError('Compressed frame is empty')
+    if (readable < 1) {
+      this.fail(context, new DecoderError('Compressed frame is empty'))
+    }
 
     const start = message.readerIndex
     const flag = message.getUint8(start)
@@ -138,7 +147,7 @@ export class CompressionCodec extends DuplexHandlerAdapter {
 
     if (flag === CompressionCodec.uncompressedFlag) {
       if (bodyLength > this.maxDecompressedBytes) {
-        throw new DecoderError('Decompressed frame is too large')
+        this.fail(context, new DecoderError('Decompressed frame is too large'))
       }
 
       context.fireChannelRead(message.slice(start + 1, bodyLength))
@@ -146,11 +155,11 @@ export class CompressionCodec extends DuplexHandlerAdapter {
     }
 
     if (flag !== CompressionCodec.compressedFlag) {
-      throw new DecoderError('Compression flag is invalid')
+      this.fail(context, new DecoderError('Compression flag is invalid'))
     }
 
     if (bodyLength === 0) {
-      throw new DecoderError('Compressed frame is invalid')
+      this.fail(context, new DecoderError('Compressed frame is invalid'))
     }
 
     const compressed = CompressionCodec.sliceBytes(
@@ -164,14 +173,17 @@ export class CompressionCodec extends DuplexHandlerAdapter {
     )
 
     if (this.algorithm === 'zstd') {
-      const declared = CompressionCodec.zstdContentSize(compressed)
-      if (declared !== null) {
-        this.checkLimits(declared, ratioLimit)
+      const declared = CompressionCodec.inspectZstdFrame(compressed)
+      if (declared === null) {
+        this.fail(context, new DecoderError('Compressed frame is invalid'))
       }
+
+      this.checkLimits(context, declared, ratioLimit)
     }
 
-    const decompressed = this.decompress(compressed)
-    this.checkLimits(decompressed.length, ratioLimit)
+    const limit = Math.min(this.maxDecompressedBytes, Math.floor(ratioLimit))
+    const decompressed = this.decompress(context, compressed, limit, ratioLimit)
+    this.checkLimits(context, decompressed.length, ratioLimit)
     context.fireChannelRead(ByteBuf.wrap(decompressed))
   }
 
@@ -269,10 +281,10 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   }
 
   /**
-   * Reads the declared content size from a zstd frame header, or null
+   * Validates a single zstd frame with declared content size and returns that size, or null
    * @param bytes compressed zstd frame
    */
-  private static zstdContentSize(bytes: Uint8Array): number | null {
+  private static inspectZstdFrame(bytes: Uint8Array): number | null {
     if (bytes.length < 5) return null
     if (
       bytes[0] !== 0x28 ||
@@ -284,64 +296,108 @@ export class CompressionCodec extends DuplexHandlerAdapter {
     }
 
     const descriptor = bytes[4] ?? 0
+    if ((descriptor & 0x08) !== 0) return null
+
     const fcsFlag = (descriptor >>> 6) & 0x03
     const singleSegment = (descriptor & 0x20) !== 0
+    const hasChecksum = (descriptor & 0x04) !== 0
     const dictIdFlag = descriptor & 0x03
     const dictIdSize = dictIdFlag === 3 ? 4 : dictIdFlag
     const windowSize = singleSegment ? 0 : 1
     const fcsOffset = 5 + windowSize + dictIdSize
 
+    let declared: number
+    let offset: number
     if (fcsFlag === 0) {
       if (!singleSegment || bytes.length < fcsOffset + 1) return null
-      return bytes[fcsOffset] ?? 0
-    }
-
-    if (fcsFlag === 1) {
+      declared = bytes[fcsOffset] ?? 0
+      offset = fcsOffset + 1
+    } else if (fcsFlag === 1) {
       if (bytes.length < fcsOffset + 2) return null
-      return (
+      declared =
         ((bytes[fcsOffset] ?? 0) | ((bytes[fcsOffset + 1] ?? 0) << 8)) + 256
-      )
-    }
-
-    if (fcsFlag === 2) {
+      offset = fcsOffset + 2
+    } else if (fcsFlag === 2) {
       if (bytes.length < fcsOffset + 4) return null
-      return (
+      declared =
         ((bytes[fcsOffset] ?? 0) |
           ((bytes[fcsOffset + 1] ?? 0) << 8) |
           ((bytes[fcsOffset + 2] ?? 0) << 16) |
           ((bytes[fcsOffset + 3] ?? 0) << 24)) >>>
         0
-      )
+      offset = fcsOffset + 4
+    } else {
+      if (bytes.length < fcsOffset + 8) return null
+      const low =
+        ((bytes[fcsOffset] ?? 0) |
+          ((bytes[fcsOffset + 1] ?? 0) << 8) |
+          ((bytes[fcsOffset + 2] ?? 0) << 16) |
+          ((bytes[fcsOffset + 3] ?? 0) << 24)) >>>
+        0
+      const high =
+        ((bytes[fcsOffset + 4] ?? 0) |
+          ((bytes[fcsOffset + 5] ?? 0) << 8) |
+          ((bytes[fcsOffset + 6] ?? 0) << 16) |
+          ((bytes[fcsOffset + 7] ?? 0) << 24)) >>>
+        0
+      declared = high * 0x100000000 + low
+      offset = fcsOffset + 8
     }
 
-    if (bytes.length < fcsOffset + 8) return null
-    const low =
-      ((bytes[fcsOffset] ?? 0) |
-        ((bytes[fcsOffset + 1] ?? 0) << 8) |
-        ((bytes[fcsOffset + 2] ?? 0) << 16) |
-        ((bytes[fcsOffset + 3] ?? 0) << 24)) >>>
-      0
-    const high =
-      ((bytes[fcsOffset + 4] ?? 0) |
-        ((bytes[fcsOffset + 5] ?? 0) << 8) |
-        ((bytes[fcsOffset + 6] ?? 0) << 16) |
-        ((bytes[fcsOffset + 7] ?? 0) << 24)) >>>
-      0
-    return high * 0x100000000 + low
+    for (;;) {
+      if (offset + 3 > bytes.length) return null
+
+      const header =
+        (bytes[offset] ?? 0) |
+        ((bytes[offset + 1] ?? 0) << 8) |
+        ((bytes[offset + 2] ?? 0) << 16)
+      offset += 3
+
+      const lastBlock = (header & 1) !== 0
+      const blockType = (header >>> 1) & 3
+      const blockSize = header >>> 3
+      if (blockType === 3 || blockSize > CompressionCodec.maxZstdBlockSize) {
+        return null
+      }
+
+      offset += blockType === 1 ? 1 : blockSize
+      if (offset > bytes.length) return null
+      if (lastBlock) break
+    }
+
+    if (hasChecksum) offset += 4
+    if (offset !== bytes.length) return null
+
+    return declared
+  }
+
+  /**
+   * Closes the channel and throws the decoder error
+   * @param context pipeline slot
+   * @param error decoder error to raise
+   */
+  private fail(context: HandlerContext, error: DecoderError): never {
+    void context.close()
+    throw error
   }
 
   /**
    * Throws DecoderError if an output size breaches either safety cap
+   * @param context pipeline slot
    * @param outputLength uncompressed byte count
    * @param ratioLimit ceiling derived from maxCompressionRatio
    */
-  private checkLimits(outputLength: number, ratioLimit: number): void {
+  private checkLimits(
+    context: HandlerContext,
+    outputLength: number,
+    ratioLimit: number,
+  ): void {
     if (outputLength > this.maxDecompressedBytes) {
-      throw new DecoderError('Decompressed frame is too large')
+      this.fail(context, new DecoderError('Decompressed frame is too large'))
     }
 
     if (outputLength > ratioLimit) {
-      throw new DecoderError('Compression ratio is too high')
+      this.fail(context, new DecoderError('Compression ratio is too high'))
     }
   }
 
@@ -374,18 +430,58 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   }
 
   /**
-   * Decompresses payload bytes with the configured algorithm
+   * Decompresses payload bytes with a strict native output ceiling
+   * @param context pipeline slot
    * @param compressed payload bytes after the flag
+   * @param limit hard byte ceiling on native output
+   * @param ratioLimit ceiling derived from maxCompressionRatio
    */
-  private decompress(compressed: Uint8Array<ArrayBuffer>): Uint8Array {
+  private decompress(
+    context: HandlerContext,
+    compressed: Uint8Array<ArrayBuffer>,
+    limit: number,
+    ratioLimit: number,
+  ): Uint8Array {
     try {
       if (this.algorithm === 'zstd') {
-        return Bun.zstdDecompressSync(compressed)
+        return zstdDecompressSync(compressed, {
+          /**
+           * Hard output cap for native decompression
+           */
+          maxOutputLength: limit,
+        })
       }
 
-      return Bun.gunzipSync(compressed)
+      return gunzipSync(compressed, {
+        /**
+         * Hard output cap for native decompression
+         */
+        maxOutputLength: limit,
+      })
     } catch (cause) {
-      throw new DecoderError('Compressed frame is invalid', { cause })
+      if (CompressionCodec.isOutputOverflow(cause)) {
+        const message =
+          Math.floor(ratioLimit) < this.maxDecompressedBytes
+            ? 'Compression ratio is too high'
+            : 'Decompressed frame is too large'
+        this.fail(context, new DecoderError(message, { cause }))
+      }
+
+      this.fail(
+        context,
+        new DecoderError('Compressed frame is invalid', { cause }),
+      )
     }
+  }
+
+  /**
+   * True for native decompression errors caused by exceeding maxOutputLength
+   * @param cause thrown decompression error
+   */
+  private static isOutputOverflow(cause: unknown): boolean {
+    if (!(cause instanceof Error)) return false
+
+    const code = (cause as { readonly code?: unknown }).code
+    return code === 'ERR_BUFFER_TOO_LARGE'
   }
 }

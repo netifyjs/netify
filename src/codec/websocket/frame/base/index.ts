@@ -18,7 +18,12 @@ export abstract class WebSocketFrame {
   /**
    * Text the frame was built from, or null
    */
-  protected readonly source: string | null
+  protected source: string | null
+
+  /**
+   * Precomputed UTF-8 byte length of source, or -1
+   */
+  private cachedByteLength: number
 
   /**
    * Payload bytes, or null
@@ -32,6 +37,7 @@ export abstract class WebSocketFrame {
    */
   protected constructor(content: FrameSource, finalFragment: boolean) {
     this.finalFragment = finalFragment
+    this.cachedByteLength = -1
 
     if (typeof content === 'string') {
       this.source = content
@@ -43,6 +49,24 @@ export abstract class WebSocketFrame {
           ? content
           : ByteBuf.wrap(content)
     }
+  }
+
+  /**
+   * Cached UTF-8 byte length for text frames, or -1
+   */
+  public get textByteLength(): number {
+    return this.cachedByteLength
+  }
+
+  /**
+   * Rebinds a text frame to new text and its measured UTF-8 byte length
+   * @param text replacement text payload
+   * @param byteLength UTF-8 byte length of text
+   */
+  protected resetText(text: string, byteLength: number): void {
+    this.source = text
+    this.buffer = null
+    this.cachedByteLength = byteLength
   }
 
   /**

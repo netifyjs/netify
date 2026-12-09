@@ -20,6 +20,7 @@ export type {
   ReconnectEvents,
   ReconnectOptions,
   ServerAddress,
+  ServerChannelOptions,
   SocketData,
   SocketOptions,
 } from './bootstrap/index.ts'
@@ -170,6 +171,7 @@ export {
   FullHttpResponse,
   HandshakeError,
   HttpClientCodec,
+  HttpCompressionHandler,
   HttpContent,
   HttpDecoderError,
   HttpHeaders,
@@ -209,6 +211,7 @@ export type {
   FullHttpMessage,
   HeaderEntry,
   HeaderValue,
+  HttpCompressionOptions,
   HttpDecoderOptions,
   HttpServerCodecOptions,
   HttpObject,
@@ -307,4 +310,5 @@ export type {
   UpgradeVerdict,
   WebSocketBindOptions,
   WebSocketBootstrapOptions,
+  WebSocketReloadOptions,
 } from './serve/index.ts'

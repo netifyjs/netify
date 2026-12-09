@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { connect as dialTls } from 'node:tls'
 
 import {
   Admission,
@@ -115,6 +116,47 @@ const roundTrip = async (client: Client, text: string): Promise<string> => {
  */
 const pattern = (size: number): Uint8Array =>
   new Uint8Array(size).map((_: number, index: number): number => index % 251)
+
+/**
+ * SHA-256 fingerprint of the certificate presented on a TLS port
+ * @param port listening TLS port
+ */
+const peerFingerprint = (port: number): Promise<string> =>
+  new Promise<string>(
+    (
+      resolve: (fingerprint: string) => void,
+      reject: (error: Error) => void,
+    ): void => {
+      const socket = dialTls(
+        {
+          /**
+           * Local loopback host
+           */
+          host: hostname,
+          /**
+           * Target TLS port
+           */
+          port,
+          /**
+           * SNI server name
+           */
+          servername: 'localhost',
+          /**
+           * Inspect self-signed test certs directly
+           */
+          rejectUnauthorized: false,
+        },
+        (): void => {
+          const fingerprint = socket.getPeerCertificate().fingerprint256
+          socket.end()
+          resolve(fingerprint)
+        },
+      )
+      socket.once('error', (error: Error): void => {
+        reject(error)
+      })
+    },
+  )
 
 afterEach(async (): Promise<void> => {
   await Promise.allSettled(
@@ -505,4 +547,82 @@ describe('Bootstrap', (): void => {
     expect<number>(sticky.connections).toBe(0)
     await linger.collector.inactive
   }, 5000)
+
+  test('reloads TLS certificates without dropping active connections', async (): Promise<void> => {
+    const firstCert = await createCertificate()
+    const secondCert = await createCertificate()
+
+    for (const reusePort of [true, false]) {
+      const server = await echoServer({ tls: firstCert, reusePort })
+      const before = await peerFingerprint(server.port)
+      const existing = await connect(
+        { hostname, port: server.port },
+        { tls: { ca: firstCert.cert, serverName: 'localhost' } },
+      )
+      expect<string>(await roundTrip(existing, 'before')).toBe('before')
+
+      await server.reloadTls(secondCert)
+      const after = await peerFingerprint(server.port)
+      expect<string>(after).not.toBe(before)
+      expect<string>(await roundTrip(existing, 'still-open')).toBe('still-open')
+
+      const fresh = await connect(
+        { hostname, port: server.port },
+        { tls: { ca: secondCert.cert, serverName: 'localhost' } },
+      )
+      expect<string>(await roundTrip(fresh, 'after')).toBe('after')
+
+      const bad = await caught(
+        server.reloadTls({ key: 'invalid', cert: 'invalid' }),
+      )
+      expect<string>(bad.message).toBe('TLS reload failed')
+      expect<string>(await peerFingerprint(server.port)).toBe(after)
+    }
+
+    const plain = await echoServer()
+    expect<string>((await caught(plain.reloadTls(firstCert))).message).toBe(
+      'TLS is not enabled',
+    )
+
+    const closed = await echoServer({ tls: firstCert })
+    await closed.close()
+    expect<string>((await caught(closed.reloadTls(secondCert))).message).toBe(
+      'Server is closed',
+    )
+
+    const concurrent = await echoServer({ tls: firstCert, reusePort: false })
+    await Promise.all([
+      concurrent.reloadTls(secondCert),
+      concurrent.reloadTls(firstCert),
+    ])
+    expect<string>(await peerFingerprint(concurrent.port)).toBe(
+      await (async (): Promise<string> => {
+        const check = await echoServer({ tls: firstCert })
+        return peerFingerprint(check.port)
+      })(),
+    )
+
+    const interrupting = await bind(
+      new ServerBootstrap().childHandler((): void => {
+        return
+      }),
+    )
+    const held = await connect({ hostname, port: interrupting.port })
+    while (interrupting.connections < 1) await Bun.sleep(1)
+
+    const started = performance.now()
+    const draining = interrupting.drain({
+      /**
+       * Long timeout interrupted by close()
+       */
+      timeout: 15_000,
+    })
+    await Bun.sleep(20)
+    await interrupting.close()
+    await draining
+
+    expect<number>(performance.now() - started).toBeLessThan(1500)
+    expect<number>(interrupting.connections).toBe(0)
+    await held.collector.inactive
+  }, 10000)
 })

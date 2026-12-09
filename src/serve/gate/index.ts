@@ -94,6 +94,11 @@ export class UpgradeGate {
   private readonly perAddress: Map<string, number>
 
   /**
+   * Whether the server stopped accepting upgrades
+   */
+  private stopped: boolean
+
+  /**
    * Starts with nobody let in
    * @param options path, limits, hook and logger
    */
@@ -101,6 +106,14 @@ export class UpgradeGate {
     this.options = options
     this.open = 0
     this.perAddress = new Map<string, number>()
+    this.stopped = false
+  }
+
+  /**
+   * Rejects future and pending upgrades with 503
+   */
+  public stop(): void {
+    this.stopped = true
   }
 
   /**
@@ -124,6 +137,8 @@ export class UpgradeGate {
     request: Request,
     server: Server<WebSocketState>,
   ): Response | undefined | Promise<Response | undefined> {
+    if (this.stopped) return new Response(null, { status: 503 })
+
     const { path, maxConnections, maxConnectionsPerAddress, upgrade } =
       this.options
 
@@ -208,6 +223,11 @@ export class UpgradeGate {
     data: unknown,
     headers: HeadersInit | null,
   ): Response | undefined {
+    if (this.stopped) {
+      this.release(address)
+      return new Response(null, { status: 503 })
+    }
+
     let upgraded: boolean
     try {
       upgraded = server.upgrade(request, {

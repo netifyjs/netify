@@ -24,6 +24,11 @@ export type ProxyProtocolOptions = {
    * Cap on header bytes including TLVs, 536 by default
    */
   readonly maxHeaderLength?: number
+
+  /**
+   * Milliseconds allowed for the PROXY header to finish, 5000 by default and 0 to disable
+   */
+  readonly headerTimeout?: number
 }
 
 /**
@@ -128,6 +133,16 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
   public static readonly defaultMaxHeaderLength: number = 536
 
   /**
+   * Default header timeout in milliseconds
+   */
+  public static readonly defaultHeaderTimeout: number = 5000
+
+  /**
+   * Longest timeout accepted by a JavaScript timer
+   */
+  private static readonly maxTimerMs: number = 0x7fffffff
+
+  /**
    * Longest legal PROXY v1 line including CRLF
    */
   private static readonly maxV1Length: number = 107
@@ -208,6 +223,16 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
   private readonly maxHeaderLength: number
 
   /**
+   * Milliseconds allowed for the header to arrive, or 0
+   */
+  private readonly headerTimeout: number
+
+  /**
+   * Active header deadline timer, or null
+   */
+  private timer: Timer | null
+
+  /**
    * Bytes held across reads for the header, or null
    */
   private buffer: ByteBuf | null
@@ -243,13 +268,31 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
     this.optional = options.optional ?? false
     this.maxHeaderLength =
       options.maxHeaderLength ?? ProxyProtocolHandler.defaultMaxHeaderLength
+    this.headerTimeout =
+      options.headerTimeout ?? ProxyProtocolHandler.defaultHeaderTimeout
+    this.timer = null
     this.buffer = null
     this.rejected = false
     this.finished = false
   }
 
   /**
-   * Rejects untrusted peers immediately in mandatory mode
+   * Arms the header deadline if the channel is already active
+   * @param context pipeline slot
+   */
+  public handlerAdded(context: HandlerContext): void {
+    if (context.channel.isActive) this.armTimer(context)
+  }
+
+  /**
+   * Cancels the header deadline on removal
+   */
+  public handlerRemoved(): void {
+    this.cancelTimer()
+  }
+
+  /**
+   * Rejects untrusted peers immediately in mandatory mode and starts the header timer
    * @param context pipeline slot
    */
   public override channelActive(context: HandlerContext): void {
@@ -258,6 +301,7 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
       return
     }
 
+    this.armTimer(context)
     context.fireChannelActive()
   }
 
@@ -319,6 +363,7 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
    * @param context pipeline slot
    */
   public override channelInactive(context: HandlerContext): void {
+    this.cancelTimer()
     const held = this.buffer
     this.buffer = null
     if (this.optional && !this.rejected && held?.isReadable() === true) {
@@ -367,6 +412,16 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
       return 'Header limit is invalid'
     }
 
+    const timeout =
+      options.headerTimeout ?? ProxyProtocolHandler.defaultHeaderTimeout
+    if (
+      !Number.isFinite(timeout) ||
+      timeout < 0 ||
+      timeout > ProxyProtocolHandler.maxTimerMs
+    ) {
+      return 'Header timeout is invalid'
+    }
+
     return null
   }
 
@@ -407,8 +462,18 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
           ? 0n
           : ProxyProtocolHandler.ipv6AllBits ^
             ((1n << BigInt(128 - prefix)) - 1n)
-      const network = ProxyProtocolHandler.ipv6ToBigInt(plain) & mask
+      const address = ProxyProtocolHandler.ipv6ToBigInt(plain)
+      const network = address & mask
       ipv6Rules.push({ network, mask })
+
+      if (address >> 32n === 0xffffn && prefix >= 96) {
+        const ipv4Prefix = prefix - 96
+        const ipv4Mask =
+          ipv4Prefix === 0 ? 0 : (0xffffffff << (32 - ipv4Prefix)) >>> 0
+        const ipv4Network = (Number(address & 0xffffffffn) & ipv4Mask) >>> 0
+        ipv4Rules.push({ network: ipv4Network, mask: ipv4Mask })
+      }
+
       return
     }
 
@@ -869,6 +934,7 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
    * @param parsed decoded header and byte length
    */
   private complete(context: HandlerContext, parsed: ParsedHeader): void {
+    this.cancelTimer()
     const input = this.buffer
     this.buffer = null
     this.finished = true
@@ -893,6 +959,7 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
    * @param context pipeline slot
    */
   private passthrough(context: HandlerContext): void {
+    this.cancelTimer()
     const input = this.buffer
     this.buffer = null
     this.finished = true
@@ -907,9 +974,43 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
    * @param error decoder error to report
    */
   private fail(context: HandlerContext, error: DecoderError): void {
+    this.cancelTimer()
     this.rejected = true
     this.buffer = null
     context.fireExceptionCaught(error)
     void context.close()
+  }
+
+  /**
+   * Starts the header timeout if configured and not already running
+   * @param context pipeline slot
+   */
+  private armTimer(context: HandlerContext): void {
+    if (
+      this.headerTimeout === 0 ||
+      this.timer !== null ||
+      this.finished ||
+      this.rejected
+    ) {
+      return
+    }
+
+    this.timer = setTimeout((): void => {
+      this.timer = null
+      if (this.finished || this.rejected) return
+
+      this.fail(context, new DecoderError('Proxy header timed out'))
+    }, this.headerTimeout)
+    this.timer.unref()
+  }
+
+  /**
+   * Clears any pending header deadline timer
+   */
+  private cancelTimer(): void {
+    if (this.timer === null) return
+
+    clearTimeout(this.timer)
+    this.timer = null
   }
 }

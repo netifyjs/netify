@@ -250,6 +250,34 @@ export class DatagramOutbound implements Outbound, Flushable {
   }
 
   /**
+   * Queues raw bytes directly for a recipient without wrapping in a packet or ByteBuf
+   * @param bytes payload bytes to send
+   * @param recipient destination address, or null for the connected peer
+   */
+  public sendRaw(bytes: Uint8Array, recipient: PacketAddress | null): void {
+    if (this.failure !== null) return
+    if (recipient === null && !this.transport.isConnected) {
+      throw new TypeError('Recipient is missing')
+    }
+
+    const weight = bytes.length === 0 ? 1 : bytes.length
+    if (this.size + weight > this.limits.maxPendingBytes) {
+      this.transport.lose(1)
+      return
+    }
+
+    if (this.count === this.packets.length) this.grow()
+
+    const slot = (this.head + this.count) & this.mask
+    this.packets[slot] = bytes
+    this.recipients[slot] = recipient
+    this.lent[slot] = false
+    this.count += 1
+    this.actual += bytes.length
+    this.resize(weight)
+  }
+
+  /**
    * Packets can't be written into directly
    */
   public reserve(): number {

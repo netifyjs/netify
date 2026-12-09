@@ -44,6 +44,11 @@ export class WebSocketChannel extends Channel {
   private spare: BinaryWebSocketFrame | null
 
   /**
+   * Frame ready for the next text message, or null
+   */
+  private spareText: TextWebSocketFrame | null
+
+  /**
    * Normally built by WebSocketBootstrap
    * @param socket the native socket
    * @param options same knobs as any other channel
@@ -67,6 +72,7 @@ export class WebSocketChannel extends Channel {
     this.topics = topics
     this.pooled = pooled
     this.spare = null
+    this.spareText = null
   }
 
   /**
@@ -91,11 +97,29 @@ export class WebSocketChannel extends Channel {
   }
 
   /**
-   * Hands a text message to the pipeline
+   * Hands a text message to the pipeline, in a reused frame if it can
    * @param text the message
    */
   public receiveText(text: string): void {
-    this.receive(new TextWebSocketFrame(text), Buffer.byteLength(text))
+    const size = Buffer.byteLength(text, 'utf8')
+    this.sender.noteTextSize(text, size)
+    try {
+      if (!this.pooled || this.isReadPaused || this.isReading) {
+        const frame = new TextWebSocketFrame(text)
+        TextWebSocketFrame.wrapInto(text, size, frame)
+        this.receive(frame, size)
+        return
+      }
+
+      const frame = this.spareText ?? new TextWebSocketFrame('')
+      this.spareText = null
+      TextWebSocketFrame.wrapInto(text, size, frame)
+
+      this.receive(frame, size)
+      if (!ByteBuf.debugFrames) this.spareText = frame
+    } finally {
+      this.sender.clearTextSize()
+    }
   }
 
   /**

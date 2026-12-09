@@ -88,6 +88,106 @@ type SharedListenOptions = TCPSocketListenOptions<SocketData> & {
 }
 
 /**
+ * Holds the active socket listener and swaps it on TLS reload
+ * @class
+ */
+class ListenerSlot {
+  /**
+   * Active listening socket
+   */
+  private listener: SocketListener<SocketData>
+
+  /**
+   * Active TLS settings used for rollback on failure
+   */
+  private currentTls: TLSOptions
+
+  /**
+   * Whether two listeners can bind the port together
+   */
+  private readonly reusePort: boolean
+
+  /**
+   * Opens a replacement listener with updated TLS settings
+   */
+  private readonly open: (tls: TLSOptions) => SocketListener<SocketData>
+
+  /**
+   * Whether the listener stopped accepting
+   */
+  private stopped: boolean
+
+  /**
+   * Wraps the initial TLS listener
+   * @param listener initial listening socket
+   * @param tls active TLS settings
+   * @param reusePort whether the port allows simultaneous binds
+   * @param open builds a replacement listener
+   */
+  public constructor(
+    listener: SocketListener<SocketData>,
+    tls: TLSOptions,
+    reusePort: boolean,
+    open: (tls: TLSOptions) => SocketListener<SocketData>,
+  ) {
+    this.listener = listener
+    this.currentTls = tls
+    this.reusePort = reusePort
+    this.open = open
+    this.stopped = false
+  }
+
+  /**
+   * Stops accepting new connections on the active listener
+   */
+  public stop(): void {
+    this.stopped = true
+    this.listener.stop(false)
+  }
+
+  /**
+   * Replaces the listening socket with updated TLS settings
+   * @param tls replacement certificates and TLS settings
+   */
+  public reloadTls(tls: TLSOptions): void {
+    if (this.stopped) throw new Error('Server is closed')
+
+    if (this.reusePort) {
+      let next: SocketListener<SocketData>
+      try {
+        next = this.open(tls)
+      } catch (cause) {
+        throw new Error('TLS reload failed', { cause })
+      }
+
+      const previous = this.listener
+      this.listener = next
+      this.currentTls = tls
+      previous.stop(false)
+      return
+    }
+
+    const previousTls = this.currentTls
+    this.listener.stop(false)
+
+    try {
+      this.listener = this.open(tls)
+      this.currentTls = tls
+    } catch (cause) {
+      try {
+        this.listener = this.open(previousTls)
+      } catch (rollbackCause) {
+        throw new Error('TLS reload rollback failed', {
+          cause: rollbackCause,
+        })
+      }
+
+      throw new Error('TLS reload failed', { cause })
+    }
+  }
+}
+
+/**
  * Builder for servers, every accepted connection gets its own channel
  * @class
  */
@@ -288,28 +388,66 @@ export class ServerBootstrap {
     dispatcher: Dispatcher,
     children: Set<Channel>,
   ): ServerChannel {
-    const tls =
-      this.serverSettings.tls === undefined
-        ? {}
-        : { tls: this.serverSettings.tls }
+    const initialTls = this.serverSettings.tls
+    const socket = dispatcher.handler()
 
     if ('unix' in address) {
-      const listener: SocketListener<SocketData> = Bun.listen<SocketData>({
-        /**
-         * Socket file to create
-         */
-        unix: address.unix,
-        /**
-         * Callbacks shared by every accepted socket
-         */
-        socket: dispatcher.handler(),
-        ...tls,
-      })
-      return new ServerChannel({ unix: address.unix }, children, (): void => {
-        listener.stop(false)
-      })
+      if (initialTls === undefined) {
+        const listener: SocketListener<SocketData> = Bun.listen<SocketData>({
+          /**
+           * Socket file to create
+           */
+          unix: address.unix,
+          /**
+           * Callbacks shared by every accepted socket
+           */
+          socket,
+        })
+        return new ServerChannel({ unix: address.unix }, children, (): void => {
+          listener.stop(false)
+        })
+      }
+
+      const openUnix = (tls: TLSOptions): SocketListener<SocketData> =>
+        Bun.listen<SocketData>({
+          /**
+           * Socket file to create
+           */
+          unix: address.unix,
+          /**
+           * Callbacks shared by every accepted socket
+           */
+          socket,
+          /**
+           * Active TLS certificates
+           */
+          tls,
+        })
+      const slot = new ListenerSlot(
+        openUnix(initialTls),
+        initialTls,
+        false,
+        openUnix,
+      )
+      return new ServerChannel(
+        { unix: address.unix },
+        children,
+        (): void => {
+          slot.stop()
+        },
+        {
+          /**
+           * Swaps the Unix listener with new certificates
+           * @param tls replacement certificates
+           */
+          reloadTls: (tls: TLSOptions): void => {
+            slot.reloadTls(tls)
+          },
+        },
+      )
     }
 
+    const reusePort = this.serverSettings.reusePort ?? false
     const settings: SharedListenOptions = {
       /**
        * Interface to bind
@@ -322,19 +460,66 @@ export class ServerBootstrap {
       /**
        * Off unless asked for
        */
-      reusePort: this.serverSettings.reusePort ?? false,
+      reusePort,
       /**
        * Callbacks shared by every accepted socket
        */
-      socket: dispatcher.handler(),
-      ...tls,
+      socket,
+      ...(initialTls === undefined ? {} : { tls: initialTls }),
     }
     const listener = Bun.listen<SocketData>(settings)
+    if (initialTls === undefined) {
+      return new ServerChannel(
+        { hostname: listener.hostname, port: listener.port },
+        children,
+        (): void => {
+          listener.stop(false)
+        },
+      )
+    }
+
+    const boundHostname = listener.hostname
+    const boundPort = listener.port
+    const openTcp = (tls: TLSOptions): SocketListener<SocketData> => {
+      const nextSettings: SharedListenOptions = {
+        /**
+         * Bound interface
+         */
+        hostname: boundHostname,
+        /**
+         * Bound port
+         */
+        port: boundPort,
+        /**
+         * Port sharing flag
+         */
+        reusePort,
+        /**
+         * Callbacks shared by every accepted socket
+         */
+        socket,
+        /**
+         * Replacement TLS certificates
+         */
+        tls,
+      }
+      return Bun.listen<SocketData>(nextSettings)
+    }
+    const slot = new ListenerSlot(listener, initialTls, reusePort, openTcp)
     return new ServerChannel(
-      { hostname: listener.hostname, port: listener.port },
+      { hostname: boundHostname, port: boundPort },
       children,
       (): void => {
-        listener.stop(false)
+        slot.stop()
+      },
+      {
+        /**
+         * Swaps the TCP listener with new certificates
+         * @param tls replacement certificates
+         */
+        reloadTls: (tls: TLSOptions): void => {
+          slot.reloadTls(tls)
+        },
       },
     )
   }

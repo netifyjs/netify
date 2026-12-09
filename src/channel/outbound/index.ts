@@ -465,6 +465,21 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     start: number,
     length: number,
   ): void {
+    const nextSize = this.size + length
+    if (
+      this.inside &&
+      this.failure === null &&
+      this.borrowedBytes === source &&
+      this.borrowedTo === start &&
+      length > 0 &&
+      nextSize <= this.limits.maxPendingBytes &&
+      nextSize <= this.limits.highWaterMark
+    ) {
+      this.borrowedTo = start + length
+      this.size = nextSize
+      return
+    }
+
     this.add(source, start, length, true)
   }
 
