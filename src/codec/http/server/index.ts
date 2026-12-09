@@ -1,10 +1,13 @@
 import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
+import { HeadDeadline } from '../decoder/deadline/index.ts'
 import { HttpDecoderError } from '../decoder/error/index.ts'
 import type { HttpDecoderOptions } from '../decoder/object/index.ts'
 import { HttpRequestDecoder } from '../decoder/request/index.ts'
 import { HttpResponseEncoder } from '../encoder/response/index.ts'
 import { FullHttpResponse } from '../message/full/response/index.ts'
 import type { HttpObject } from '../message/index.ts'
+import { LastHttpContent } from '../message/last/index.ts'
+import { HttpResponse } from '../message/response/index.ts'
 import { HttpResponseStatus } from '../status/index.ts'
 import type { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
@@ -17,6 +20,16 @@ export type HttpServerCodecOptions = HttpDecoderOptions & {
    * Answer bad requests before closing, on by default
    */
   readonly answerBadRequests?: boolean
+
+  /**
+   * Milliseconds an idle keep-alive connection stays open between requests, 0 for off
+   */
+  readonly keepAliveTimeout?: number
+
+  /**
+   * Responses served on one connection before closing, 0 for unlimited
+   */
+  readonly maxRequestsPerConnection?: number
 }
 
 /**
@@ -132,11 +145,44 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   private readonly encoder: HttpResponseEncoder
 
   /**
+   * Idle timeout between responses in milliseconds, 0 for off
+   */
+  private readonly keepAliveTimeout: number
+
+  /**
+   * Completed responses allowed before closing, 0 for unlimited
+   */
+  private readonly maxRequestsPerConnection: number
+
+  /**
+   * Responses completed so far on this connection
+   */
+  private completedResponses: number
+
+  /**
+   * Whether the current response head is informational 1xx
+   */
+  private informational: boolean
+
+  /**
+   * Whether the channel should close right after flushing
+   */
+  private closeAfterFlush: boolean
+
+  /**
+   * Active keep-alive idle timer, or null
+   */
+  private idleTimer: Timer | null
+
+  /**
    * Sets up both halves
    * @param options limits for incoming requests
    */
   public constructor(options: HttpServerCodecOptions = {}) {
     super()
+
+    const reason = HttpServerCodec.refusal(options)
+    if (reason !== null) throw new RangeError(reason)
 
     const limits: HttpDecoderOptions = {
       ...options,
@@ -152,6 +198,30 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
       options.answerBadRequests === false
         ? new HttpRequestDecoder(limits)
         : new RefusingRequestDecoder(limits, this.encoder)
+    this.keepAliveTimeout = options.keepAliveTimeout ?? 0
+    this.maxRequestsPerConnection = options.maxRequestsPerConnection ?? 0
+    this.completedResponses = 0
+    this.informational = false
+    this.closeAfterFlush = false
+    this.idleTimer = null
+  }
+
+  /**
+   * Validates server codec limits before setup
+   * @param options caller settings
+   */
+  private static refusal(options: HttpServerCodecOptions): string | null {
+    const idle = options.keepAliveTimeout ?? 0
+    if (!Number.isFinite(idle) || idle < 0 || idle > HeadDeadline.longest) {
+      return 'Timeout is invalid'
+    }
+
+    const maxRequests = options.maxRequestsPerConnection ?? 0
+    if (!Number.isInteger(maxRequests) || maxRequests < 0) {
+      return 'Limit is invalid'
+    }
+
+    return null
   }
 
   /**
@@ -160,6 +230,8 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param message raw bytes, usually
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
+    if (this.idleTimer !== null) this.disarmIdle()
+
     this.decoder.channelRead(context, message)
   }
 
@@ -168,6 +240,7 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param context the handler's context
    */
   public override channelInactive(context: HandlerContext): void {
+    this.disarmIdle()
     this.decoder.channelInactive(context)
   }
 
@@ -176,6 +249,7 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param context where the leftovers go
    */
   public handlerRemoved(context: HandlerContext): void {
+    this.disarmIdle()
     this.decoder.handlerRemoved(context)
   }
 
@@ -185,6 +259,90 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param message a response head, body chunk or full response
    */
   public override write(context: HandlerContext, message: unknown): void {
+    if (this.maxRequestsPerConnection === 0 && this.keepAliveTimeout === 0) {
+      this.encoder.write(context, message)
+      return
+    }
+
+    if (message instanceof HttpResponse) {
+      this.informational = message.status.code < 200
+      if (
+        !this.informational &&
+        this.maxRequestsPerConnection > 0 &&
+        this.completedResponses + 1 >= this.maxRequestsPerConnection
+      ) {
+        message.headers.set('Connection', 'close')
+      }
+    }
+
     this.encoder.write(context, message)
+
+    const finished =
+      (message instanceof FullHttpResponse ||
+        message instanceof LastHttpContent) &&
+      this.encoder.idle
+    if (!finished) return
+
+    if (this.informational) {
+      this.informational = false
+      return
+    }
+
+    if (this.maxRequestsPerConnection > 0) {
+      this.completedResponses += 1
+      if (this.completedResponses >= this.maxRequestsPerConnection) {
+        this.closeAfterFlush = true
+      }
+    }
+
+    if (this.keepAliveTimeout > 0 && !this.closeAfterFlush) {
+      this.armIdle(context)
+    }
+  }
+
+  /**
+   * Flushes outbound bytes and closes after the final allowed response
+   * @param context where the flush goes
+   */
+  public override flush(context: HandlerContext): void {
+    context.flush()
+    if (!this.closeAfterFlush) return
+
+    this.closeAfterFlush = false
+    this.disarmIdle()
+    void context.close()
+  }
+
+  /**
+   * Cancels any keep-alive timer before closing
+   * @param context where the close goes
+   */
+  public override close(context: HandlerContext): void {
+    this.disarmIdle()
+    void context.close()
+  }
+
+  /**
+   * Starts the keep-alive idle timer for the next request
+   * @param context channel slot to close on expiry
+   */
+  private armIdle(context: HandlerContext): void {
+    this.disarmIdle()
+    const timer = setTimeout((): void => {
+      this.idleTimer = null
+      if (context.channel.isActive) void context.close()
+    }, this.keepAliveTimeout)
+    timer.unref()
+    this.idleTimer = timer
+  }
+
+  /**
+   * Clears any pending keep-alive idle timer
+   */
+  private disarmIdle(): void {
+    if (this.idleTimer === null) return
+
+    clearTimeout(this.idleTimer)
+    this.idleTimer = null
   }
 }

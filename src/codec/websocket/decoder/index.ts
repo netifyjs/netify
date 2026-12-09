@@ -29,6 +29,11 @@ export type WebSocketDecoderOptions = {
   readonly maxFramePayloadLength?: number
 
   /**
+   * Cumulative bytes allowed across fragmented messages, 16x frame cap by default
+   */
+  readonly maxMessagePayloadLength?: number
+
+  /**
    * Unmask and slice frames in the read buffer, on by default
    */
   readonly inPlace?: boolean
@@ -75,6 +80,12 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   public static readonly defaultMaxFramePayloadLength: number = 65536
 
   /**
+   * Whether the host stores 32 bit words little endian
+   */
+  private static readonly littleEndian: boolean =
+    new Uint8Array(Uint32Array.of(1).buffer)[0] === 1
+
+  /**
    * Throws on bad UTF-8, used for close reasons
    */
   private static readonly utf8: TextDecoder = new TextDecoder('utf-8', {
@@ -95,6 +106,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   private readonly maxFramePayloadLength: number
 
   /**
+   * Cumulative payload cap across fragmented messages
+   */
+  private readonly maxMessagePayloadLength: number
+
+  /**
    * Whether frames are slices of the read buffer
    */
   private readonly inPlace: boolean
@@ -103,6 +119,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
    * Set between the first fragment and the final one
    */
   private fragmented: boolean
+
+  /**
+   * Cumulative bytes read in the current fragmented message
+   */
+  private messagePayloadLength: number
 
   /**
    * Once set, every later byte is thrown away
@@ -141,12 +162,21 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       throw new RangeError('Frame limit is invalid')
     }
 
+    const messageLimit =
+      options.maxMessagePayloadLength ??
+      Math.min(limit * 16, Number.MAX_SAFE_INTEGER)
+    if (!Number.isSafeInteger(messageLimit) || messageLimit <= 0) {
+      throw new RangeError('Message limit is invalid')
+    }
+
     super(ByteToMessageDecoder.sized({}, limit + 14))
 
     this.expectMaskedFrames = options.expectMaskedFrames
     this.maxFramePayloadLength = limit
+    this.maxMessagePayloadLength = messageLimit
     this.inPlace = options.inPlace ?? true
     this.fragmented = false
+    this.messagePayloadLength = 0
     this.failed = false
     this.closed = false
     this.textual = false
@@ -230,6 +260,13 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       }
     } else if (shortLength === 126) {
       length = ((bytes[at + 2] ?? 0) << 8) | (bytes[at + 3] ?? 0)
+      if (length < 126) {
+        throw new CorruptedFrameError(
+          'Frame length is not minimal',
+          WebSocketCloseStatus.PROTOCOL_ERROR.code,
+        )
+      }
+
       if (length > this.maxFramePayloadLength) {
         throw new CorruptedFrameError(
           'Frame is too large',
@@ -238,6 +275,16 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       }
     } else {
       length = this.payloadLength(input, start + 2, shortLength)
+    }
+
+    if (
+      !WebSocketFrameDecoder.isControl(head.opcode) &&
+      this.messagePayloadLength + length > this.maxMessagePayloadLength
+    ) {
+      throw new CorruptedFrameError(
+        'Message is too large',
+        WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+      )
     }
 
     if (readable < headerLength + length) return null
@@ -297,6 +344,42 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     const third = bytes[keyAt + 2] ?? 0
     const fourth = bytes[keyAt + 3] ?? 0
     const start = keyAt + 4
+
+    if (length >= 32) {
+      const absStart = bytes.byteOffset + start
+      const head = (4 - (absStart & 3)) & 3
+      for (let index = 0; index < head; index++) {
+        const part = index === 0 ? first : index === 1 ? second : third
+        bytes[start + index] = (bytes[start + index] ?? 0) ^ part
+      }
+
+      const r0 =
+        head === 0 ? first : head === 1 ? second : head === 2 ? third : fourth
+      const r1 =
+        head === 0 ? second : head === 1 ? third : head === 2 ? fourth : first
+      const r2 =
+        head === 0 ? third : head === 1 ? fourth : head === 2 ? first : second
+      const r3 =
+        head === 0 ? fourth : head === 1 ? first : head === 2 ? second : third
+      const word = WebSocketFrameDecoder.littleEndian
+        ? (r0 | (r1 << 8) | (r2 << 16) | (r3 << 24)) >>> 0
+        : ((r0 << 24) | (r1 << 16) | (r2 << 8) | r3) >>> 0
+      const words = (length - head) >>> 2
+      const view = new Uint32Array(bytes.buffer, absStart + head, words)
+      for (let index = 0; index < words; index++) {
+        view[index] = (view[index] ?? 0) ^ word
+      }
+
+      for (let index = head + (words << 2); index < length; index++) {
+        const byte = index & 3
+        const part =
+          byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+        bytes[start + index] = (bytes[start + index] ?? 0) ^ part
+      }
+
+      return
+    }
+
     const whole = length - (length & 3)
 
     let index = 0
@@ -334,6 +417,38 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     const start = keyAt + 4
     const payload = new Uint8Array(length)
     const whole = length - (length & 3)
+
+    if (length >= 32) {
+      const absStart = bytes.byteOffset + start
+      if ((absStart & 3) === 0) {
+        const words = length >>> 2
+        const word = WebSocketFrameDecoder.littleEndian
+          ? (first | (second << 8) | (third << 16) | (fourth << 24)) >>> 0
+          : ((first << 24) | (second << 16) | (third << 8) | fourth) >>> 0
+        const src = new Uint32Array(bytes.buffer, absStart, words)
+        const dst = new Uint32Array(payload.buffer, 0, words)
+        for (let index = 0; index < words; index++) {
+          dst[index] = (src[index] ?? 0) ^ word
+        }
+      } else {
+        const word =
+          (first | (second << 8) | (third << 16) | (fourth << 24)) >>> 0
+        const src = new DataView(bytes.buffer, absStart, length)
+        const dst = new DataView(payload.buffer, 0, length)
+        for (let index = 0; index < whole; index += 4) {
+          dst.setUint32(index, src.getUint32(index, true) ^ word, true)
+        }
+      }
+
+      for (let index = whole; index < length; index++) {
+        const byte = index & 3
+        const part =
+          byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+        payload[index] = (bytes[start + index] ?? 0) ^ part
+      }
+
+      return payload
+    }
 
     let index = 0
     for (; index < whole; index += 4) {
@@ -418,21 +533,52 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     index: number,
     shortLength: number,
   ): number {
-    const length =
-      shortLength === 126
-        ? input.getUint16(index)
-        : shortLength === 127
-          ? input.getUint64(index)
-          : shortLength
+    if (shortLength === 126) {
+      const length = input.getUint16(index)
+      if (length < 126) {
+        throw new CorruptedFrameError(
+          'Frame length is not minimal',
+          WebSocketCloseStatus.PROTOCOL_ERROR.code,
+        )
+      }
 
-    if (length > this.maxFramePayloadLength) {
+      if (length > this.maxFramePayloadLength) {
+        throw new CorruptedFrameError(
+          'Frame is too large',
+          WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+        )
+      }
+
+      return length
+    }
+
+    if (shortLength === 127) {
+      const length = input.getUint64(index)
+      if (length <= 0xffffn || (length & (1n << 63n)) !== 0n) {
+        throw new CorruptedFrameError(
+          'Frame length is invalid',
+          WebSocketCloseStatus.PROTOCOL_ERROR.code,
+        )
+      }
+
+      if (length > BigInt(this.maxFramePayloadLength)) {
+        throw new CorruptedFrameError(
+          'Frame is too large',
+          WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+        )
+      }
+
+      return Number(length)
+    }
+
+    if (shortLength > this.maxFramePayloadLength) {
       throw new CorruptedFrameError(
         'Frame is too large',
         WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
       )
     }
 
-    return Number(length)
+    return shortLength
   }
 
   /**
@@ -448,7 +594,13 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   ): WebSocketFrame {
     const final = head.finalFragment
 
-    if (!WebSocketFrameDecoder.isControl(head.opcode)) this.fragmented = !final
+    if (!WebSocketFrameDecoder.isControl(head.opcode)) {
+      this.fragmented = !final
+      this.messagePayloadLength = final
+        ? 0
+        : this.messagePayloadLength + content.readableBytes
+    }
+
     switch (head.opcode) {
       case WebSocketOpcode.TEXT:
         this.checkText(bytes ?? content.toUint8Array(), final)

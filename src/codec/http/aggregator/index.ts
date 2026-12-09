@@ -120,17 +120,19 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
     this.discarding = false
     this.message = null
 
-    const length = message.contentLength()
-    if (
-      message instanceof HttpRequest &&
-      length !== null &&
-      length > this.maxContentLength
-    ) {
+    const length = message.headers.hasContentLength
+      ? message.contentLength()
+      : null
+    if (length !== null && length > this.maxContentLength) {
       this.oversized(context, message, true)
       return
     }
 
-    if (message instanceof HttpRequest && this.expectsContinue(message)) {
+    if (
+      message instanceof HttpRequest &&
+      message.headers.hasExpect &&
+      this.expectsContinue(message)
+    ) {
       message.headers.remove('expect')
       context.writeAndFlush(new FullHttpResponse(HttpResponseStatus.CONTINUE))
     }
@@ -166,23 +168,34 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
       return
     }
 
+    if (this.content === null && last) {
+      const full = this.complete(message, content.content, content.rawTrailers)
+      this.message = null
+      context.fireChannelRead(full)
+      return
+    }
+
     if (content.content.isReadable()) {
       this.content ??= ByteBuf.allocate(
         Math.max(
           size,
-          Math.min(this.expected, HttpObjectAggregator.initialCapacity),
+          Math.min(
+            this.expected,
+            HttpObjectAggregator.initialCapacity,
+            this.maxContentLength,
+          ),
         ),
         this.maxContentLength,
       )
       this.content.writeBytes(content.content)
     }
 
-    if (!(content instanceof LastHttpContent)) return
+    if (!last) return
 
     const full = this.complete(
       message,
       this.content ?? ByteBuf.allocate(0),
-      content.trailers,
+      content.rawTrailers,
     )
     this.message = null
     this.content = null
@@ -193,12 +206,12 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
    * Puts the full message together, swapping chunked encoding for a Content-Length
    * @param message head the body belongs to
    * @param content the whole body
-   * @param trailers from the last chunk
+   * @param trailers from the last chunk, or null
    */
   private complete(
     message: HttpMessage,
     content: ByteBuf,
-    trailers: HttpHeaders,
+    trailers: HttpHeaders | null,
   ): FullHttpMessage {
     const full =
       message instanceof HttpResponse
@@ -207,15 +220,15 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
             content,
             message.version,
             message.headers,
-            trailers,
+            trailers ?? undefined,
           )
         : HttpObjectAggregator.completeRequest(message, content, trailers)
 
-    if (full.headers.has('transfer-encoding') && full.isChunked()) {
+    if (full.headers.hasTransferEncoding && full.isChunked()) {
       full.headers.remove('transfer-encoding')
     }
 
-    if (!full.headers.has('content-length')) {
+    if (!full.headers.hasContentLength) {
       full.setContentLength(content.readableBytes)
     }
 
@@ -226,12 +239,12 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
    * Request half of complete
    * @param message should be a request head
    * @param content the whole body
-   * @param trailers from the last chunk
+   * @param trailers from the last chunk, or null
    */
   private static completeRequest(
     message: HttpMessage,
     content: ByteBuf,
-    trailers: HttpHeaders,
+    trailers: HttpHeaders | null,
   ): FullHttpRequest {
     if (!(message instanceof HttpRequest)) {
       throw new DecoderError('Message is unsupported')
@@ -243,7 +256,7 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
       content,
       message.version,
       message.headers,
-      trailers,
+      trailers ?? undefined,
     )
   }
 

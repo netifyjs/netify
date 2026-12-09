@@ -2,6 +2,9 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   HttpHeaders,
+  HttpMethod,
+  HttpRequest,
+  HttpResponseStatus,
   type HeaderEntry,
 } from '../../../../src/codec/http/index.ts'
 
@@ -29,8 +32,26 @@ describe('HttpHeaders', (): void => {
 
     const badName = (): unknown => headers.add('Bad Name', 'x')
     const badValue = (): unknown => headers.add('X', 'a\r\nInjected: 1')
+    const badControl = (): unknown => headers.add('X', 'a\x07b')
+    const badDel = (): unknown => headers.add('X', 'a\x7fb')
+    const badPhrase = (): HttpResponseStatus =>
+      new HttpResponseStatus(200, 'OK\x07')
+    const conflicting = new HttpRequest(HttpMethod.POST, '/')
+    conflicting.headers.add('Content-Length', '5').add('Content-Length', '6')
+    const matching = new HttpRequest(HttpMethod.POST, '/')
+    matching.headers.add('Content-Length', ' 5 ').add('Content-Length', '\t5')
+    const exoticSpace = new HttpRequest(HttpMethod.POST, '/')
+    exoticSpace.headers.add('Content-Length', '\u00a05')
 
     expect<() => unknown>(badName).toThrow('Header name is invalid')
     expect<() => unknown>(badValue).toThrow('Header value is invalid')
+    expect<() => unknown>(badControl).toThrow('Header value is invalid')
+    expect<() => unknown>(badDel).toThrow('Header value is invalid')
+    expect<() => HttpResponseStatus>(badPhrase).toThrow(
+      'Reason phrase is invalid',
+    )
+    expect<number | null>(conflicting.contentLength()).toBeNull()
+    expect<number | null>(matching.contentLength()).toBe(5)
+    expect<number | null>(exoticSpace.contentLength()).toBeNull()
   })
 })

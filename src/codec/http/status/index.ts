@@ -152,7 +152,7 @@ export class HttpResponseStatus {
   public readonly reasonPhrase: string
 
   /**
-   * Builds a status, throwing on a bad code or a phrase with line breaks
+   * Builds a status, throwing on a bad code or a phrase with control characters
    * @param code between 100 and 999
    * @param reasonPhrase text after the code
    */
@@ -161,8 +161,11 @@ export class HttpResponseStatus {
       throw new RangeError('Status code is invalid')
     }
 
-    if (/[\r\n]/.test(reasonPhrase)) {
-      throw new TypeError('Reason phrase is invalid')
+    for (let index = 0; index < reasonPhrase.length; index++) {
+      const char = reasonPhrase.charCodeAt(index)
+      if ((char < 0x20 && char !== 0x09) || char === 0x7f) {
+        throw new TypeError('Reason phrase is invalid')
+      }
     }
 
     this.code = code

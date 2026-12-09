@@ -30,6 +30,13 @@ export class ByteBufPool {
   }
 
   /**
+   * Whether released buffers are discarded rather than cached
+   */
+  public get isDiscard(): boolean {
+    return this.limit === 0
+  }
+
+  /**
    * A free buffer, or null
    */
   public take(): ByteBuf | null {

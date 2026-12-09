@@ -147,7 +147,7 @@ class ScriptedSocket implements WebSocketSink, TopicPublisher {
    */
   private take(message: Uint8Array | string): number {
     const status = this.script.shift() ?? 1
-    if (status !== 0) this.sent.push(message)
+    if (status !== 0 || message.length === 0) this.sent.push(message)
 
     return status
   }
@@ -327,5 +327,34 @@ describe('WebSocketOutbound', (): void => {
     expect<boolean>(parked).toBe(true)
     expect<boolean>(unparked).toBe(true)
     expect<boolean>(outbound.isParked).toBe(true)
+  })
+
+  test('flushes empty writes, bounds them and counts UTF-8 string bytes', async (): Promise<void> => {
+    const socket = new ScriptedSocket()
+    const { outbound } = build(socket)
+    socket.script.push(0, 0)
+
+    outbound.write(new Uint8Array(0))
+    outbound.write('')
+    outbound.flush()
+    await outbound.flushed()
+
+    expect<number>(socket.sent.length).toBe(2)
+    expect<number>(outbound.pendingBytes).toBe(0)
+    expect<number>(outbound.writtenBytes).toBe(0)
+
+    const flooded = new ScriptedSocket()
+    const capped = build(flooded)
+    for (let index = 0; index <= limits.maxPendingBytes; index++) {
+      capped.outbound.write(new Uint8Array(0))
+    }
+
+    expect<Error[]>(capped.failures).toEqual([new QueueFullError()])
+
+    const unicode = new ScriptedSocket()
+    const multibyte = build(unicode)
+    multibyte.outbound.write('🚀'.repeat(70))
+
+    expect<Error[]>(multibyte.failures).toEqual([new QueueFullError()])
   })
 })

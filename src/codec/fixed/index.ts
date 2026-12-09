@@ -32,7 +32,7 @@ export class FixedLengthFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
   }
 
   /**
-   * Slices off one frame once enough bytes are in
+   * Slices off every whole frame that has arrived
    * @param context unused here
    * @param input bytes gathered so far
    * @param out where finished frames go
@@ -42,8 +42,21 @@ export class FixedLengthFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     input: ByteBuf,
     out: ByteBuf[],
   ): void {
-    if (input.isReadable(this.frameLength)) {
+    while (input.isReadable(this.frameLength)) {
       out.push(this.takeFrame(input, this.frameLength))
     }
+  }
+
+  /**
+   * Puts the reader back at the start of a frame sliced from input
+   * @param input the buffer
+   * @param frame the frame
+   */
+  protected override rewind(input: ByteBuf, frame: ByteBuf): boolean {
+    const start = frame.arrayOffset - input.arrayOffset
+    if (frame.array !== input.array || start < 0) return false
+
+    input.readerIndex = start
+    return true
   }
 }

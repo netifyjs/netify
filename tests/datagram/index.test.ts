@@ -283,6 +283,30 @@ describe('DatagramBootstrap', (): void => {
     expect<number>(client.droppedPackets).toBe(1)
     expect<boolean>(client.isActive).toBe(true)
     expect<string[]>(server.texts()).toEqual(['a'.repeat(40), 'b'.repeat(40)])
+
+    const zeroServer = new PacketCollector()
+    const zeroTarget = (await bind(zeroServer)).localAddress
+    const zeroClient = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger(), maxPendingBytes: 4 })
+      .handler((child: Channel): void => {
+        child.pipeline.addLast<PacketCollector>(
+          'collector',
+          new PacketCollector(),
+        )
+      })
+      .bind({ hostname })
+    channels.push(zeroClient)
+
+    for (let index = 0; index < 6; index++) {
+      zeroClient.write(new DatagramPacket(new Uint8Array(0), zeroTarget))
+    }
+
+    zeroClient.flush()
+    await zeroClient.flushed()
+    await zeroServer.waitFor(4)
+
+    expect<number>(zeroClient.droppedPackets).toBe(2)
+    expect<number>(zeroServer.packets.length).toBe(4)
   })
 
   test('drops packets past the read backlog and keeps the socket open', async (): Promise<void> => {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -442,6 +442,9 @@ describe('ShardLink', (): void => {
       { unix: join(folder, 'shard-1.sock') },
     ]
     const old = await ShardLink.open({ id: 0, peers })
+    expect<number>(statSync(join(folder, 'shard-0.sock')).mode & 0o777).toBe(
+      0o600,
+    )
     const fresh = await ShardLink.open({ id: 0, peers })
     const other = await ShardLink.open({ id: 1, peers })
     fresh.handle('add', (data: unknown): number => Number(data) + 1)
@@ -555,4 +558,23 @@ describe('ShardLink', (): void => {
       'shard 2 for 0 hi',
     )
   }, 30000)
+
+  test('refuses non-loopback bind without a secret', async (): Promise<void> => {
+    const port = 33000 + Math.floor(Math.random() * 1000)
+    const firstError = await ShardLink.open({
+      id: 0,
+      peers: [{ hostname: '0.0.0.0', port }],
+    }).catch((error: unknown): unknown => error)
+    expect<string>(firstError instanceof Error ? firstError.message : '').toBe(
+      'Secret is missing',
+    )
+
+    const secondError = await ShardLink.open({
+      id: 0,
+      peers: [{ hostname: '::', port: port + 1 }],
+    }).catch((error: unknown): unknown => error)
+    expect<string>(
+      secondError instanceof Error ? secondError.message : '',
+    ).toBe('Secret is missing')
+  })
 })

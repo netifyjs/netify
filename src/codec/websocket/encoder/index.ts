@@ -35,6 +35,12 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   }
 
   /**
+   * Whether the host stores 32 bit words little endian
+   */
+  private static readonly littleEndian: boolean =
+    new Uint8Array(Uint32Array.of(1).buffer)[0] === 1
+
+  /**
    * Pool of random bytes for mask keys
    */
   private static readonly entropy: Uint8Array = new Uint8Array(4096)
@@ -56,7 +62,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   }
 
   /**
-   * Masks while copying, four bytes at a time with a tail loop for the rest
+   * Masks while copying, 32 bits at a time for larger payloads
    * @param source payload to read from
    * @param target buffer to write into
    * @param offset first byte to write in the target
@@ -79,6 +85,74 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     const third = key[start + 2] ?? 0
     const fourth = key[start + 3] ?? 0
     const whole = length - (length & 3)
+
+    if (length >= 32) {
+      const absSrc = source.byteOffset + from
+      const absDst = target.byteOffset + offset
+      if ((absSrc & 3) === (absDst & 3)) {
+        const head = (4 - (absDst & 3)) & 3
+        for (let index = 0; index < head; index++) {
+          const part = index === 0 ? first : index === 1 ? second : third
+          target[offset + index] = (source[from + index] ?? 0) ^ part
+        }
+
+        const r0 =
+          head === 0 ? first : head === 1 ? second : head === 2 ? third : fourth
+        const r1 =
+          head === 0 ? second : head === 1 ? third : head === 2 ? fourth : first
+        const r2 =
+          head === 0 ? third : head === 1 ? fourth : head === 2 ? first : second
+        const r3 =
+          head === 0 ? fourth : head === 1 ? first : head === 2 ? second : third
+        const word = WebSocketFrameEncoder.littleEndian
+          ? (r0 | (r1 << 8) | (r2 << 16) | (r3 << 24)) >>> 0
+          : ((r0 << 24) | (r1 << 16) | (r2 << 8) | r3) >>> 0
+        const words = (length - head) >>> 2
+        const dst = new Uint32Array(target.buffer, absDst + head, words)
+        if (source === target && from === offset) {
+          for (let index = 0; index < words; index++) {
+            dst[index] = (dst[index] ?? 0) ^ word
+          }
+        } else {
+          const src = new Uint32Array(source.buffer, absSrc + head, words)
+          for (let index = 0; index < words; index++) {
+            dst[index] = (src[index] ?? 0) ^ word
+          }
+        }
+
+        for (let index = head + (words << 2); index < length; index++) {
+          const byte = index & 3
+          const part =
+            byte === 0
+              ? first
+              : byte === 1
+                ? second
+                : byte === 2
+                  ? third
+                  : fourth
+          target[offset + index] = (source[from + index] ?? 0) ^ part
+        }
+
+        return
+      }
+
+      const word =
+        (first | (second << 8) | (third << 16) | (fourth << 24)) >>> 0
+      const src = new DataView(source.buffer, absSrc, length)
+      const dst = new DataView(target.buffer, absDst, length)
+      for (let index = 0; index < whole; index += 4) {
+        dst.setUint32(index, src.getUint32(index, true) ^ word, true)
+      }
+
+      for (let index = whole; index < length; index++) {
+        const byte = index & 3
+        const part =
+          byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+        target[offset + index] = (source[from + index] ?? 0) ^ part
+      }
+
+      return
+    }
 
     let index = 0
     for (; index < whole; index += 4) {

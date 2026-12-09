@@ -44,6 +44,7 @@ export class FirstReadHandler extends InboundHandlerAdapter {
       )
       void context.channel.abort()
     }, this.timeout)
+    this.timer.unref()
 
     context.fireChannelActive()
   }
@@ -66,6 +67,13 @@ export class FirstReadHandler extends InboundHandlerAdapter {
   public override channelInactive(context: HandlerContext): void {
     this.stop()
     context.fireChannelInactive()
+  }
+
+  /**
+   * Clears the clock on removal
+   */
+  public handlerRemoved(): void {
+    this.stop()
   }
 
   /**

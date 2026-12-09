@@ -3,9 +3,11 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import {
   InboundHandlerAdapter,
   type HandlerContext,
+  type InboundHandler,
 } from '../../src/channel/index.ts'
 import {
   DatagramBootstrap,
+  DatagramPacket,
   type DatagramChannel,
 } from '../../src/datagram/index.ts'
 import {
@@ -380,7 +382,7 @@ describe('ReliableHandler', (): void => {
       peer.send(0, new Uint8Array(200 * 1024))
     }).toThrow('Message is too large')
     expect<string>(refusal.message).toBe('Lanes do not match')
-    expect<string[]>(serverInbox.errors).toEqual(['Lanes do not match'])
+    expect<string[]>(serverInbox.errors).toEqual([])
     expect<number | undefined>(replies[0]?.[0]).toBe(PacketKind.refuse)
     expect<number[]>([
       handler.snapshot().peers,
@@ -462,7 +464,7 @@ describe('ReliableHandler', (): void => {
       'Error: Encryption does not match',
       'Error: Connection was refused',
     ])
-    expect<string[]>(plainInbox.errors).toEqual(['Encryption does not match'])
+    expect<string[]>(plainInbox.errors).toEqual([])
     expect<string>(refusalMessage(replies[1]?.[9] ?? 0)).toBe('Key was refused')
   })
 
@@ -600,5 +602,78 @@ describe('ReliableBootstrap', (): void => {
     expect<unknown>(wrongKey.cause).toEqual(
       new Error('Server key does not match'),
     )
+  })
+
+  test('enforces early admit filter and maxChallengesPerSecond on incoming connects', async (): Promise<void> => {
+    const seen: string[] = []
+    let allow = false
+    const server = await new ReliableBootstrap()
+      .options({
+        /**
+         * Rejects new addresses before issuing cookies
+         */
+        admit: (address: string): boolean => {
+          seen.push(address)
+          return allow
+        },
+        /**
+         * Caps outbound stateless challenges
+         */
+        maxChallengesPerSecond: 1,
+      })
+      .bind({ hostname })
+    channels.push(server.channel)
+
+    const replies: Uint8Array[] = []
+    const probe = await new DatagramBootstrap()
+      .options({
+        /**
+         * Quiet logger
+         */
+        logger: new MemoryLogger(),
+      })
+      .handler((channel: DatagramChannel): void => {
+        channel.pipeline.addLast<InboundHandler>('tap', {
+          /**
+           * Collects challenge packets
+           * @param context unused
+           * @param message datagram packet
+           */
+          channelRead: (_context: HandlerContext, message: unknown): void => {
+            if (message instanceof DatagramPacket) {
+              replies.push(message.content.toUint8Array())
+            }
+          },
+        })
+      })
+      .bind({ hostname, port: 0 })
+    channels.push(probe)
+
+    const terms = Terms.of(ReliableHandler.defaultLanes, 1024, 1200, 256 * 1024)
+    const target = { hostname, port: server.channel.localAddress.port }
+
+    probe.writeAndFlush(
+      new DatagramPacket(connectPacket(101, 0, null, null, terms), target),
+    )
+    await Bun.sleep(30)
+    expect<string[]>(seen).toEqual([hostname])
+    expect<number>(replies.length).toBe(0)
+    expect<number>(server.handler.snapshot().handshakesRefused).toBe(1)
+
+    allow = true
+    probe.writeAndFlush(
+      new DatagramPacket(connectPacket(102, 0, null, null, terms), target),
+    )
+    probe.writeAndFlush(
+      new DatagramPacket(connectPacket(103, 0, null, null, terms), target),
+    )
+    probe.writeAndFlush(
+      new DatagramPacket(connectPacket(104, 0, null, null, terms), target),
+    )
+    await Bun.sleep(40)
+
+    expect<number>(replies.length).toBe(1)
+    expect<number | undefined>(replies[0]?.[0]).toBe(PacketKind.challenge)
+    expect<number>(server.handler.snapshot().handshakesRefused).toBe(3)
   })
 })

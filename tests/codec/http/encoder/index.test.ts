@@ -1,7 +1,10 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 
+import { ByteBuf } from '../../../../src/buffer/index.ts'
+import type { HandlerContext } from '../../../../src/channel/index.ts'
 import {
   FullHttpRequest,
+  FullHttpResponse,
   HttpContent,
   HttpHeaders,
   HttpMethod,
@@ -55,5 +58,41 @@ describe('HttpResponseEncoder', (): void => {
     )
     expect<boolean>(error instanceof EncoderError).toBe(true)
     expect<string[]>(stray.errors()).toEqual(['Content is unexpected'])
+  })
+
+  test('stages the head and forwards large plain bodies without allocating a ByteBuf', async (): Promise<void> => {
+    const direct = new Harness(new HttpResponseEncoder())
+    const fallback = new Harness(new HttpResponseEncoder())
+    fallback.channel.pipeline.addFirst('between', {
+      /**
+       * Forces the fallback path by sitting between encoder and socket
+       * @param context where the write carries on
+       * @param message passed through untouched
+       */
+      write: (context: HandlerContext, message: unknown): void => {
+        context.write(message)
+      },
+    })
+    const body = 'x'.repeat(10_000)
+    const build = (): FullHttpResponse => {
+      const response = new FullHttpResponse(HttpResponseStatus.OK, body)
+      response.setContentLength(body.length)
+      response.headers.set('Content-Type', 'text/plain')
+      return response
+    }
+
+    const allocate = spyOn(ByteBuf, 'allocate')
+    direct.channel.writeAndFlush(build())
+    const directAllocations = allocate.mock.calls.length
+    allocate.mockRestore()
+
+    fallback.channel.writeAndFlush(build())
+    await Promise.all([direct.channel.flushed(), fallback.channel.flushed()])
+
+    expect<number>(directAllocations).toBe(0)
+    expect<string>(direct.transport.text()).toBe(fallback.transport.text())
+    expect<string>(direct.transport.text()).toBe(
+      `HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nContent-Type: text/plain\r\n\r\n${body}`,
+    )
   })
 })

@@ -26,5 +26,23 @@ describe('PacketCipher', (): void => {
     )
     expect<boolean[]>(opened).toEqual([true, true, true, false, false])
     expect<Uint8Array | null>(receiver.open(newer)).toBeNull()
+
+    const fresh = sender.seal(packet)
+    const tampered = fresh.slice()
+    tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 1
+    const replaysBefore = receiver.replays
+
+    expect<Uint8Array | null>(receiver.open(tampered)).toBeNull()
+    expect<number>(receiver.replays).toBe(replaysBefore)
+    expect<Uint8Array | null>(receiver.open(fresh)).not.toBeNull()
+
+    const overflow = fresh.slice()
+    overflow[13] = 0x20
+    expect<Uint8Array | null>(receiver.open(overflow)).toBeNull()
+    expect<number>(receiver.replays).toBe(replaysBefore + 1)
+
+    expect<() => PacketCipher>((): PacketCipher =>
+      PacketCipher.derive(client, new Uint8Array(16), salt, true),
+    ).toThrow('Key exchange failed')
   })
 })

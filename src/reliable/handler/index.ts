@@ -188,6 +188,21 @@ export type ReliableOptions = {
    * Fake loss and lag, off by default
    */
   readonly simulate?: SimulateOptions
+
+  /**
+   * Early admission filter checked on new remote addresses before issuing cookies
+   */
+  readonly admit?: (address: string) => boolean
+
+  /**
+   * Inbound data packets per second allowed per peer, 0 for unlimited
+   */
+  readonly maxPacketsPerSecond?: number
+
+  /**
+   * Outbound stateless challenge packets per second across all peers, 0 for unlimited
+   */
+  readonly maxChallengesPerSecond?: number
 }
 
 /**
@@ -333,6 +348,21 @@ type Settings = {
    * Same as ReliableOptions.simulate, or null
    */
   readonly simulate: Required<SimulateOptions> | null
+
+  /**
+   * Same as ReliableOptions.admit, or null
+   */
+  readonly admit: ((address: string) => boolean) | null
+
+  /**
+   * Same as ReliableOptions.maxPacketsPerSecond, 0 for unlimited
+   */
+  readonly maxPacketsPerSecond: number
+
+  /**
+   * Same as ReliableOptions.maxChallengesPerSecond, 0 for unlimited
+   */
+  readonly maxChallengesPerSecond: number
 }
 
 /**
@@ -432,6 +462,16 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * Hands out and checks connect cookies
    */
   private readonly cookies: CookieJar
+
+  /**
+   * Remaining outbound challenge tokens
+   */
+  private challengeTokens: number
+
+  /**
+   * Last timestamp the challenge token bucket refilled
+   */
+  private challengeRefilledAt: number
 
   /**
    * Pipeline slot, or null
@@ -550,6 +590,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         settings.maxPeersPerAddress * ReliableHandler.spendsPerPeer,
       ),
     )
+    this.challengeTokens = settings.maxChallengesPerSecond
+    this.challengeRefilledAt = performance.now()
     this.context = null
     this.timer = null
     this.ackTimer = null
@@ -648,6 +690,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
               jitter: simulate.jitter ?? 0,
               duplicate: simulate.duplicate ?? 0,
             },
+      admit: options.admit ?? null,
+      maxPacketsPerSecond: options.maxPacketsPerSecond ?? 0,
+      maxChallengesPerSecond: options.maxChallengesPerSecond ?? 0,
     }
   }
 
@@ -700,6 +745,40 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     }
 
     if (settings.maxSendRate < 0) return 'Send rate is negative'
+    if (
+      !Number.isFinite(settings.maxPacketsPerSecond) ||
+      settings.maxPacketsPerSecond < 0
+    ) {
+      return 'Packet rate is invalid'
+    }
+
+    if (
+      !Number.isFinite(settings.maxChallengesPerSecond) ||
+      settings.maxChallengesPerSecond < 0
+    ) {
+      return 'Challenge rate is invalid'
+    }
+
+    for (const lane of settings.lanes) {
+      if (
+        lane.maxQueuedBytes !== undefined &&
+        (!Number.isFinite(lane.maxQueuedBytes) || lane.maxQueuedBytes <= 0)
+      ) {
+        return 'Lane queue limit is invalid'
+      }
+
+      if (
+        lane.maxResends !== undefined &&
+        (!Number.isInteger(lane.maxResends) || lane.maxResends <= 0)
+      ) {
+        return 'Lane resend limit is invalid'
+      }
+
+      if (lane.priority !== undefined && !Number.isFinite(lane.priority)) {
+        return 'Lane priority is invalid'
+      }
+    }
+
     if (settings.maxPeersPerAddress < 1) return 'Peers per address is too low'
     return null
   }
@@ -928,6 +1007,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         congestion: settings.congestion,
         maxSendRate: settings.maxSendRate,
         pacing: settings.pacing,
+        maxPacketsPerSecond: settings.maxPacketsPerSecond,
       },
       this.wake,
     )
@@ -999,11 +1079,13 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    if (
-      bytes.length < connectSize ||
-      bytes[ConnectField.version] !== protocolVersion
-    ) {
-      const salt = readUint32(bytes, bytes.length < connectSize ? 5 : 6)
+    if (bytes.length < connectSize) {
+      this.malformed += 1
+      return
+    }
+
+    if (bytes[ConnectField.version] !== protocolVersion) {
+      const salt = readUint32(bytes, ConnectField.salt)
       this.refuse(context, sender, salt, RefuseReason.version)
       return
     }
@@ -1012,6 +1094,15 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     const existing = this.registry.find(sender)
     if (existing?.salt === salt) {
       this.sendAccept(context, existing)
+      return
+    }
+
+    if (
+      existing === undefined &&
+      this.settings.admit !== null &&
+      !this.settings.admit(sender.hostname)
+    ) {
+      this.handshakesRefused += 1
       return
     }
 
@@ -1029,6 +1120,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       ConnectField.cookie + cookieSize,
     )
     if (!this.cookies.verify(sender, salt, time, cookie)) {
+      if (
+        this.settings.maxChallengesPerSecond > 0 &&
+        !this.allowChallenge(now)
+      ) {
+        this.handshakesRefused += 1
+        return
+      }
+
       const issued = CookieJar.now()
       this.emit(
         context,
@@ -1049,9 +1148,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     if (reason !== 0) {
       this.cookies.spend(cookie, sender)
       this.refuse(context, sender, salt, reason)
-      if (reason === RefuseReason.full) return
+      return
+    }
 
-      context.fireExceptionCaught(new Error(refusalMessage(reason)))
+    if (!this.cookies.spend(cookie, sender)) {
+      this.refuse(context, sender, salt, RefuseReason.full)
       return
     }
 
@@ -1061,18 +1162,33 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       salt,
       this.terms.meet(theirs),
     )
-    const armed = this.arm(peer, bytes)
-    if (!this.cookies.spend(cookie, sender) || !armed) {
-      this.refuse(
-        context,
-        sender,
-        salt,
-        armed ? RefuseReason.full : RefuseReason.key,
-      )
+    if (!this.arm(peer, bytes)) {
+      this.refuse(context, sender, salt, RefuseReason.key)
       return
     }
 
     this.admit(context, peer, existing, now)
+  }
+
+  /**
+   * Consumes one token from the outbound challenge rate limiter
+   * @param now current time in ms
+   */
+  private allowChallenge(now: number): boolean {
+    const rate = this.settings.maxChallengesPerSecond
+    const elapsed = now - this.challengeRefilledAt
+    if (elapsed > 0) {
+      this.challengeTokens = Math.min(
+        rate,
+        this.challengeTokens + (rate * elapsed) / 1000,
+      )
+      this.challengeRefilledAt = now
+    }
+
+    if (this.challengeTokens < 1) return false
+
+    this.challengeTokens -= 1
+    return true
   }
 
   /**

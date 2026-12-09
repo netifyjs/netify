@@ -91,6 +91,11 @@ export type PeerOptions = {
    * Paces new sends to the path
    */
   readonly pacing: boolean
+
+  /**
+   * Maximum inbound data packets per second from this peer, 0 for unlimited
+   */
+  readonly maxPacketsPerSecond?: number
 }
 
 /**
@@ -378,6 +383,26 @@ export class ReliablePeer {
    * Send and receive state per lane
    */
   private readonly lanes: Lane[]
+
+  /**
+   * Lanes ordered by descending packing priority
+   */
+  private readonly sendOrder: readonly Lane[]
+
+  /**
+   * Inbound data packet rate cap per second, 0 for unlimited
+   */
+  private readonly maxPacketsPerSecond: number
+
+  /**
+   * Remaining inbound packet tokens
+   */
+  private inboundTokens: number
+
+  /**
+   * Last timestamp the inbound packet bucket refilled
+   */
+  private inboundRefilledAt: number
 
   /**
    * Settings from the handler
@@ -715,6 +740,11 @@ export class ReliablePeer {
   private carried: Outgoing[]
 
   /**
+   * Cleared carried arrays waiting for reuse
+   */
+  private readonly carriedPool: Outgoing[][]
+
+  /**
    * Messages from the packet being read
    */
   private reading: ReliableMessage[]
@@ -760,6 +790,10 @@ export class ReliablePeer {
     this.payloadSize = options.mtu - dataHeaderSize - messageHeaderSize
     this.maxFragments = Math.ceil(options.maxMessageSize / this.payloadSize)
     this.lanes = ReliablePeer.lanesOf(options, this.maxFragments)
+    this.sendOrder = ReliablePeer.orderLanes(this.lanes)
+    this.maxPacketsPerSecond = options.maxPacketsPerSecond ?? 0
+    this.inboundTokens = this.maxPacketsPerSecond
+    this.inboundRefilledAt = this.createdAt
     this.nextSequence = 0
     this.sentMask = sentStart - 1
     this.sentSequences = new Int32Array(sentStart).fill(-1)
@@ -827,6 +861,7 @@ export class ReliablePeer {
     this.scratch = new Uint8Array(options.mtu)
     this.cursor = 0
     this.carried = []
+    this.carriedPool = []
     this.reading = []
     this.readingLane = 0
     this.deliver = (content: Uint8Array): void => {
@@ -851,6 +886,38 @@ export class ReliablePeer {
     return options.lanes.map(
       (lane: LaneOptions): Lane => new Lane(lane, limits),
     )
+  }
+
+  /**
+   * Sorts lanes by descending priority while preserving index order for ties
+   * @param lanes peer lanes in index order
+   */
+  private static orderLanes(lanes: readonly Lane[]): readonly Lane[] {
+    let ordered = true
+    for (let index = 1; index < lanes.length; index++) {
+      if ((lanes[index]?.priority ?? 0) > (lanes[index - 1]?.priority ?? 0)) {
+        ordered = false
+        break
+      }
+    }
+
+    if (ordered) return lanes
+
+    return lanes
+      .map((lane: Lane, index: number): readonly [Lane, number] => [
+        lane,
+        index,
+      ])
+      .sort(
+        (
+          first: readonly [Lane, number],
+          second: readonly [Lane, number],
+        ): number => {
+          const diff = second[0].priority - first[0].priority
+          return diff !== 0 ? diff : first[1] - second[1]
+        },
+      )
+      .map((entry: readonly [Lane, number]): Lane => entry[0])
   }
 
   /**
@@ -911,7 +978,8 @@ export class ReliablePeer {
         ? 1
         : Math.ceil(bytes.length / this.payloadSize)
     const cost = bytes.length + pieces * Lane.messageOverhead
-    if (lane.queuedBytes + cost > this.options.maxQueuedBytes) {
+    const maxQueued = lane.maxQueuedBytes ?? this.options.maxQueuedBytes
+    if (lane.queuedBytes + cost > maxQueued) {
       return 'Send queue is full'
     }
 
@@ -955,6 +1023,10 @@ export class ReliablePeer {
     now: number,
     out: ReliableMessage[],
   ): ReceiptKind {
+    if (this.maxPacketsPerSecond > 0 && !this.allowInbound(now)) {
+      return Receipt.refused
+    }
+
     const cipher = this.cipher
     const replays = cipher === null ? 0 : cipher.replays
     const body = cipher === null ? bytes : cipher.open(bytes)
@@ -964,6 +1036,9 @@ export class ReliablePeer {
 
     const sequence = ((bytes[5] ?? 0) << 8) | (bytes[6] ?? 0)
     if (this.stale(sequence)) return Receipt.stale
+
+    const start = cipher === null ? dataHeaderSize : 0
+    if (!this.scan(body, start)) return Receipt.malformed
 
     this.lastReceivedAt = now
     if (((bytes[0] ?? 0) & ackFlag) !== 0) {
@@ -976,7 +1051,6 @@ export class ReliablePeer {
       this.acknowledgePackets(ack, bits, now)
     }
 
-    const start = cipher === null ? dataHeaderSize : 0
     this.reading = out
     const receipt = this.read(body, start)
     if (receipt !== Receipt.taken) return receipt
@@ -990,6 +1064,27 @@ export class ReliablePeer {
     }
 
     return receipt
+  }
+
+  /**
+   * Consumes one token from the inbound packet rate limiter
+   * @param now current time in ms
+   */
+  private allowInbound(now: number): boolean {
+    const rate = this.maxPacketsPerSecond
+    const elapsed = now - this.inboundRefilledAt
+    if (elapsed > 0) {
+      this.inboundTokens = Math.min(
+        rate,
+        this.inboundTokens + (rate * elapsed) / 1000,
+      )
+      this.inboundRefilledAt = now
+    }
+
+    if (this.inboundTokens < 1) return false
+
+    this.inboundTokens -= 1
+    return true
   }
 
   /**
@@ -1598,6 +1693,9 @@ export class ReliablePeer {
         this.congestionWindow + messages.length,
       )
     }
+
+    messages.length = 0
+    if (this.carriedPool.length < 64) this.carriedPool.push(messages)
   }
 
   /**
@@ -1634,6 +1732,52 @@ export class ReliablePeer {
       maxTimeout,
       Math.max(30, this.smoothed + 4 * this.variation),
     )
+  }
+
+  /**
+   * Checks every message header and length in a packet before mutating state
+   * @param bytes the packet or its opened body
+   * @param start where the first message begins
+   */
+  private scan(bytes: Uint8Array, start: number): boolean {
+    const end = bytes.length
+    let offset = start
+
+    while (offset < end) {
+      const head = bytes[offset] ?? 0
+      const lane = this.lanes[head & 0x7f]
+      if (lane === undefined || offset + 4 > end) return false
+
+      offset += 3
+      if ((head & fragmentFlag) !== 0) {
+        if (offset + 2 > end) return false
+
+        const index = bytes[offset] ?? 0
+        const count = bytes[offset + 1] ?? 0
+        offset += 2
+        if (!lane.reliable || count < 2 || index >= count) return false
+        if (count > this.maxFragments) return false
+      }
+
+      let length = 0
+      let shift = 0
+      let byte = 0x80
+      while ((byte & 0x80) !== 0) {
+        if (offset >= end || shift > 14) return false
+        byte = bytes[offset] ?? 0
+        offset += 1
+        length |= (byte & 0x7f) << shift
+        shift += 7
+      }
+
+      if (offset + length > end || length > this.options.maxMessageSize) {
+        return false
+      }
+
+      offset += length
+    }
+
+    return true
   }
 
   /**
@@ -1710,7 +1854,7 @@ export class ReliablePeer {
     }
 
     if (now >= this.nextResendAt) this.resend(now, out)
-    for (const lane of this.lanes) this.fresh(lane, now, out)
+    for (const lane of this.sendOrder) this.fresh(lane, now, out)
     this.seal(now, out)
 
     const owed = this.ackPending && (force || this.unacked >= 2)
@@ -1750,7 +1894,7 @@ export class ReliablePeer {
     let sent = false
     let expired = false
 
-    for (const lane of this.lanes) {
+    for (const lane of this.sendOrder) {
       const end = lane.flightEnd
       for (let id = lane.flightStart; id !== end; id = (id + 1) & 0xffff) {
         const message = lane.flying(id)
@@ -1886,7 +2030,9 @@ export class ReliablePeer {
 
     message.lastSent = now
     message.sends += 1
-    if (message.sends > this.options.maxResends) this.failed = true
+    const maxResends =
+      this.lanes[message.lane]?.maxResends ?? this.options.maxResends
+    if (message.sends > maxResends) this.failed = true
     this.carried.push(message)
   }
 
@@ -1936,7 +2082,7 @@ export class ReliablePeer {
       this.sentMessages[slot] = null
     } else {
       this.sentMessages[slot] = this.carried
-      this.carried = []
+      this.carried = this.carriedPool.pop() ?? []
     }
 
     this.nextSequence = (sequence + 1) & 0xffff

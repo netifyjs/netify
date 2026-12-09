@@ -11,6 +11,11 @@ export type ContentSource = ByteBuf | Uint8Array | string
  */
 export class HttpContent {
   /**
+   * Shared empty payload backing array
+   */
+  public static readonly empty: Uint8Array = new Uint8Array(0)
+
+  /**
    * Bytes in this chunk
    */
   public readonly content: ByteBuf
@@ -19,7 +24,7 @@ export class HttpContent {
    * Wraps bytes or text as a body chunk, empty by default
    * @param content bytes or text
    */
-  public constructor(content: ContentSource = new Uint8Array(0)) {
+  public constructor(content: ContentSource = HttpContent.empty) {
     this.content = HttpContent.bufferOf(content)
   }
 

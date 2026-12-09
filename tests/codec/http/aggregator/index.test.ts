@@ -16,7 +16,7 @@ describe('HttpObjectAggregator', (): void => {
     )
 
     await harness.feed(
-      'POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n',
+      'POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n',
       '2\r\nde\r\n0\r\nX-Trailer: t\r\n\r\n',
     )
 
@@ -40,10 +40,10 @@ describe('HttpObjectAggregator', (): void => {
     )
 
     await declared.feed(
-      'POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n0123456789GET /next HTTP/1.1\r\n\r\n',
+      'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n0123456789GET /next HTTP/1.1\r\nHost: x\r\n\r\n',
     )
     await chunked.feed(
-      'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n',
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n',
     )
 
     expect<string>(declared.transport.text()).toBe(
@@ -64,7 +64,7 @@ describe('HttpObjectAggregator', (): void => {
     const allocate = spyOn(ByteBuf, 'allocate')
 
     await harness.feed(
-      `POST / HTTP/1.1\r\nContent-Length: ${String(size)}\r\n\r\n`,
+      `POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${String(size)}\r\n\r\n`,
       'x'.repeat(100),
     )
     const reserved = Math.max(
@@ -90,7 +90,7 @@ describe('HttpObjectAggregator', (): void => {
     )
 
     await harness.feed(
-      'PUT / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n',
+      'PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n',
     )
     await harness.feed('ok')
 

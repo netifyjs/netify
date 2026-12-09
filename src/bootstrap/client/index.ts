@@ -39,6 +39,21 @@ export type UnixConnectOptions = {
 export type ConnectOptions = TcpConnectOptions | UnixConnectOptions
 
 /**
+ * Per-call options for Bootstrap.connect
+ */
+export type ConnectCallOptions = {
+  /**
+   * Cancels the pending connect if aborted
+   */
+  readonly signal?: AbortSignal
+
+  /**
+   * Runs on the channel ahead of the handler
+   */
+  readonly before?: ChannelSetup
+}
+
+/**
  * Socket settings for a client, TLS included
  */
 export type ClientOptions = {
@@ -46,6 +61,11 @@ export type ClientOptions = {
    * TLS settings, true for Bun's defaults
    */
   readonly tls?: TLSOptions | boolean
+
+  /**
+   * Milliseconds to wait for the connection to open, off by default
+   */
+  readonly connectTimeout?: number
 } & SocketOptions
 
 /**
@@ -92,26 +112,98 @@ export class Bootstrap {
   /**
    * Opens a connection, resolving once the channel is active
    * @param address TCP host and port, or a Unix socket path
-   * @param before runs on the channel ahead of the handler, or null
+   * @param options abort signal, pre-handler setup or null
    */
   public async connect(
     address: ConnectOptions,
-    before: ChannelSetup | null = null,
+    options: ConnectCallOptions | ChannelSetup | null = null,
   ): Promise<Channel> {
     const handler = this.initializer
     if (handler === null) throw new Error('Handler is not set')
+
+    const timeout = this.settings.connectTimeout ?? 0
+    if (!Number.isFinite(timeout) || timeout < 0) {
+      throw new RangeError('Connect timeout is invalid')
+    }
+
+    const before =
+      typeof options === 'function' ? options : (options?.before ?? null)
+    const signal = typeof options === 'function' ? undefined : options?.signal
+    if (signal?.aborted === true) {
+      throw new Error('Connect aborted', { cause: signal.reason })
+    }
 
     const initializer =
       before === null ? handler : Bootstrap.chain(before, handler)
 
     const opening = Promise.withResolvers<Channel>()
     void opening.promise.catch((): undefined => undefined)
+
+    let settled = false
+    let aborted = false
+    let socket: Socket<SocketData> | null = null
+    let timer: Timer | null = null
+    let onAbort: (() => void) | null = null
+
+    const clear = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+
+      if (signal !== undefined && onAbort !== null) {
+        signal.removeEventListener('abort', onAbort)
+        onAbort = null
+      }
+    }
+
+    const cancel = (error: Error): void => {
+      if (settled) return
+
+      settled = true
+      aborted = true
+      clear()
+      if (socket !== null) {
+        if (socket.data !== undefined) void socket.data.close()
+        else socket.terminate()
+      }
+
+      opening.reject(error)
+    }
+
+    if (timeout > 0) {
+      timer = setTimeout((): void => {
+        cancel(new Error('Connect timed out'))
+      }, timeout)
+      timer.unref()
+    }
+
+    if (signal !== undefined) {
+      onAbort = (): void => {
+        cancel(new Error('Connect aborted', { cause: signal.reason }))
+      }
+      signal.addEventListener('abort', onAbort, {
+        /**
+         * Fires at most once
+         */
+        once: true,
+      })
+    }
+
     const dispatcher = new Dispatcher(initializer, this.settings, {
       /**
        * Hands the live channel back to connect
        * @param channel the new connection
        */
       opened: (channel: Channel): void => {
+        if (aborted) {
+          void channel.close()
+          return
+        }
+
+        if (settled) return
+        settled = true
+        clear()
         opening.resolve(channel)
       },
       /**
@@ -119,17 +211,38 @@ export class Bootstrap {
        * @param cause what went wrong
        */
       failed: (cause: Error): void => {
+        if (settled) return
+
+        settled = true
+        clear()
         opening.reject(new Error('Connection failed', { cause }))
       },
     })
 
+    let pending: Promise<Socket<SocketData>>
     try {
-      await this.open(address, dispatcher)
+      pending = this.open(address, dispatcher)
     } catch (cause) {
+      settled = true
+      clear()
       throw new Error('Connection failed', { cause })
     }
 
-    return opening.promise
+    pending.then(
+      (opened: Socket<SocketData>): void => {
+        socket = opened
+        if (aborted) opened.terminate()
+      },
+      (cause: unknown): void => {
+        if (settled) return
+
+        settled = true
+        clear()
+        opening.reject(new Error('Connection failed', { cause }))
+      },
+    )
+
+    return await opening.promise
   }
 
   /**

@@ -106,6 +106,18 @@ describe('WebSocketFrameDecoder', (): void => {
         1007,
       ],
       [serverHarness(125), [0x82, 0xfe, 0, 126], 'Frame is too large', 1009],
+      [
+        serverHarness(),
+        [0x82, 0xfe, 0, 5, 0, 0, 0, 0, 1, 2, 3, 4, 5],
+        'Frame length is not minimal',
+        1002,
+      ],
+      [
+        serverHarness(),
+        [0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        'Frame length is invalid',
+        1002,
+      ],
       [serverHarness(), masked(0x81, [0xff]), 'Text is invalid', 1007],
     ]
 
@@ -165,5 +177,73 @@ describe('WebSocketFrameDecoder', (): void => {
       'BinaryWebSocketFrame true 4,5,6',
     )
     expect<number>(harness.recorder.messages.length).toBe(3)
+  })
+
+  test('unmasks large payloads cleanly across every byte alignment', async (): Promise<void> => {
+    const key = Uint8Array.of(0x13, 0x57, 0x9b, 0xdf)
+    const lengths = [31, 32, 33, 34, 35, 36, 259]
+
+    for (const inPlace of [true, false]) {
+      for (const length of lengths) {
+        const plain = new Uint8Array(length).map(
+          (_: number, index: number): number => (index * 37 + 11) & 0xff,
+        )
+        const body = WebSocketFrameEncoder.mask(plain.slice(), key)
+        const head =
+          length < 126
+            ? [0x82, 0x80 | length, ...key]
+            : [0x82, 0xfe, length >>> 8, length & 0xff, ...key]
+
+        for (let shift = 0; shift < 4; shift++) {
+          const harness = serverHarness(4096, inPlace)
+          const pad = masked(0x82, new Array<number>(shift).fill(0xaa))
+          const frame = Uint8Array.from([...pad, ...head, ...body])
+
+          await harness.feed(frame)
+
+          const decoded = harness.recorder.messages[1]
+          if (!(decoded instanceof WebSocketFrame)) {
+            throw new Error('Not a frame')
+          }
+          expect<Uint8Array>(decoded.content.toUint8Array()).toEqual(plain)
+        }
+      }
+    }
+  })
+
+  test('enforces maxMessagePayloadLength across fragmented continuations', async (): Promise<void> => {
+    const harness = new Harness(
+      new WebSocketFrameDecoder({
+        /**
+         * Server-side masked frames
+         */
+        expectMaskedFrames: true,
+        /**
+         * Single frame limit
+         */
+        maxFramePayloadLength: 125,
+        /**
+         * Cumulative fragmented message limit
+         */
+        maxMessagePayloadLength: 6,
+      }),
+    )
+
+    await harness.feed(
+      masked(0x02, [1, 2, 3]),
+      masked(0x89, [9, 9, 9, 9]),
+      masked(0x80, [4, 5, 6]),
+    )
+    expect<string[]>(harness.errors()).toEqual([])
+    expect<number>(harness.recorder.messages.length).toBe(3)
+
+    await harness.feed(masked(0x02, [1, 2, 3, 4]), masked(0x80, [5, 6, 7]))
+    const failure = harness.recorder.errors[0]
+    if (!(failure instanceof CorruptedFrameError)) {
+      throw new Error('Not corrupt')
+    }
+
+    expect<string[]>(harness.errors()).toEqual(['Message is too large'])
+    expect<number>(failure.status).toBe(1009)
   })
 })

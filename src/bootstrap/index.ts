@@ -2,6 +2,7 @@ export { Admission } from './admission/index.ts'
 export { Bootstrap } from './client/index.ts'
 export type {
   ClientOptions,
+  ConnectCallOptions,
   ConnectOptions,
   TcpConnectOptions,
   UnixConnectOptions,
@@ -14,7 +15,7 @@ export type {
 } from './dispatcher/index.ts'
 export { FirstReadHandler } from './deadline/index.ts'
 export { ServerChannel } from './listener/index.ts'
-export type { ServerAddress } from './listener/index.ts'
+export type { DrainOptions, ServerAddress } from './listener/index.ts'
 export { ReconnectingClient } from './reconnect/index.ts'
 export type { ReconnectEvents, ReconnectOptions } from './reconnect/index.ts'
 export { SecureDispatcher } from './secure/index.ts'

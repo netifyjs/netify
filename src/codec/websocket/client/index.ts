@@ -36,6 +36,16 @@ export type WebSocketClientOptions = {
   readonly maxFramePayloadLength?: number
 
   /**
+   * Cumulative payload cap across fragmented messages, 16x frame cap by default
+   */
+  readonly maxMessagePayloadLength?: number
+
+  /**
+   * Automatically reply to Ping frames with Pong, true by default
+   */
+  readonly autoPong?: boolean
+
+  /**
    * Hand out frames as slices of the read buffer, on by default
    */
   readonly inPlace?: boolean
@@ -67,6 +77,11 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
   private readonly maxFramePayloadLength: number
 
   /**
+   * Cumulative message cap passed on to the frame decoder, or null
+   */
+  private readonly maxMessagePayloadLength: number | null
+
+  /**
    * Decode frames in place
    */
   private readonly inPlace: boolean
@@ -86,15 +101,21 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
    * @param options a URL on its own, or full options
    */
   public constructor(options: WebSocketClientOptions | string) {
-    super(false)
-
     const settings = typeof options === 'string' ? { uri: options } : options
+    super(false, {
+      /**
+       * Forward or answer Ping frames automatically
+       */
+      autoPong: settings.autoPong ?? true,
+    })
+
     this.target = WebSocketClientProtocolHandler.parse(settings.uri)
     this.subprotocols = settings.subprotocols ?? []
     this.headers = settings.headers ?? new HttpHeaders()
     this.maxFramePayloadLength =
       settings.maxFramePayloadLength ??
       WebSocketFrameDecoder.defaultMaxFramePayloadLength
+    this.maxMessagePayloadLength = settings.maxMessagePayloadLength ?? null
     this.inPlace = settings.inPlace ?? true
     this.key = new WebSocketKey()
     this.upgraded = false
@@ -193,6 +214,12 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
     }
 
     if (accept !== this.key.accept()) return 'Accept key is invalid'
+    if (headers.has('sec-websocket-extensions')) {
+      return 'Extensions are unexpected'
+    }
+
+    const protocols = headers.getAll('sec-websocket-protocol')
+    if (protocols.length > 1) return 'Subprotocol is unexpected'
     if (subprotocol !== undefined && !this.subprotocols.includes(subprotocol)) {
       return 'Subprotocol is unexpected'
     }
@@ -219,6 +246,14 @@ export class WebSocketClientProtocolHandler extends WebSocketProtocolHandler {
          * Payload cap
          */
         maxFramePayloadLength: this.maxFramePayloadLength,
+        ...(this.maxMessagePayloadLength === null
+          ? {}
+          : {
+              /**
+               * Cumulative fragmented message cap
+               */
+              maxMessagePayloadLength: this.maxMessagePayloadLength,
+            }),
         /**
          * Slice frames out of the read buffer
          */

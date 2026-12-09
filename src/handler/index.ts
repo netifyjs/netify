@@ -10,7 +10,11 @@ export {
   WriteTimeoutHandler,
 } from './timeout/index.ts'
 export { MetricsHandler } from './metrics/index.ts'
-export type { MetricsOptions, MetricsSnapshot } from './metrics/index.ts'
+export type {
+  MetricsOptions,
+  MetricsSnapshot,
+  PrometheusOptions,
+} from './metrics/index.ts'
 export {
   ChannelTrafficShapingHandler,
   GlobalTrafficShapingHandler,

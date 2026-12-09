@@ -19,10 +19,11 @@ export class SocketTransport implements Transport {
   }
 
   /**
-   * Peer IP
+   * Peer IP, or empty for Unix sockets
    */
   public get remoteAddress(): string {
-    return this.socket.remoteAddress
+    const address: unknown = this.socket.remoteAddress
+    return typeof address === 'string' ? address : ''
   }
 
   /**

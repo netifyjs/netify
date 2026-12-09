@@ -159,6 +159,10 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     }
 
     if (options.maxFrameLength <= 0) return 'Frame length is invalid'
+    if (!Number.isInteger(options.lengthAdjustment ?? 0)) {
+      return 'Length adjustment is invalid'
+    }
+
     if (!Number.isInteger(offset) || offset < 0) return 'Offset is invalid'
     if (!Number.isInteger(strip) || strip < 0) return 'Strip is invalid'
     if (options.joinFrames === true && strip > 0) {

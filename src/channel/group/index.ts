@@ -17,10 +17,16 @@ export class ChannelGroup implements Iterable<Channel> {
   private readonly channels: Set<Channel>
 
   /**
+   * Flat member snapshot rebuilt after changes, or null
+   */
+  private list: Channel[] | null
+
+  /**
    * Starts empty
    */
   public constructor() {
     this.channels = new Set<Channel>()
+    this.list = null
   }
 
   /**
@@ -53,8 +59,9 @@ export class ChannelGroup implements Iterable<Channel> {
     if (this.channels.has(channel)) return this
 
     this.channels.add(channel)
+    this.list = null
     void channel.closed.then((): void => {
-      this.channels.delete(channel)
+      if (this.channels.delete(channel)) this.list = null
     })
     return this
   }
@@ -64,7 +71,10 @@ export class ChannelGroup implements Iterable<Channel> {
    * @param channel the channel
    */
   public remove(channel: Channel): boolean {
-    return this.channels.delete(channel)
+    if (!this.channels.delete(channel)) return false
+
+    this.list = null
+    return true
   }
 
   /**
@@ -103,13 +113,14 @@ export class ChannelGroup implements Iterable<Channel> {
     matcher: ChannelMatcher | null = null,
   ): number {
     const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+    const list = this.snapshot()
     if (matcher === null) {
-      for (const channel of this.channels) channel.send(shared)
-      return this.channels.size
+      for (const channel of list) channel.send(shared)
+      return list.length
     }
 
     let count = 0
-    for (const channel of this.channels) {
+    for (const channel of list) {
       if (!matcher(channel)) continue
 
       channel.send(shared)
@@ -117,6 +128,38 @@ export class ChannelGroup implements Iterable<Channel> {
     }
 
     return count
+  }
+
+  /**
+   * Sends bytes straight to every member except one and says how many got them
+   * @param bytes whole frames
+   * @param excluded channel to skip
+   */
+  public broadcastExcept(
+    bytes: Uint8Array | ByteBuf,
+    excluded: Channel,
+  ): number {
+    const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+    const list = this.snapshot()
+    let count = 0
+    for (const channel of list) {
+      if (channel === excluded) continue
+
+      channel.send(shared)
+      count += 1
+    }
+
+    return count
+  }
+
+  /**
+   * Cached member array, rebuilt once after membership changes
+   */
+  private snapshot(): readonly Channel[] {
+    if (this.list !== null) return this.list
+
+    this.list = Array.from(this.channels)
+    return this.list
   }
 
   /**

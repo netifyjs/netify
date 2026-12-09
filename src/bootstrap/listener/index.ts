@@ -24,10 +24,30 @@ export type ServerAddress =
     }
 
 /**
+ * Settings for ServerChannel.drain
+ */
+export type DrainOptions = {
+  /**
+   * Milliseconds to wait for open connections before closing them, 5000 by default
+   */
+  readonly timeout?: number
+
+  /**
+   * Cancels the wait early and closes remaining connections
+   */
+  readonly signal?: AbortSignal
+}
+
+/**
  * A listening server and the connections it accepted
  * @class
  */
 export class ServerChannel {
+  /**
+   * Default drain timeout in milliseconds
+   */
+  public static readonly defaultDrainTimeout: number = 5000
+
   /**
    * Settles once the server stopped and every connection closed
    */
@@ -123,10 +143,15 @@ export class ServerChannel {
   }
 
   /**
-   * Stops accepting, tells every connection and closes what's left after the timeout
-   * @param timeout milliseconds before the rest are closed
+   * Stops accepting, notifies open channels and waits for them to close before closing the rest
+   * @param options drain timeout and abort signal
    */
-  public async shutdownGracefully(timeout = 10000): Promise<void> {
+  public async drain(options: DrainOptions = {}): Promise<void> {
+    const timeout = options.timeout ?? ServerChannel.defaultDrainTimeout
+    if (!Number.isFinite(timeout) || timeout < 0) {
+      throw new RangeError('Timeout is invalid')
+    }
+
     if (this.stopped) return this.closed
 
     this.stopped = true
@@ -138,21 +163,56 @@ export class ServerChannel {
       channel.pipeline.fireUserEventTriggered(event)
     }
 
-    const expiry = Promise.withResolvers<undefined>()
-    const timer = setTimeout((): void => {
-      expiry.resolve(undefined)
-    }, timeout)
+    const signal = options.signal
+    if (channels.length > 0 && signal?.aborted !== true) {
+      const expiry = Promise.withResolvers<undefined>()
+      const timer = setTimeout((): void => {
+        expiry.resolve(undefined)
+      }, timeout)
+      timer.unref()
 
-    await Promise.race([
-      Promise.all(
-        channels.map((channel: Channel): Promise<void> => channel.closed),
-      ),
-      expiry.promise,
-    ])
-    clearTimeout(timer)
+      const onAbort = (): void => {
+        expiry.resolve(undefined)
+      }
+      if (signal !== undefined) {
+        signal.addEventListener('abort', onAbort, {
+          /**
+           * Fires at most once
+           */
+          once: true,
+        })
+      }
+
+      try {
+        await Promise.race([
+          Promise.all(
+            channels.map((channel: Channel): Promise<void> => channel.closed),
+          ),
+          expiry.promise,
+        ])
+      } finally {
+        clearTimeout(timer)
+        if (signal !== undefined) {
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
+    }
 
     await this.closeChildren()
     this.closing.resolve(undefined)
+  }
+
+  /**
+   * Stops accepting, tells every connection and closes what's left after the timeout
+   * @param timeout milliseconds before the rest are closed
+   */
+  public async shutdownGracefully(timeout = 10000): Promise<void> {
+    await this.drain({
+      /**
+       * Wait duration before closing remaining channels
+       */
+      timeout,
+    })
   }
 
   /**

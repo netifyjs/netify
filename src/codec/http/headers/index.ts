@@ -34,14 +34,79 @@ type StoredHeader = {
  */
 export class HttpHeaders implements Iterable<HeaderEntry> {
   /**
-   * RFC 9110 token characters
+   * Lookup table for RFC 9110 token characters
    */
-  private static readonly token: RegExp = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+  public static readonly tokenTable: Uint8Array = ((): Uint8Array => {
+    const table = new Uint8Array(128)
+    const allowed =
+      "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    for (let index = 0; index < allowed.length; index++) {
+      table[allowed.charCodeAt(index)] = 1
+    }
+
+    return table
+  })()
 
   /**
-   * CR, LF and NUL, which would let someone inject headers
+   * Pre-validated lowercase keys for common header spellings
    */
-  private static readonly forbidden: RegExp = /[\r\n\0]/
+  private static readonly knownNames: ReadonlyMap<string, string> = new Map<
+    string,
+    string
+  >([
+    ['Content-Type', 'content-type'],
+    ['content-type', 'content-type'],
+    ['Content-Length', 'content-length'],
+    ['content-length', 'content-length'],
+    ['Host', 'host'],
+    ['host', 'host'],
+    ['Connection', 'connection'],
+    ['connection', 'connection'],
+    ['Transfer-Encoding', 'transfer-encoding'],
+    ['transfer-encoding', 'transfer-encoding'],
+    ['Expect', 'expect'],
+    ['expect', 'expect'],
+    ['User-Agent', 'user-agent'],
+    ['user-agent', 'user-agent'],
+    ['Accept', 'accept'],
+    ['accept', 'accept'],
+    ['Accept-Encoding', 'accept-encoding'],
+    ['accept-encoding', 'accept-encoding'],
+    ['Cache-Control', 'cache-control'],
+    ['cache-control', 'cache-control'],
+    ['Date', 'date'],
+    ['date', 'date'],
+    ['Server', 'server'],
+    ['server', 'server'],
+    ['Location', 'location'],
+    ['location', 'location'],
+    ['Origin', 'origin'],
+    ['origin', 'origin'],
+    ['Upgrade', 'upgrade'],
+    ['upgrade', 'upgrade'],
+    ['Authorization', 'authorization'],
+    ['authorization', 'authorization'],
+  ])
+
+  /**
+   * Bit for Content-Length in the special header mask
+   */
+  private static readonly bitContentLength: number = 1
+
+  /**
+   * Bit for Transfer-Encoding in the special header mask
+   */
+  private static readonly bitTransferEncoding: number = 2
+
+  /**
+   * Bit for Expect in the special header mask
+   */
+  private static readonly bitExpect: number = 4
+
+  /**
+   * Bit for Connection in the special header mask
+   */
+  private static readonly bitConnection: number = 8
 
   /**
    * Every header in the order it was added
@@ -49,13 +114,27 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   private readonly list: StoredHeader[]
 
   /**
+   * Bitmask tracking Content-Length, Transfer-Encoding, Expect and Connection
+   */
+  private special: number
+
+  /**
+   * Exact ASCII wire byte length of every header, or -1 if non-ASCII is present
+   */
+  private wireSize: number
+
+  /**
    * Starts with the given entries, checking each one
    * @param entries headers to start with
    */
-  public constructor(entries: Iterable<HeaderEntry> = []) {
+  public constructor(entries?: Iterable<HeaderEntry>) {
     this.list = []
+    this.special = 0
+    this.wireSize = 0
 
-    for (const [name, value] of entries) this.add(name, value)
+    if (entries !== undefined) {
+      for (const [name, value] of entries) this.add(name, value)
+    }
   }
 
   /**
@@ -63,15 +142,29 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name name to check
    */
   public static isValidName(name: string): boolean {
-    return HttpHeaders.token.test(name)
+    const length = name.length
+    if (length === 0) return false
+
+    const table = HttpHeaders.tokenTable
+    for (let index = 0; index < length; index++) {
+      const code = name.charCodeAt(index)
+      if (code >= 128 || table[code] !== 1) return false
+    }
+
+    return true
   }
 
   /**
-   * True unless the value has CR, LF or NUL in it
+   * True unless the value has a control character other than a tab
    * @param value value to check
    */
   public static isValidValue(value: string): boolean {
-    return !HttpHeaders.forbidden.test(value)
+    for (let index = 0; index < value.length; index++) {
+      const code = value.charCodeAt(index)
+      if ((code < 0x20 && code !== 0x09) || code === 0x7f) return false
+    }
+
+    return true
   }
 
   /**
@@ -109,13 +202,46 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   }
 
   /**
+   * True if Content-Length is present
+   */
+  public get hasContentLength(): boolean {
+    return (this.special & HttpHeaders.bitContentLength) !== 0
+  }
+
+  /**
+   * True if Transfer-Encoding is present
+   */
+  public get hasTransferEncoding(): boolean {
+    return (this.special & HttpHeaders.bitTransferEncoding) !== 0
+  }
+
+  /**
+   * True if Expect is present
+   */
+  public get hasExpect(): boolean {
+    return (this.special & HttpHeaders.bitExpect) !== 0
+  }
+
+  /**
+   * True if Connection is present
+   */
+  public get hasConnection(): boolean {
+    return (this.special & HttpHeaders.bitConnection) !== 0
+  }
+
+  /**
    * First value for this name, or null
    * @param name any case works
    */
   public get(name: string): string | null {
-    const key = name.toLowerCase()
+    const list = this.list
+    if (list.length === 0) return null
 
-    for (const header of this.list) {
+    const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
+    const bit = HttpHeaders.bitOf(key)
+    if (bit !== 0 && (this.special & bit) === 0) return null
+
+    for (const header of list) {
       if (header.key === key) return header.value
     }
 
@@ -151,10 +277,16 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param token what to look for, such as close
    */
   public hasToken(name: string, token: string): boolean {
-    const key = name.toLowerCase()
+    const list = this.list
+    if (list.length === 0) return false
+
+    const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
+    const bit = HttpHeaders.bitOf(key)
+    if (bit !== 0 && (this.special & bit) === 0) return false
+
     const wanted = token.toLowerCase()
 
-    for (const header of this.list) {
+    for (const header of list) {
       if (header.key !== key) continue
       const value = header.value
       if (value.length === wanted.length) {
@@ -212,22 +344,43 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param value string or number
    */
   public add(name: string, value: HeaderValue): this {
-    const text = String(value)
-    const reason = HttpHeaders.refusal(name, text)
-    if (reason !== null) throw new TypeError(reason)
+    const text = typeof value === 'string' ? value : String(value)
+    const key = HttpHeaders.resolveName(name)
+    const kind = HttpHeaders.classifyValue(text)
+    if (kind === 0) throw new TypeError('Header value is invalid')
 
-    this.list.push({ key: name.toLowerCase(), name, value: text })
+    this.pushChecked(key, name, text, kind === 1)
     return this
   }
 
   /**
-   * Skips validation, for the decoder which has checked already
+   * Adds a header after checking it
    * @param name header name
    * @param value header value
    */
   public append(name: string, value: string): this {
-    this.list.push({ key: name.toLowerCase(), name, value })
+    const key = HttpHeaders.resolveName(name)
+    const kind = HttpHeaders.classifyValue(value)
+    if (kind === 0) throw new TypeError('Header value is invalid')
+
+    this.pushChecked(key, name, value, kind === 1)
     return this
+  }
+
+  /**
+   * Adds a header whose name and value bytes were already validated by the decoder
+   * @param key lowercase header name
+   * @param name original header spelling
+   * @param value trimmed header value
+   * @param ascii true if every byte of value is 7-bit ASCII
+   */
+  public appendParsed(
+    key: string,
+    name: string,
+    value: string,
+    ascii: boolean,
+  ): void {
+    this.pushChecked(key, name, value, ascii)
   }
 
   /**
@@ -236,11 +389,39 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param value one value or a list of them
    */
   public set(name: string, value: HeaderValue | readonly HeaderValue[]): this {
-    const values: readonly HeaderValue[] =
-      typeof value === 'object' ? value : [value]
+    if (typeof value !== 'object') {
+      const text = typeof value === 'string' ? value : String(value)
+      const key = HttpHeaders.resolveName(name)
+      const kind = HttpHeaders.classifyValue(text)
+      if (kind === 0) throw new TypeError('Header value is invalid')
+
+      const list = this.list
+      const bit = HttpHeaders.bitOf(key)
+      if (bit === 0 || (this.special & bit) !== 0) {
+        let replaced = false
+        for (let index = 0; index < list.length; index++) {
+          if (list[index]?.key !== key) continue
+          if (!replaced) {
+            list[index] = { key, name, value: text }
+            replaced = true
+          } else {
+            list.splice(index, 1)
+            index -= 1
+          }
+        }
+
+        if (replaced) {
+          this.recomputeWire()
+          return this
+        }
+      }
+
+      this.pushChecked(key, name, text, kind === 1)
+      return this
+    }
 
     this.remove(name)
-    for (const item of values) this.add(name, item)
+    for (const item of value) this.add(name, item)
     return this
   }
 
@@ -249,10 +430,21 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name any case works
    */
   public remove(name: string): this {
-    const key = name.toLowerCase()
+    const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
+    const bit = HttpHeaders.bitOf(key)
+    if (bit !== 0 && (this.special & bit) === 0) return this
 
+    let removed = false
     for (let index = this.list.length - 1; index >= 0; index--) {
-      if (this.list[index]?.key === key) this.list.splice(index, 1)
+      if (this.list[index]?.key === key) {
+        this.list.splice(index, 1)
+        removed = true
+      }
+    }
+
+    if (removed) {
+      if (bit !== 0) this.special &= ~bit
+      this.recomputeWire()
     }
 
     return this
@@ -263,6 +455,8 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    */
   public clear(): this {
     this.list.length = 0
+    this.special = 0
+    this.wireSize = 0
     return this
   }
 
@@ -303,6 +497,42 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   }
 
   /**
+   * Wire byte length if every header is plain ASCII, or -1
+   */
+  public measureWire(): number {
+    return this.wireSize
+  }
+
+  /**
+   * Writes every header directly into an ASCII wire buffer
+   * @param target buffer receiving the bytes
+   * @param offset where to start
+   */
+  public writeWire(target: Uint8Array, offset: number): number {
+    let cursor = offset
+
+    for (const header of this.list) {
+      const name = header.name
+      for (let char = 0; char < name.length; char++) {
+        target[cursor++] = name.charCodeAt(char)
+      }
+
+      target[cursor++] = 0x3a
+      target[cursor++] = 0x20
+
+      const value = header.value
+      for (let char = 0; char < value.length; char++) {
+        target[cursor++] = value.charCodeAt(char)
+      }
+
+      target[cursor++] = 0x0d
+      target[cursor++] = 0x0a
+    }
+
+    return cursor
+  }
+
+  /**
    * A separate copy that can be changed freely
    */
   public copy(): HttpHeaders {
@@ -317,14 +547,92 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   }
 
   /**
-   * Reports a bad name or value
-   * @param name name to check
-   * @param value value to check
+   * Stores a validated header and updates tracked metadata
+   * @param key lowercase header name
+   * @param name original header spelling
+   * @param value header value
+   * @param ascii true if every character of value is 7-bit ASCII
    */
-  private static refusal(name: string, value: string): string | null {
-    if (!HttpHeaders.isValidName(name)) return 'Header name is invalid'
-    if (!HttpHeaders.isValidValue(value)) return 'Header value is invalid'
+  private pushChecked(
+    key: string,
+    name: string,
+    value: string,
+    ascii: boolean,
+  ): void {
+    this.list.push({ key, name, value })
+    this.special |= HttpHeaders.bitOf(key)
+    if (this.wireSize >= 0) {
+      this.wireSize = ascii
+        ? this.wireSize + name.length + value.length + 4
+        : -1
+    }
+  }
 
-    return null
+  /**
+   * Recomputes cached ASCII wire byte length after a replacement or removal
+   */
+  private recomputeWire(): void {
+    let total = 0
+    for (const header of this.list) {
+      const value = header.value
+      for (let index = 0; index < value.length; index++) {
+        if (value.charCodeAt(index) > 0x7f) {
+          this.wireSize = -1
+          return
+        }
+      }
+
+      total += header.name.length + value.length + 4
+    }
+
+    this.wireSize = total
+  }
+
+  /**
+   * Validates a header name and returns its lowercase key
+   * @param name raw header name
+   */
+  private static resolveName(name: string): string {
+    const known = HttpHeaders.knownNames.get(name)
+    if (known !== undefined) return known
+    if (!HttpHeaders.isValidName(name)) {
+      throw new TypeError('Header name is invalid')
+    }
+
+    return name.toLowerCase()
+  }
+
+  /**
+   * Checks a value for control characters and notes whether it is pure ASCII
+   * @param value header value
+   */
+  private static classifyValue(value: string): 0 | 1 | 2 {
+    let ascii = true
+    for (let index = 0; index < value.length; index++) {
+      const code = value.charCodeAt(index)
+      if ((code < 0x20 && code !== 0x09) || code === 0x7f) return 0
+      if (code > 0x7f) ascii = false
+    }
+
+    return ascii ? 1 : 2
+  }
+
+  /**
+   * Special header bit for a lowercase key, or 0
+   * @param key lowercase header name
+   */
+  private static bitOf(key: string): number {
+    switch (key) {
+      case 'content-length':
+        return HttpHeaders.bitContentLength
+      case 'transfer-encoding':
+        return HttpHeaders.bitTransferEncoding
+      case 'expect':
+        return HttpHeaders.bitExpect
+      case 'connection':
+        return HttpHeaders.bitConnection
+      default:
+        return 0
+    }
   }
 }

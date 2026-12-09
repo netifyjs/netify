@@ -8,6 +8,8 @@ export {
 export type {
   BindOptions,
   ClientOptions,
+  ConnectCallOptions,
+  DrainOptions,
   ServerOptions,
   ConnectOptions,
   TcpBindOptions,
@@ -121,6 +123,7 @@ export type {
   MetricsOptions,
   MetricsSnapshot,
   OffloadOptions,
+  PrometheusOptions,
   TrafficShapingOptions,
 } from './handler/index.ts'
 export {
@@ -213,6 +216,7 @@ export type {
   WebSocketDecoderOptions,
   WebSocketEncoderOptions,
   WebSocketOpcodeValue,
+  WebSocketProtocolOptions,
   WebSocketServerOptions,
 } from './codec/index.ts'
 export { Cluster, RestartPolicy } from './cluster/index.ts'
@@ -269,11 +273,21 @@ export type {
   WorkerRequest,
   WorkerTask,
 } from './worker/index.ts'
-export { BinaryCodec, MessagePackCodec, ProtobufCodec } from './codec/index.ts'
+export {
+  BinaryCodec,
+  CompressionCodec,
+  MessagePackCodec,
+  ProtobufCodec,
+  ProxyProtocolHandler,
+} from './codec/index.ts'
 export type {
   BinaryCodecOptions,
+  CompressionAlgorithm,
+  CompressionOptions,
   MessagePacker,
   ProtobufType,
+  ProxyAddress,
+  ProxyProtocolOptions,
 } from './codec/index.ts'
 export {
   WebSocketBootstrap,

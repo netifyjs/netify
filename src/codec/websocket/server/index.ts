@@ -1,3 +1,4 @@
+import { HttpHeaders } from '../../http/headers/index.ts'
 import { FullHttpResponse } from '../../http/message/full/response/index.ts'
 import { FullHttpRequest } from '../../http/message/full/request/index.ts'
 import { HttpMethod } from '../../http/method/index.ts'
@@ -28,6 +29,21 @@ export type WebSocketServerOptions = {
    * Payload cap for inbound frames, 64 KiB by default
    */
   readonly maxFramePayloadLength?: number
+
+  /**
+   * Cumulative payload cap across fragmented messages, 16x frame cap by default
+   */
+  readonly maxMessagePayloadLength?: number
+
+  /**
+   * Allowed Origin header values or predicate, accepts any origin by default
+   */
+  readonly allowedOrigins?: readonly string[] | ((origin: string) => boolean)
+
+  /**
+   * Automatically reply to Ping frames with Pong, true by default
+   */
+  readonly autoPong?: boolean
 
   /**
    * Hand out frames as slices of the read buffer, on by default
@@ -61,6 +77,16 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   private readonly maxFramePayloadLength: number
 
   /**
+   * Cumulative message cap passed on to the frame decoder, or null
+   */
+  private readonly maxMessagePayloadLength: number | null
+
+  /**
+   * Checks the Origin header during upgrades, or null
+   */
+  private readonly originMatcher: ((origin: string) => boolean) | null
+
+  /**
    * Decode frames in place
    */
   private readonly inPlace: boolean
@@ -71,20 +97,51 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   private upgraded: boolean
 
   /**
+   * Once set, later pipelined messages are dropped
+   */
+  private rejected: boolean
+
+  /**
    * Sets up the handler from a path or full options
    * @param options a path on its own, or full options
    */
   public constructor(options: WebSocketServerOptions | string) {
-    super(true)
-
     const settings = typeof options === 'string' ? { path: options } : options
+    super(true, {
+      /**
+       * Forward or answer Ping frames automatically
+       */
+      autoPong: settings.autoPong ?? true,
+    })
+
     this.path = settings.path
     this.subprotocols = settings.subprotocols ?? []
     this.maxFramePayloadLength =
       settings.maxFramePayloadLength ??
       WebSocketFrameDecoder.defaultMaxFramePayloadLength
+    this.maxMessagePayloadLength = settings.maxMessagePayloadLength ?? null
+    this.originMatcher = WebSocketServerProtocolHandler.originFilter(
+      settings.allowedOrigins,
+    )
     this.inPlace = settings.inPlace ?? true
     this.upgraded = false
+    this.rejected = false
+  }
+
+  /**
+   * Normalises an allowedOrigins list or predicate into a matcher, or null
+   * @param allowed list of origins or custom check
+   */
+  private static originFilter(
+    allowed: readonly string[] | ((origin: string) => boolean) | undefined,
+  ): ((origin: string) => boolean) | null {
+    if (allowed === undefined) return null
+    if (typeof allowed === 'function') return allowed
+
+    const set = new Set<string>(
+      allowed.map((item: string): string => item.trim().toLowerCase()),
+    )
+    return (origin: string): boolean => set.has(origin.toLowerCase())
   }
 
   /**
@@ -93,6 +150,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param message usually a FullHttpRequest
    */
   protected readMessage(context: HandlerContext, message: unknown): void {
+    if (this.rejected) return
     if (
       this.upgraded ||
       !(message instanceof FullHttpRequest) ||
@@ -123,7 +181,8 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param request upgrade that passed the checks
    */
   private handshake(context: HandlerContext, request: FullHttpRequest): void {
-    const version = request.headers.get('sec-websocket-version')?.trim()
+    const versions = request.headers.getAll('sec-websocket-version')
+    const version = versions.length === 1 ? versions[0]?.trim() : undefined
     if (version !== WebSocketServerProtocolHandler.version) {
       this.reject(context, HttpResponseStatus.UPGRADE_REQUIRED)
       return
@@ -132,6 +191,11 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
     const reason = this.refusal(request)
     if (reason !== null) {
       this.reject(context, HttpResponseStatus.BAD_REQUEST, reason)
+      return
+    }
+
+    if (!this.isOriginAllowed(request)) {
+      this.reject(context, HttpResponseStatus.FORBIDDEN)
       return
     }
 
@@ -161,6 +225,14 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
          * Payload cap
          */
         maxFramePayloadLength: this.maxFramePayloadLength,
+        ...(this.maxMessagePayloadLength === null
+          ? {}
+          : {
+              /**
+               * Cumulative fragmented message cap
+               */
+              maxMessagePayloadLength: this.maxMessagePayloadLength,
+            }),
         /**
          * Slice frames out of the read buffer
          */
@@ -181,14 +253,21 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   }
 
   /**
-   * Has to be an HTTP/1.1 GET with Connection upgrade and a proper key
+   * Has to be an HTTP/1.1 GET with Host, Connection upgrade and a proper key
    * @param request upgrade to check
    */
   private refusal(request: FullHttpRequest): string | null {
-    const key = request.headers.get('sec-websocket-key')?.trim() ?? ''
+    const hosts = request.headers.getAll('host')
+    const keys = request.headers.getAll('sec-websocket-key')
+    const key = keys.length === 1 ? (keys[0]?.trim() ?? '') : ''
 
     if (request.method !== HttpMethod.GET) return 'Method is not allowed'
     if (!request.version.keepAliveDefault) return 'Version is unsupported'
+    if (hosts.length !== 1 || HttpHeaders.trim(hosts[0] ?? '') === '') {
+      return 'Host header is invalid'
+    }
+
+    if (request.content.readableBytes > 0) return 'Upgrade body is not allowed'
     if (!request.headers.hasToken('connection', 'upgrade')) {
       return 'Connection header is invalid'
     }
@@ -196,6 +275,20 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
     if (!new WebSocketKey(key).isValid) return 'Key is invalid'
 
     return null
+  }
+
+  /**
+   * Checks the request Origin header against allowedOrigins
+   * @param request upgrade request
+   */
+  private isOriginAllowed(request: FullHttpRequest): boolean {
+    if (this.originMatcher === null) return true
+
+    const origins = request.headers.getAll('origin')
+    if (origins.length !== 1) return false
+
+    const origin = origins[0]?.trim() ?? ''
+    return origin !== '' && this.originMatcher(origin)
   }
 
   /**
@@ -226,6 +319,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
     status: HttpResponseStatus,
     reason = status.reasonPhrase,
   ): void {
+    this.rejected = true
     const response = new FullHttpResponse(status, reason)
     response.setContentLength(response.content.readableBytes)
     response.headers.set('Connection', 'close')

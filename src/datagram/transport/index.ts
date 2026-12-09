@@ -182,6 +182,18 @@ export class DatagramTransport implements Transport {
   ): number {
     const handle = this.handle
     if (handle.socket.closed) return -1
+    if (count === 1) {
+      const bytes = packets[start]
+      if (bytes === undefined) return 0
+
+      try {
+        return this.sendOne(bytes, recipients[start] ?? null) ? 1 : 0
+      } catch (cause) {
+        this.lose(1)
+        this.channel?.failed(new Error('Packet was not sent', { cause }))
+        return 1
+      }
+    }
 
     let sent: number
     try {

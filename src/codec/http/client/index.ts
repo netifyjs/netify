@@ -5,7 +5,7 @@ import { HttpRequestEncoder } from '../encoder/request/index.ts'
 import type { HttpMessage } from '../message/head/index.ts'
 import { HttpRequest } from '../message/request/index.ts'
 import { HttpResponse } from '../message/response/index.ts'
-import { HttpMethod } from '../method/index.ts'
+import type { HttpMethod } from '../method/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 
 /**
@@ -40,7 +40,7 @@ class AnsweringResponseDecoder extends HttpResponseDecoder {
     if (interim) return true
 
     const method = this.methods.shift()
-    return method === HttpMethod.HEAD || super.isContentAlwaysEmpty(message)
+    return method?.name === 'HEAD' || super.isContentAlwaysEmpty(message)
   }
 }
 
@@ -107,8 +107,7 @@ export class HttpClientCodec extends DuplexHandlerAdapter {
    * @param message a request head, body chunk or full request
    */
   public override write(context: HandlerContext, message: unknown): void {
-    if (message instanceof HttpRequest) this.methods.push(message.method)
-
     this.encoder.write(context, message)
+    if (message instanceof HttpRequest) this.methods.push(message.method)
   }
 }

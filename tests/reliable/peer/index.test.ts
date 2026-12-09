@@ -350,11 +350,13 @@ describe('ReliablePeer', (): void => {
     sender.send(0, 'again')
     sender.pack(1000, packets, false)
     const packet = packets[0] ?? new Uint8Array(0)
+    const forged = packet.slice(0, packet.length - 1)
+    forged[20] = 1
 
     const receipts = [
       receiver.receive(packet, 1000, []),
       receiver.receive(packet, 1000, []),
-      receiver.receive(packet.subarray(0, packet.length - 1), 1000, []),
+      receiver.receive(forged, 1000, []),
       peerOf().receive(new Uint8Array(13), 1000, []),
       peerOf().receive(new Uint8Array(20).fill(0x7f), 1000, []),
     ]
@@ -376,5 +378,79 @@ describe('ReliablePeer', (): void => {
       packet.length,
     ])
     expect<number[]>([sent.queued, sent.window, sent.rtt]).toEqual([0, 1024, 0])
+  })
+
+  test('applies per-lane queue caps, resend caps, priority order and inbound packet rate limits', (): void => {
+    const sender = peerOf({
+      /**
+       * Lane 0 low priority with tight queue cap, lane 1 high priority with tight resend cap
+       */
+      lanes: [
+        {
+          delivery: 'reliable-ordered',
+          maxQueuedBytes: 1 + Lane.messageOverhead,
+          priority: 1,
+        },
+        {
+          delivery: 'reliable-ordered',
+          maxResends: 2,
+          priority: 10,
+        },
+      ],
+      /**
+       * Limit send rate so only one message fits initially
+       */
+      pacing: false,
+    })
+
+    sender.send(0, Uint8Array.of(0x0a))
+    expect<() => void>((): void => {
+      sender.send(0, Uint8Array.of(0x0b))
+    }).toThrow('Send queue is full')
+
+    sender.send(1, Uint8Array.of(0x1f))
+    const packets: Uint8Array[] = []
+    sender.pack(1000, packets, false)
+
+    const receiver = peerOf({
+      /**
+       * Same lane delivery layout
+       */
+      lanes: [
+        { delivery: 'reliable-ordered' },
+        { delivery: 'reliable-ordered' },
+      ],
+    })
+    const delivered: ReliableMessage[] = []
+    for (const packet of packets) {
+      receiver.receive(packet, 1000, delivered)
+    }
+
+    expect<number[]>(
+      delivered.map((message: ReliableMessage): number => message.lane),
+    ).toEqual([1, 0])
+
+    sender.pack(1500, [], false)
+    expect<boolean>(sender.failed).toBe(false)
+    sender.pack(2500, [], false)
+    expect<boolean>(sender.failed).toBe(true)
+
+    const source = peerOf({ pacing: false })
+    const throttled = peerOf({ maxPacketsPerSecond: 2 })
+    const burst: Uint8Array[] = []
+    for (let index = 0; index < 4; index++) {
+      source.send(0, new Uint8Array(1100))
+    }
+
+    source.pack(1000, burst, false)
+    const receipts = burst.map((packet: Uint8Array): number =>
+      throttled.receive(packet, 1000, []),
+    )
+    expect<number[]>(receipts).toEqual([
+      Receipt.taken,
+      Receipt.taken,
+      Receipt.refused,
+      Receipt.refused,
+    ])
   })
 })

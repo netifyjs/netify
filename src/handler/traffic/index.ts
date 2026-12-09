@@ -95,8 +95,8 @@ export class TrafficShapingHandler extends DuplexHandlerAdapter {
       throw new RangeError('Delay is invalid')
     }
 
-    this.reads = new TokenBucket(options.readLimit ?? 0)
-    this.writes = new TokenBucket(options.writeLimit ?? 0)
+    this.reads = new TokenBucket(options.readLimit ?? 0, maxDelay)
+    this.writes = new TokenBucket(options.writeLimit ?? 0, maxDelay)
     this.maxDelay = maxDelay
     this.lanes = new Map<Channel, Lane>()
   }

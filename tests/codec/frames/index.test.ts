@@ -9,14 +9,24 @@ import {
 import { Harness } from '../../fixtures/harness/index.ts'
 
 describe('FixedLengthFrameDecoder', (): void => {
-  test('splits bytes into equal frames', async (): Promise<void> => {
+  test('splits bytes into equal frames in one pass', async (): Promise<void> => {
     const harness = new Harness(new FixedLengthFrameDecoder(3))
     const filler = Array<string>(50).fill('hijklmnopqrs')
 
     await harness.feed('ab', 'cde', 'fg', ...filler)
 
+    const batched = new FixedLengthFrameDecoder(3)
+    const decodeSpy = spyOn(
+      batched as unknown as { decode: (...args: unknown[]) => void },
+      'decode',
+    )
+    const batchHarness = new Harness(batched)
+    await batchHarness.feed('abcdefghijkl')
+
     expect<string[]>(harness.texts().slice(0, 3)).toEqual(['abc', 'def', 'ghi'])
     expect<number>(harness.texts().length).toBe(202)
+    expect<string[]>(batchHarness.texts()).toEqual(['abc', 'def', 'ghi', 'jkl'])
+    expect<number>(decodeSpy.mock.calls.length).toBe(1)
   })
 })
 

@@ -9,9 +9,9 @@ import type { Encoding } from 'bun'
  */
 export class StringDecoder extends MessageToMessageDecoder<ByteBuf, string> {
   /**
-   * Reused for every buffer
+   * Reused for non-UTF-8 encodings, or null
    */
-  private readonly decoder: TextDecoder
+  private readonly decoder: TextDecoder | null
 
   /**
    * Sets up a decoder for the given text encoding
@@ -20,12 +20,16 @@ export class StringDecoder extends MessageToMessageDecoder<ByteBuf, string> {
   public constructor(encoding: Encoding = 'utf-8') {
     super()
 
-    this.decoder = new TextDecoder(encoding, {
-      /**
-       * Keep a leading BOM
-       */
-      ignoreBOM: true,
-    })
+    const label = encoding.toLowerCase()
+    this.decoder =
+      label === 'utf-8' || label === 'utf8'
+        ? null
+        : new TextDecoder(encoding, {
+            /**
+             * Keep a leading BOM
+             */
+            ignoreBOM: true,
+          })
   }
 
   /**
@@ -47,6 +51,10 @@ export class StringDecoder extends MessageToMessageDecoder<ByteBuf, string> {
     message: ByteBuf,
     out: string[],
   ): void {
-    out.push(this.decoder.decode(message.toUint8Array()))
+    out.push(
+      this.decoder === null
+        ? message.toString()
+        : this.decoder.decode(message.toUint8Array()),
+    )
   }
 }

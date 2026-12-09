@@ -255,18 +255,41 @@ export class Gateway {
   }
 
   /**
-   * Copies the bytes to every subscriber on any shard
+   * Sends the bytes to every subscriber on any shard
    * @param topic the topic
    * @param bytes a whole frame, skipping the pipelines
    */
   public publish(topic: string, bytes: Uint8Array | ByteBuf): number {
-    const shared = new Uint8Array(
-      bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes,
-    )
-
     this.published += 1
-    if (this.link.isOpen) this.forward(topic, shared)
-    return this.deliver(topic, shared)
+
+    const members = this.topics.get(topic)
+    const targets = this.targets
+    targets.length = 0
+    if (this.link.isOpen) {
+      for (const shard of this.link.members) {
+        if (shard === this.link.id) continue
+
+        const wanted = this.remote.get(shard)
+        if (wanted === undefined || wanted.has(topic)) targets.push(shard)
+      }
+    }
+
+    if (members === undefined && targets.length === 0) return 0
+
+    const payload =
+      bytes instanceof ByteBuf
+        ? bytes.sharesBacking
+          ? bytes.toUint8Array().slice()
+          : bytes.toUint8Array()
+        : bytes
+
+    if (targets.length > 0) this.link.relay(targets, topic, payload)
+    if (members === undefined) return 0
+
+    for (const channel of members) channel.send(payload)
+
+    this.delivered += members.size
+    return members.size
   }
 
   /**
@@ -282,6 +305,7 @@ export class Gateway {
       .offRelay()
       .off(Gateway.topicsTopic)
       .off(Gateway.changeTopic)
+      .unhandle(Gateway.syncTopic)
       .unwatch(this.lost)
       .offJoin(this.joined)
       .offLeave(this.left)
@@ -289,25 +313,6 @@ export class Gateway {
     this.channels.clear()
     this.remote.clear()
     this.owed.clear()
-  }
-
-  /**
-   * Relays a publish to the shards that want the topic
-   * @param topic the topic
-   * @param bytes the frame
-   */
-  private forward(topic: string, bytes: Uint8Array): void {
-    const targets = this.targets
-    targets.length = 0
-
-    for (const shard of this.link.members) {
-      if (shard === this.link.id) continue
-
-      const wanted = this.remote.get(shard)
-      if (wanted === undefined || wanted.has(topic)) targets.push(shard)
-    }
-
-    if (targets.length > 0) this.link.relay(targets, topic, bytes)
   }
 
   /**

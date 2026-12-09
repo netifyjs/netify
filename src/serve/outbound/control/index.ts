@@ -75,6 +75,8 @@ export class ControlMessage {
    * Bytes it counts for in the queue
    */
   public get size(): number {
-    return this.kind === 'close' ? this.reason.length : this.bytes.length
+    return this.kind === 'close'
+      ? Buffer.byteLength(this.reason, 'utf8')
+      : this.bytes.length
   }
 }

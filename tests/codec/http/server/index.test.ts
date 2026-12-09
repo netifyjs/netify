@@ -100,17 +100,35 @@ describe('HttpServerCodec', (): void => {
         headerTimeout: 50,
       })
     const slow = new Harness(quick())
+    const slowChunk = new Harness(quick())
+    const slowTrailer = new Harness(quick())
     const prompt = new Harness(quick())
 
     await slow.feed('GET / HTTP/1.1\r\n', 'Host: x')
+    await slowChunk.feed(
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1',
+    )
+    await slowTrailer.feed(
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Slow: a',
+    )
     await prompt.feed('GET /one HTTP/1.1\r\nHo')
     await Bun.sleep(5)
-    await prompt.feed('st: x\r\n\r\nGET /two HTTP/1.1\r\n\r\n')
+    await prompt.feed('st: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n')
     await Bun.sleep(150)
 
     expect<string>(slow.transport.text()).toBe(refusal('408 Request Timeout'))
     expect<boolean>(slow.transport.ended).toBe(true)
     expect<string[]>(slow.errors()).toEqual(['Header timed out'])
+    expect<string>(slowChunk.transport.text()).toBe(
+      refusal('408 Request Timeout'),
+    )
+    expect<boolean>(slowChunk.transport.ended).toBe(true)
+    expect<string[]>(slowChunk.errors()).toEqual(['Header timed out'])
+    expect<string>(slowTrailer.transport.text()).toBe(
+      refusal('408 Request Timeout'),
+    )
+    expect<boolean>(slowTrailer.transport.ended).toBe(true)
+    expect<string[]>(slowTrailer.errors()).toEqual(['Header timed out'])
     expect<number>(prompt.recorder.messages.length).toBe(4)
     expect<boolean>(prompt.transport.ended).toBe(false)
     expect<string[]>(prompt.errors()).toEqual([])
@@ -127,10 +145,10 @@ describe('HttpServerCodec', (): void => {
     const head = new HttpResponse(HttpResponseStatus.OK)
     head.setContentLength(5)
 
-    await done.feed('GET /one HTTP/1.1\r\n\r\n')
+    await done.feed('GET /one HTTP/1.1\r\nHost: x\r\n\r\n')
     done.channel.writeAndFlush(finished)
     await done.feed('BROKEN\r\n\r\n')
-    await half.feed('GET /one HTTP/1.1\r\n\r\n')
+    await half.feed('GET /one HTTP/1.1\r\nHost: x\r\n\r\n')
     half.channel.write(head)
     half.channel.flush()
     await half.feed('BROKEN\r\n\r\n')
@@ -146,5 +164,103 @@ describe('HttpServerCodec', (): void => {
       true,
     ])
     expect<string[]>(half.errors()).toEqual(['Request line is invalid'])
+  })
+
+  test('enforces maxHeaderCount and maxTrailerCount in both decode paths', async (): Promise<void> => {
+    const direct = new Harness(
+      new HttpServerCodec({
+        /**
+         * Allow at most 2 headers
+         */
+        maxHeaderCount: 2,
+      }),
+    )
+    await direct.feed('GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\n\r\n')
+
+    expect<string>(direct.transport.text()).toBe(
+      refusal('431 Request Header Fields Too Large'),
+    )
+    expect<string[]>(direct.errors()).toEqual(['Too many headers'])
+    expect<boolean>(direct.transport.ended).toBe(true)
+
+    const split = new Harness(
+      new HttpServerCodec({
+        /**
+         * Allow at most 2 headers
+         */
+        maxHeaderCount: 2,
+      }),
+    )
+    await split.feed('GET / HTTP/1.1\r\nHost: x\r\nA: ')
+    await split.feed('1\r\nB: 2\r\n\r\n')
+
+    expect<string>(split.transport.text()).toBe(
+      refusal('431 Request Header Fields Too Large'),
+    )
+    expect<string[]>(split.errors()).toEqual(['Too many headers'])
+
+    const trailers = new Harness(
+      new HttpServerCodec({
+        /**
+         * Allow at most 1 trailer
+         */
+        maxTrailerCount: 1,
+      }),
+    )
+    await trailers.feed(
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n',
+    )
+
+    expect<string[]>(trailers.errors()).toEqual(['Too many trailers'])
+    expect<boolean>(trailers.transport.ended).toBe(true)
+  })
+
+  test('closes after maxRequestsPerConnection and idle keepAliveTimeout', async (): Promise<void> => {
+    const limited = new Harness(
+      new HttpServerCodec({
+        /**
+         * Close after 2 responses
+         */
+        maxRequestsPerConnection: 2,
+      }),
+    )
+    const first = new FullHttpResponse(HttpResponseStatus.OK)
+    first.setContentLength(0)
+    const second = new FullHttpResponse(HttpResponseStatus.OK)
+    second.setContentLength(0)
+
+    await limited.feed('GET /1 HTTP/1.1\r\nHost: x\r\n\r\n')
+    limited.channel.writeAndFlush(first)
+    expect<boolean>(limited.transport.ended).toBe(false)
+
+    await limited.feed('GET /2 HTTP/1.1\r\nHost: x\r\n\r\n')
+    limited.channel.writeAndFlush(second)
+    expect<boolean>(limited.transport.ended).toBe(true)
+    expect<string>(limited.transport.text()).toBe(
+      'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+    )
+
+    const idle = new Harness(
+      new HttpServerCodec({
+        /**
+         * Close idle connections after 40 ms
+         */
+        keepAliveTimeout: 40,
+      }),
+    )
+    const reply = new FullHttpResponse(HttpResponseStatus.OK)
+    reply.setContentLength(0)
+
+    await idle.feed('GET /1 HTTP/1.1\r\nHost: x\r\n\r\n')
+    idle.channel.writeAndFlush(reply)
+    await Bun.sleep(15)
+    await idle.feed('GET /2 HTTP/1.1\r\nHost: x\r\n\r\n')
+    expect<boolean>(idle.transport.ended).toBe(false)
+
+    const replyTwo = new FullHttpResponse(HttpResponseStatus.OK)
+    replyTwo.setContentLength(0)
+    idle.channel.writeAndFlush(replyTwo)
+    await Bun.sleep(80)
+    expect<boolean>(idle.transport.ended).toBe(true)
   })
 })

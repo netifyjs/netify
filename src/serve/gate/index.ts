@@ -208,20 +208,27 @@ export class UpgradeGate {
     data: unknown,
     headers: HeadersInit | null,
   ): Response | undefined {
-    const upgraded = server.upgrade(request, {
-      /**
-       * Filled in as the socket opens
-       */
-      data: {
-        channel: null,
-        uri: url.pathname + url.search,
-        headers: request.headers,
-        subprotocol: UpgradeGate.subprotocolOf(request, headers),
-        data,
-        address,
-      },
-      ...(headers === null ? {} : { headers }),
-    })
+    let upgraded: boolean
+    try {
+      upgraded = server.upgrade(request, {
+        /**
+         * Filled in as the socket opens
+         */
+        data: {
+          channel: null,
+          uri: url.pathname + url.search,
+          headers: request.headers,
+          subprotocol: UpgradeGate.subprotocolOf(request, headers),
+          data,
+          address,
+        },
+        ...(headers === null ? {} : { headers }),
+      })
+    } catch (error) {
+      this.release(address)
+      throw error
+    }
+
     if (upgraded) return undefined
 
     this.release(address)

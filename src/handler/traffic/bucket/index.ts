@@ -19,10 +19,16 @@ export class TokenBucket {
   private at: number
 
   /**
+   * Lowest debt allowed, so one burst can't starve everyone indefinitely
+   */
+  private readonly floor: number
+
+  /**
    * Starts full
    * @param limit bytes per second
+   * @param maxDelay longest wait in milliseconds, 0 for uncapped debt
    */
-  public constructor(limit: number) {
+  public constructor(limit: number, maxDelay = 0) {
     if (!Number.isFinite(limit) || limit < 0) {
       throw new RangeError('Limit is invalid')
     }
@@ -30,6 +36,10 @@ export class TokenBucket {
     this.limit = limit
     this.tokens = limit
     this.at = performance.now()
+    this.floor =
+      limit > 0 && maxDelay > 0
+        ? -((limit * maxDelay) / 1000)
+        : Number.NEGATIVE_INFINITY
   }
 
   /**
@@ -45,7 +55,7 @@ export class TokenBucket {
       this.tokens + ((now - this.at) * this.limit) / 1000,
     )
     this.at = now
-    this.tokens -= bytes
+    this.tokens = Math.max(this.floor, this.tokens - bytes)
 
     return this.tokens >= 0 ? 0 : (-this.tokens * 1000) / this.limit
   }

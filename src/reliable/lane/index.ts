@@ -17,6 +17,21 @@ export type LaneOptions = {
    * Delivery guarantee for everything sent on this lane
    */
   readonly delivery: Delivery
+
+  /**
+   * Queue cap override in bytes for this lane
+   */
+  readonly maxQueuedBytes?: number
+
+  /**
+   * Resend cap override for this lane
+   */
+  readonly maxResends?: number
+
+  /**
+   * Outgoing packing priority, higher values pack first, 0 by default
+   */
+  readonly priority?: number
 }
 
 /**
@@ -110,6 +125,76 @@ type Piece = {
 }
 
 /**
+ * Concrete outgoing message slot for monomorphic allocation
+ * @class
+ */
+class OutgoingMessage implements Outgoing {
+  /**
+   * Which lane it's on
+   */
+  public readonly lane: number
+
+  /**
+   * Its id on that lane
+   */
+  public readonly id: number
+
+  /**
+   * Fragment position
+   */
+  public readonly index: number
+
+  /**
+   * Fragments in the whole message
+   */
+  public readonly count: number
+
+  /**
+   * The bytes
+   */
+  public readonly payload: Uint8Array
+
+  /**
+   * When it last went out, minus infinity before the first send
+   */
+  public lastSent: number
+
+  /**
+   * How many times it's been sent
+   */
+  public sends: number
+
+  /**
+   * Whether a packet carrying it was acked
+   */
+  public acked: boolean
+
+  /**
+   * @param lane which lane it's on
+   * @param id its id on that lane
+   * @param index fragment position
+   * @param count fragments in the whole message
+   * @param payload the bytes
+   */
+  public constructor(
+    lane: number,
+    id: number,
+    index: number,
+    count: number,
+    payload: Uint8Array,
+  ) {
+    this.lane = lane
+    this.id = id
+    this.index = index
+    this.count = count
+    this.payload = payload
+    this.lastSent = Number.NEGATIVE_INFINITY
+    this.sends = 0
+    this.acked = false
+  }
+}
+
+/**
  * A partly arrived unordered message
  */
 type Group = {
@@ -132,6 +217,11 @@ type Group = {
    * Bytes arrived so far
    */
   bytes: number
+
+  /**
+   * Memory accounted toward heldBytes
+   */
+  cost: number
 }
 
 /**
@@ -165,7 +255,22 @@ export class Lane {
   public readonly reliable: boolean
 
   /**
-   * Waiting to go out, from first onwards
+   * Queue cap override for this lane, or null
+   */
+  public readonly maxQueuedBytes: number | null
+
+  /**
+   * Resend cap override for this lane, or null
+   */
+  public readonly maxResends: number | null
+
+  /**
+   * Packing priority for outgoing datagrams
+   */
+  public readonly priority: number
+
+  /**
+   * Waiting to go out in a power-of-two ring buffer
    */
   private queue: (Outgoing | undefined)[]
 
@@ -173,6 +278,11 @@ export class Lane {
    * Where the oldest waiting message sits in queue
    */
   private first: number
+
+  /**
+   * Messages currently waiting in queue
+   */
+  private waitingCount: number
 
   /**
    * Unacked messages in a ring by id
@@ -279,8 +389,12 @@ export class Lane {
     this.reliable =
       options.delivery === 'reliable-ordered' ||
       options.delivery === 'reliable-unordered'
-    this.queue = []
+    this.maxQueuedBytes = options.maxQueuedBytes ?? null
+    this.maxResends = options.maxResends ?? null
+    this.priority = options.priority ?? 0
+    this.queue = new Array<Outgoing | undefined>(Lane.startSize).fill(undefined)
     this.first = 0
+    this.waitingCount = 0
     const size = this.reliable ? Math.min(Lane.startSize, limits.window) : 1
 
     this.flightCount = 0
@@ -347,36 +461,49 @@ export class Lane {
    * Messages waiting to go out
    */
   public get waiting(): number {
-    return this.queue.length - this.first
+    return this.waitingCount
   }
 
   /**
    * Oldest message waiting to go out, or undefined
    */
   public peek(): Outgoing | undefined {
-    return this.queue[this.first]
+    return this.waitingCount === 0 ? undefined : this.queue[this.first]
   }
 
   /**
    * Takes the oldest waiting message off the queue
    */
   public dequeue(): void {
-    if (this.first >= this.queue.length) return
+    if (this.waitingCount === 0) return
 
     this.queue[this.first] = undefined
-    this.first += 1
-    if (this.first === this.queue.length) {
-      this.queue.length = 0
+    this.first = (this.first + 1) & (this.queue.length - 1)
+    this.waitingCount -= 1
+  }
+
+  /**
+   * Appends a message to the send ring
+   * @param message outgoing entry
+   */
+  private pushQueue(message: Outgoing): void {
+    let queue = this.queue
+    if (this.waitingCount === queue.length) {
+      const grown = new Array<Outgoing | undefined>(queue.length * 2).fill(
+        undefined,
+      )
+      const mask = queue.length - 1
+      for (let index = 0; index < this.waitingCount; index++) {
+        grown[index] = queue[(this.first + index) & mask]
+      }
+
+      this.queue = grown
       this.first = 0
-      return
+      queue = grown
     }
 
-    if (this.first < Lane.trimAfter || this.first * 2 < this.queue.length) {
-      return
-    }
-
-    this.queue = this.queue.slice(this.first)
-    this.first = 0
+    queue[(this.first + this.waitingCount) & (queue.length - 1)] = message
+    this.waitingCount += 1
   }
 
   /**
@@ -457,16 +584,7 @@ export class Lane {
    * @param payload the message bytes
    */
   public enqueueOne(lane: number, payload: Uint8Array): void {
-    this.queue.push({
-      lane,
-      id: this.nextId,
-      index: 0,
-      count: 1,
-      payload,
-      lastSent: Number.NEGATIVE_INFINITY,
-      sends: 0,
-      acked: false,
-    })
+    this.pushQueue(new OutgoingMessage(lane, this.nextId, 0, 1, payload))
     this.nextId = (this.nextId + 1) & 0xffff
     this.queuedBytes += payload.length + Lane.messageOverhead
   }
@@ -481,16 +599,15 @@ export class Lane {
 
     for (let index = 0; index < count; index++) {
       const payload = pieces[index] ?? new Uint8Array(0)
-      this.queue.push({
-        lane,
-        id: this.nextId,
-        index: count === 1 ? 0 : index,
-        count,
-        payload,
-        lastSent: Number.NEGATIVE_INFINITY,
-        sends: 0,
-        acked: false,
-      })
+      this.pushQueue(
+        new OutgoingMessage(
+          lane,
+          this.nextId,
+          count === 1 ? 0 : index,
+          count,
+          payload,
+        ),
+      )
       this.nextId = (this.nextId + 1) & 0xffff
       this.queuedBytes += payload.length + Lane.messageOverhead
     }
@@ -590,24 +707,52 @@ export class Lane {
       return true
     }
 
+    if (payload.length === 0) return false
+
     const base = (id - index) & 0xffff
-    const group = this.groups.get(base) ?? Lane.group(count)
-    if (!this.fits(group, index, count, payload.length)) return false
+    const existing = this.groups.get(base)
+    const fresh = existing === undefined
+    if (fresh && this.groups.size >= this.window) {
+      this.pruneGroups()
+      if (this.groups.size >= this.window) return false
+    }
+
+    const group = existing ?? Lane.group(count)
+
+    const baseCost = fresh ? Lane.messageOverhead + count * 8 : 0
+    const pieceCost = payload.length + Lane.messageOverhead
+    if (!this.fits(group, index, count, payload.length, baseCost + pieceCost)) {
+      return false
+    }
 
     this.mark(id)
     group.pieces[index] = payload.slice()
     group.received += 1
     group.bytes += payload.length
-    this.heldBytes += payload.length
+    group.cost += baseCost + pieceCost
+    this.heldBytes += baseCost + pieceCost
     if (group.received < count) {
-      this.groups.set(base, group)
+      if (fresh) this.groups.set(base, group)
       return true
     }
 
     this.groups.delete(base)
-    this.heldBytes -= group.bytes
+    this.heldBytes -= group.cost
     deliver(Lane.concat(group))
     return true
+  }
+
+  /**
+   * Drops incomplete unordered groups whose ids fell behind the receive window
+   */
+  private pruneGroups(): void {
+    for (const [base, group] of this.groups) {
+      const behind = (this.floor - base) & 0xffff
+      if (behind >= this.window && behind < 0x8000) {
+        this.groups.delete(base)
+        this.heldBytes -= group.cost
+      }
+    }
   }
 
   /**
@@ -620,6 +765,7 @@ export class Lane {
       pieces: new Array<Uint8Array | undefined>(count),
       received: 0,
       bytes: 0,
+      cost: 0,
     }
   }
 
@@ -629,17 +775,19 @@ export class Lane {
    * @param index fragment position
    * @param count fragments it says the message has
    * @param size bytes it carries
+   * @param cost memory overhead plus bytes
    */
   private fits(
     group: Group,
     index: number,
     count: number,
     size: number,
+    cost: number,
   ): boolean {
     if (group.count !== count || group.pieces[index] !== undefined) return false
     if (group.bytes + size > this.maxMessageSize) return false
 
-    return this.heldBytes + size <= this.maxHeldBytes
+    return this.heldBytes + cost <= this.maxHeldBytes
   }
 
   /**

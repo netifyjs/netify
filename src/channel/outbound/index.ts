@@ -78,6 +78,14 @@ export type Outbound = {
   write(message: unknown): void
 
   /**
+   * Queues a borrowed byte range directly from an active read buffer
+   * @param source array the bytes live in
+   * @param start where they begin
+   * @param length how many there are
+   */
+  writeBorrowedRange?(source: Uint8Array, start: number, length: number): void
+
+  /**
    * Makes room to write into directly and says where it starts, or -1
    * @param size bytes wanted
    */
@@ -438,6 +446,20 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   }
 
   /**
+   * Queues a borrowed byte range directly from an active read buffer
+   * @param source array the bytes live in
+   * @param start where they begin
+   * @param length how many there are
+   */
+  public writeBorrowedRange(
+    source: Uint8Array,
+    start: number,
+    length: number,
+  ): void {
+    this.add(source, start, length, true)
+  }
+
+  /**
    * Makes room in the staging slab and says where it starts, or -1
    * @param size bytes wanted
    */
@@ -510,7 +532,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     if (reading) return
 
     if (this.limits.flushDelay === 0) this.send()
-    this.keep()
+    if (this.borrowedBytes !== null || this.lending > 0) this.keep()
   }
 
   /**

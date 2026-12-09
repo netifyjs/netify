@@ -51,19 +51,59 @@ export class Admission {
    * @param address the peer's IP
    */
   public static groupOf(address: string): string {
-    const plain = address.split('%', 1)[0] ?? address
-    if (!isIPv6(plain) || plain.includes('.')) return plain
+    const plain = (address.split('%', 1)[0] ?? address).toLowerCase()
+    if (!isIPv6(plain)) return plain
 
-    const [front = '', back] = plain.split('::')
+    const parts = Admission.hextetsOf(plain)
+    if (
+      parts[0] === 0 &&
+      parts[1] === 0 &&
+      parts[2] === 0 &&
+      parts[3] === 0 &&
+      parts[4] === 0 &&
+      parts[5] === 0xffff
+    ) {
+      const high = parts[6] ?? 0
+      const low = parts[7] ?? 0
+      return `${String(high >>> 8)}.${String(high & 0xff)}.${String(low >>> 8)}.${String(low & 0xff)}`
+    }
+
+    const prefix = parts
+      .slice(0, Admission.prefixHextets)
+      .map((value: number): string => value.toString(16))
+    return `${prefix.join(':')}::/64`
+  }
+
+  /**
+   * Expands an IPv6 address into its eight numeric hextets
+   * @param address IPv6 text without zone id
+   */
+  private static hextetsOf(address: string): number[] {
+    const [front = '', back] = address.split('::')
     const head = front === '' ? [] : front.split(':')
     const tail = back === undefined || back === '' ? [] : back.split(':')
-    const gap = Admission.hextets - head.length - tail.length
-    const full = [...head, ...new Array<string>(gap).fill('0'), ...tail]
+    const expand = (items: string[]): number[] => {
+      const out: number[] = []
+      for (const item of items) {
+        if (item.includes('.')) {
+          const octets = item.split('.')
+          const a = Number(octets[0] ?? 0)
+          const b = Number(octets[1] ?? 0)
+          const c = Number(octets[2] ?? 0)
+          const d = Number(octets[3] ?? 0)
+          out.push((a << 8) | b, (c << 8) | d)
+        } else {
+          out.push(Number.parseInt(item, 16))
+        }
+      }
 
-    const prefix = full
-      .slice(0, Admission.prefixHextets)
-      .map((hextet: string): string => Number.parseInt(hextet, 16).toString(16))
-    return `${prefix.join(':')}::/64`
+      return out
+    }
+
+    const left = expand(head)
+    const right = expand(tail)
+    const gap = Math.max(Admission.hextets - left.length - right.length, 0)
+    return [...left, ...new Array<number>(gap).fill(0), ...right]
   }
 
   /**

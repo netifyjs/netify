@@ -1,4 +1,5 @@
 import { ByteBuf, type Endian } from '../../buffer/index.ts'
+import type { Channel } from '../../channel/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { MessageToByteEncoder } from '../encoder/index.ts'
 import { EncoderError } from '../error/index.ts'
@@ -82,8 +83,13 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
       throw new RangeError('Length field size is invalid')
     }
 
+    const adjustment = options.lengthAdjustment ?? 0
+    if (!Number.isInteger(adjustment)) {
+      throw new RangeError('Length adjustment is invalid')
+    }
+
     this.lengthFieldLength = options.lengthFieldLength
-    this.lengthAdjustment = options.lengthAdjustment ?? 0
+    this.lengthAdjustment = adjustment
     this.includesField = options.lengthIncludesLengthFieldLength ?? false
     this.endian = options.endian ?? 'big'
     this.extra =
@@ -92,6 +98,24 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
       2 ** (this.lengthFieldLength * 8) - 1,
       Number.MAX_SAFE_INTEGER,
     )
+  }
+
+  /**
+   * Reuses an existing matching length prefix in place, or falls back to encoding
+   * @param context where bytes go
+   * @param message outbound payload
+   */
+  public override write(context: HandlerContext, message: unknown): void {
+    if (
+      context.writesToSocket &&
+      message instanceof ByteBuf &&
+      message.sharesBacking &&
+      this.borrowPrefixed(context.channel, message)
+    ) {
+      return
+    }
+
+    super.write(context, message)
   }
 
   /**
@@ -202,6 +226,45 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
     }
 
     return out
+  }
+
+  /**
+   * Queues a slice together with its already matching prefix bytes, false if they differ
+   * @param channel connection receiving the write
+   * @param message pooled slice of a read buffer
+   */
+  private borrowPrefixed(channel: Channel, message: ByteBuf): boolean {
+    const field = this.lengthFieldLength
+    const start = message.arrayOffset + message.readerIndex
+    if (start < field) return false
+
+    const size = message.readableBytes
+    const length = size + this.extra
+    if (length < 0 || length > this.maxLength) return false
+
+    const bytes = message.array
+    if (field === 4 && this.endian === 'big') {
+      if (
+        bytes[start - 4] !== length >>> 24 ||
+        bytes[start - 3] !== ((length >>> 16) & 0xff) ||
+        bytes[start - 2] !== ((length >>> 8) & 0xff) ||
+        bytes[start - 1] !== (length & 0xff)
+      ) {
+        return false
+      }
+    } else if (field === 2 && this.endian === 'big') {
+      if (
+        bytes[start - 2] !== length >>> 8 ||
+        bytes[start - 1] !== (length & 0xff)
+      ) {
+        return false
+      }
+    } else {
+      return false
+    }
+
+    channel.queueBorrowedRange(bytes, start - field, field + size)
+    return true
   }
 
   /**

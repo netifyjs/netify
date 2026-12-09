@@ -13,6 +13,28 @@ import type { ByteBuf } from '../../../../buffer/index.ts'
 import { HeadDeadline } from '../deadline/index.ts'
 
 /**
+ * Native UTF-8 slice method on Bun's Buffer prototype
+ */
+const utf8Slice = (
+  Buffer.prototype as unknown as {
+    readonly utf8Slice: (this: Uint8Array, start: number, end: number) => string
+  }
+).utf8Slice
+
+/**
+ * Native Latin-1 slice method on Bun's Buffer prototype
+ */
+const latin1Slice = (
+  Buffer.prototype as unknown as {
+    readonly latin1Slice: (
+      this: Uint8Array,
+      start: number,
+      end: number,
+    ) => string
+  }
+).latin1Slice
+
+/**
  * Size limits for HttpObjectDecoder
  */
 export type HttpDecoderOptions = {
@@ -35,6 +57,16 @@ export type HttpDecoderOptions = {
    * Ms a head gets to arrive in full, off by default
    */
   readonly headerTimeout?: number
+
+  /**
+   * Maximum header lines per message, 100 by default
+   */
+  readonly maxHeaderCount?: number
+
+  /**
+   * Maximum trailer lines per chunked message, 32 by default
+   */
+  readonly maxTrailerCount?: number
 }
 
 /**
@@ -78,6 +110,21 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   public static readonly defaultMaxChunkSize: number = 8192
 
   /**
+   * Default cap on headers per message
+   */
+  public static readonly defaultMaxHeaderCount: number = 100
+
+  /**
+   * Default cap on trailers per chunked message
+   */
+  public static readonly defaultMaxTrailerCount: number = 32
+
+  /**
+   * Most leading blank lines allowed before a request or status line
+   */
+  private static readonly maxBlankLines: number = 4
+
+  /**
    * Cap on the request or status line
    */
   private readonly maxInitialLineLength: number
@@ -91,6 +138,16 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * Biggest chunk piece passed on
    */
   private readonly maxChunkSize: number
+
+  /**
+   * Cap on headers in one block
+   */
+  private readonly maxHeaderCount: number
+
+  /**
+   * Cap on trailers in one block
+   */
+  private readonly maxTrailerCount: number
 
   /**
    * Clock on a head that's still arriving, or null
@@ -118,6 +175,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private headerSize: number
 
   /**
+   * Number of headers or trailers seen in the current block
+   */
+  private headerCount: number
+
+  /**
    * Header that might still get folded lines, or null
    */
   private pendingName: string | null
@@ -138,6 +200,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private codings: string | null
 
   /**
+   * Host headers seen in the current header block
+   */
+  private hosts: number
+
+  /**
    * Bytes left in a fixed body or the current chunk
    */
   private remaining: number
@@ -148,11 +215,26 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private scanned: number
 
   /**
+   * Leading blank lines skipped before the current head
+   */
+  private blankLines: number
+
+  /**
+   * Holds decoding after the current upgrade request finishes
+   */
+  private pauseAfterMessage: boolean
+
+  /**
+   * Stops the current decode loop after an upgrade request completes
+   */
+  private paused: boolean
+
+  /**
    * Sets up a decoder with the given limits
    * @param options defaults are used for anything left out
    */
   public constructor(options: HttpDecoderOptions = {}) {
-    super()
+    super({ pooled: false })
 
     const reason = this.refusal(options)
     if (reason !== null) throw new RangeError(reason)
@@ -164,6 +246,10 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       options.maxHeaderSize ?? HttpObjectDecoder.defaultMaxHeaderSize
     this.maxChunkSize =
       options.maxChunkSize ?? HttpObjectDecoder.defaultMaxChunkSize
+    this.maxHeaderCount =
+      options.maxHeaderCount ?? HttpObjectDecoder.defaultMaxHeaderCount
+    this.maxTrailerCount =
+      options.maxTrailerCount ?? HttpObjectDecoder.defaultMaxTrailerCount
     this.deadline =
       options.headerTimeout === undefined || options.headerTimeout === 0
         ? null
@@ -177,12 +263,17 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.message = null
     this.headers = new HttpHeaders()
     this.headerSize = 0
+    this.headerCount = 0
     this.pendingName = null
     this.pendingValue = ''
     this.lengths = null
     this.codings = null
+    this.hosts = 0
     this.remaining = 0
     this.scanned = 0
+    this.blankLines = 0
+    this.pauseAfterMessage = false
+    this.paused = false
   }
 
   /**
@@ -194,6 +285,8 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       options.maxInitialLineLength,
       options.maxHeaderSize,
       options.maxChunkSize,
+      options.maxHeaderCount,
+      options.maxTrailerCount,
     ]
 
     for (const limit of limits) {
@@ -274,6 +367,18 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   protected abstract createMessage(line: string): HttpMessage
 
   /**
+   * Turns raw first line bytes into a request or response head
+   * @param bytes backing array
+   * @param start first byte of the line
+   * @param end index just past the line
+   */
+  protected createMessageFromBytes?(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+  ): HttpMessage
+
+  /**
    * Whether the head rules a body out, like a 204
    * @param message head that has come in
    */
@@ -284,6 +389,13 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * @param message head that has come in
    */
   protected abstract isSwitchingProtocols(message: HttpMessage): boolean
+
+  /**
+   * Whether CRLF endings are mandatory and obsolete folding is refused
+   */
+  protected isStrict(): boolean {
+    return false
+  }
 
   /**
    * Moves the state machine on, giving up for good after any error
@@ -301,15 +413,384 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       return
     }
 
+    this.paused = false
     try {
-      this.advance(context, input, out)
+      while (input.isReadable()) {
+        if (
+          this.state === 'initial' &&
+          this.blankLines === 0 &&
+          this.createMessageFromBytes !== undefined
+        ) {
+          const parsed = this.parseHeadBytes(input, out)
+          if (parsed === 1) {
+            if (this.stoppedDecoding()) return
+            continue
+          }
+
+          if (parsed === 0) {
+            this.deadline?.start(context)
+            return
+          }
+        }
+
+        const before = input.readableBytes
+        const state: DecoderState = this.state
+        this.advance(context, input, out)
+        if (
+          this.stoppedDecoding() ||
+          (input.readableBytes === before && this.state === state)
+        ) {
+          break
+        }
+      }
+
+      if (
+        !this.stoppedDecoding() &&
+        (this.state === 'chunkSize' ||
+          this.state === 'chunkEnd' ||
+          this.state === 'trailers')
+      ) {
+        this.deadline?.start(context)
+      }
     } catch (error) {
+      this.deadline?.cancel()
       this.state = 'bad'
       this.message = null
       this.scanned = 0
+      this.pauseAfterMessage = false
+      this.paused = false
       input.skipBytes(input.readableBytes)
       throw error
     }
+  }
+
+  /**
+   * Whether the decoder stopped after an error, protocol switch or upgrade request
+   */
+  private stoppedDecoding(): boolean {
+    return this.state === 'bad' || this.state === 'upgraded' || this.paused
+  }
+
+  /**
+   * Finds the first LF byte within a bounded range, or -1
+   * @param bytes backing array
+   * @param start first index to inspect
+   * @param bound index to stop before
+   * @param limit readable end in bytes
+   */
+  private static findLf(
+    bytes: Uint8Array,
+    start: number,
+    bound: number,
+    limit: number,
+  ): number {
+    if (bytes.length - limit <= bound - start) {
+      const found = bytes.indexOf(0x0a, start)
+      return found !== -1 && found < bound ? found : -1
+    }
+
+    for (let index = start; index < bound; index++) {
+      if (bytes[index] === 0x0a) return index
+    }
+
+    return -1
+  }
+
+  /**
+   * Parses a head straight off raw bytes in one pass: 1 parsed, 0 incomplete, -1 use state machine
+   * @param input bytes gathered so far
+   * @param out heads and empty final chunks go here
+   */
+  private parseHeadBytes(input: ByteBuf, out: HttpObject[]): -1 | 0 | 1 {
+    const bytes = input.array
+    const base = input.arrayOffset
+    const start = input.readerIndex
+    const limit = input.writerIndex
+    const absLimit = base + limit
+    const maxLine = this.maxInitialLineLength
+    const strict = this.isStrict()
+
+    const lineBound = Math.min(limit, start + maxLine + 2)
+    const absLineLf = HttpObjectDecoder.findLf(
+      bytes,
+      base + start,
+      base + lineBound,
+      absLimit,
+    )
+    if (absLineLf === -1) {
+      if (limit - start > maxLine + 1) {
+        throw new HttpDecoderError(
+          'Line is too long',
+          HttpResponseStatus.REQUEST_URI_TOO_LONG,
+        )
+      }
+
+      return 0
+    }
+
+    const lineLf = absLineLf - base
+    const hasCr = lineLf > start && bytes[absLineLf - 1] === 0x0d
+    if (strict && !hasCr) throw new DecoderError('Request line is invalid')
+
+    const lineEnd = hasCr ? lineLf - 1 : lineLf
+    const lineLength = lineEnd - start
+    if (lineLength === 0) return -1
+    if (lineLength > maxLine) {
+      throw new HttpDecoderError(
+        'Line is too long',
+        HttpResponseStatus.REQUEST_URI_TOO_LONG,
+      )
+    }
+
+    if (this.createMessageFromBytes === undefined) return -1
+
+    const message = this.createMessageFromBytes(
+      bytes,
+      base + start,
+      base + lineEnd,
+    )
+    const headers = message.headers
+    const table = HttpHeaders.tokenTable
+    const maxHeaders = this.maxHeaderSize
+    const maxCount = this.maxHeaderCount
+    let cursor = lineLf + 1
+    let headerSize = 0
+    let headerCount = 0
+    let lengths: string | null = null
+    let codings: string | null = null
+    let hosts = 0
+
+    while (cursor < limit) {
+      const absStart = base + cursor
+      const first = bytes[absStart] ?? 0
+      if (first === 0x20 || first === 0x09) {
+        if (strict) throw new DecoderError('Header is invalid')
+        return -1
+      }
+
+      const budget = maxHeaders - headerSize
+      const lineLimit = Math.min(limit, cursor + budget + 2)
+      const absLf = HttpObjectDecoder.findLf(
+        bytes,
+        absStart,
+        base + lineLimit,
+        absLimit,
+      )
+      if (absLf === -1) {
+        if (limit - cursor > budget + 1) {
+          throw new HttpDecoderError(
+            'Header is too large',
+            HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+          )
+        }
+
+        if (!strict) return 0
+
+        input.readerIndex = cursor
+        this.message = message
+        this.headers = headers
+        this.headerSize = headerSize
+        this.headerCount = headerCount
+        this.pendingName = null
+        this.pendingValue = ''
+        this.lengths = lengths
+        this.codings = codings
+        this.hosts = hosts
+        this.state = 'headers'
+        this.scanned = 0
+        return 0
+      }
+
+      const lf = absLf - base
+      const rawLength = lf - cursor
+      const cr = rawLength > 0 && bytes[absLf - 1] === 0x0d
+      if (strict && !cr) throw new DecoderError('Header is invalid')
+
+      const contentLength = cr ? rawLength - 1 : rawLength
+      if (contentLength > budget) {
+        throw new HttpDecoderError(
+          'Header is too large',
+          HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+        )
+      }
+
+      headerSize += rawLength + 1
+      if (contentLength === 0) {
+        input.readerIndex = lf + 1
+        this.message = message
+        this.headers = headers
+        this.headerSize = headerSize
+        this.headerCount = headerCount
+        this.pendingName = null
+        this.pendingValue = ''
+        this.lengths = lengths
+        this.codings = codings
+        this.hosts = hosts
+        this.state = 'headers'
+        this.scanned = 0
+        this.endHeaderBlock(out)
+        return 1
+      }
+
+      const absEnd = absStart + contentLength
+      let colon = absStart
+      while (colon < absEnd) {
+        const byte = bytes[colon] ?? 0
+        if (byte === 0x3a) break
+        if (byte >= 128 || table[byte] !== 1) {
+          throw new DecoderError('Header is invalid')
+        }
+
+        colon += 1
+      }
+
+      if (colon === absStart || colon >= absEnd) {
+        throw new DecoderError('Header is invalid')
+      }
+
+      let valueStart = colon + 1
+      while (valueStart < absEnd) {
+        const byte = bytes[valueStart] ?? 0
+        if (byte !== 0x20 && byte !== 0x09) break
+        valueStart += 1
+      }
+
+      let valueEnd = absEnd
+      while (valueEnd > valueStart) {
+        const byte = bytes[valueEnd - 1] ?? 0
+        if (byte !== 0x20 && byte !== 0x09) break
+        valueEnd -= 1
+      }
+
+      let high = 0
+      for (let index = valueStart; index < valueEnd; index++) {
+        const byte = bytes[index] ?? 0
+        if ((byte < 0x20 && byte !== 0x09) || byte === 0x7f) {
+          throw new DecoderError('Header is invalid')
+        }
+
+        high |= byte
+      }
+
+      const ascii = (high & 0x80) === 0
+      const value =
+        valueStart === valueEnd
+          ? ''
+          : ascii
+            ? latin1Slice.call(bytes, valueStart, valueEnd)
+            : utf8Slice.call(bytes, valueStart, valueEnd)
+      const nameLength = colon - absStart
+      let name: string
+      let key: string
+      if (
+        nameLength === 4 &&
+        bytes[absStart] === 0x48 &&
+        bytes[absStart + 1] === 0x6f &&
+        bytes[absStart + 2] === 0x73 &&
+        bytes[absStart + 3] === 0x74
+      ) {
+        name = 'Host'
+        key = 'host'
+      } else if (
+        nameLength === 10 &&
+        bytes[absStart] === 0x43 &&
+        bytes[absStart + 1] === 0x6f &&
+        bytes[absStart + 2] === 0x6e &&
+        bytes[absStart + 3] === 0x6e &&
+        bytes[absStart + 4] === 0x65 &&
+        bytes[absStart + 5] === 0x63 &&
+        bytes[absStart + 6] === 0x74 &&
+        bytes[absStart + 7] === 0x69 &&
+        bytes[absStart + 8] === 0x6f &&
+        bytes[absStart + 9] === 0x6e
+      ) {
+        name = 'Connection'
+        key = 'connection'
+      } else if (
+        nameLength === 10 &&
+        bytes[absStart] === 0x55 &&
+        bytes[absStart + 1] === 0x73 &&
+        bytes[absStart + 2] === 0x65 &&
+        bytes[absStart + 3] === 0x72 &&
+        bytes[absStart + 4] === 0x2d &&
+        bytes[absStart + 5] === 0x41 &&
+        bytes[absStart + 6] === 0x67 &&
+        bytes[absStart + 7] === 0x65 &&
+        bytes[absStart + 8] === 0x6e &&
+        bytes[absStart + 9] === 0x74
+      ) {
+        name = 'User-Agent'
+        key = 'user-agent'
+      } else if (
+        nameLength === 6 &&
+        bytes[absStart] === 0x41 &&
+        bytes[absStart + 1] === 0x63 &&
+        bytes[absStart + 2] === 0x63 &&
+        bytes[absStart + 3] === 0x65 &&
+        bytes[absStart + 4] === 0x70 &&
+        bytes[absStart + 5] === 0x74
+      ) {
+        name = 'Accept'
+        key = 'accept'
+      } else if (
+        nameLength === 14 &&
+        bytes[absStart] === 0x43 &&
+        bytes[absStart + 1] === 0x6f &&
+        bytes[absStart + 2] === 0x6e &&
+        bytes[absStart + 3] === 0x74 &&
+        bytes[absStart + 4] === 0x65 &&
+        bytes[absStart + 5] === 0x6e &&
+        bytes[absStart + 6] === 0x74 &&
+        bytes[absStart + 7] === 0x2d &&
+        bytes[absStart + 8] === 0x4c &&
+        bytes[absStart + 9] === 0x65 &&
+        bytes[absStart + 10] === 0x6e &&
+        bytes[absStart + 11] === 0x67 &&
+        bytes[absStart + 12] === 0x74 &&
+        bytes[absStart + 13] === 0x68
+      ) {
+        name = 'Content-Length'
+        key = 'content-length'
+      } else {
+        name = latin1Slice.call(bytes, absStart, colon)
+        key = name.toLowerCase()
+      }
+
+      headerCount += 1
+      if (headerCount > maxCount) {
+        throw new HttpDecoderError(
+          'Too many headers',
+          HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+        )
+      }
+
+      headers.appendParsed(key, name, value, ascii)
+      if (key === 'host') {
+        hosts += 1
+      } else if (key === 'content-length') {
+        lengths = lengths === null ? value : `${lengths},${value}`
+      } else if (key === 'transfer-encoding') {
+        codings = codings === null ? value : `${codings},${value}`
+      }
+
+      cursor = lf + 1
+    }
+
+    if (!strict) return 0
+
+    input.readerIndex = cursor
+    this.message = message
+    this.headers = headers
+    this.headerSize = headerSize
+    this.headerCount = headerCount
+    this.pendingName = null
+    this.pendingValue = ''
+    this.lengths = lengths
+    this.codings = codings
+    this.hosts = hosts
+    this.state = 'headers'
+    this.scanned = 0
+    return 0
   }
 
   /**
@@ -380,13 +861,13 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         this.readFixed(input, out)
         return
       case 'chunkSize':
-        this.readChunkSize(input)
+        this.readChunkSize(context, input)
         return
       case 'chunkData':
         this.readChunkData(input, out)
         return
       case 'chunkEnd':
-        this.readChunkEnd(input)
+        this.readChunkEnd(context, input)
         return
       case 'untilClose':
         this.readUntilClose(input, out)
@@ -408,14 +889,25 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       this.maxInitialLineLength,
       'Line is too long',
       HttpResponseStatus.REQUEST_URI_TOO_LONG,
+      this.isStrict(),
+      'Request line is invalid',
     )
     if (line === null) {
       this.deadline?.start(context)
       return
     }
 
-    if (line === '') return
+    if (line === '') {
+      this.blankLines += 1
+      if (this.blankLines > HttpObjectDecoder.maxBlankLines) {
+        throw new DecoderError('Request line is invalid')
+      }
 
+      this.deadline?.start(context)
+      return
+    }
+
+    this.blankLines = 0
     const message = this.createMessage(line)
     this.message = message
     this.begin(message.headers, 'headers')
@@ -443,7 +935,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         )
       }
 
-      if (this.state === 'headers') this.deadline?.start(context)
+      this.deadline?.start(context)
       return
     }
 
@@ -455,33 +947,65 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       )
     }
 
-    const lines = input.readString(size).split('\n')
-    for (let index = 0; index < lines.length - 1; index++) {
-      const raw = lines[index] ?? ''
-      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
-      const lineBytes = Buffer.byteLength(line)
-      if (lineBytes > this.maxHeaderSize - this.headerSize) {
+    const bytes = input.array
+    const base = input.arrayOffset
+    const strict = this.isStrict()
+    let cursor = input.readerIndex
+    input.skipBytes(size)
+
+    while (cursor < end) {
+      let lineEnd = cursor
+      while (lineEnd < end && bytes[base + lineEnd] !== 0x0a) lineEnd += 1
+
+      const rawLength = lineEnd - cursor
+      const hasCr = rawLength > 0 && bytes[base + lineEnd - 1] === 0x0d
+      if (strict && !hasCr) throw new DecoderError('Header is invalid')
+
+      const contentLength = hasCr ? rawLength - 1 : rawLength
+      if (contentLength > this.maxHeaderSize - this.headerSize) {
         throw new HttpDecoderError(
           'Header is too large',
           HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
         )
       }
 
-      this.headerSize += Buffer.byteLength(raw) + 1
-
-      if (line === '') {
+      this.headerSize += rawLength + 1
+      if (contentLength === 0) {
         this.commitHeader()
         this.endHeaderBlock(out)
         return
       }
 
-      if (line.startsWith(' ') || line.startsWith('\t')) {
+      const line = HttpObjectDecoder.decodeLine(
+        bytes,
+        base + cursor,
+        contentLength,
+      )
+      const first = bytes[base + cursor] ?? 0
+      if (first === 0x20 || first === 0x09) {
+        if (strict) throw new DecoderError('Header is invalid')
         this.foldHeader(line)
       } else {
         this.commitHeader()
         this.startHeader(line)
       }
+
+      cursor = lineEnd + 1
     }
+  }
+
+  /**
+   * Decodes one header line from raw bytes
+   * @param bytes backing array
+   * @param start byte offset
+   * @param length byte count
+   */
+  private static decodeLine(
+    bytes: Uint8Array,
+    start: number,
+    length: number,
+  ): string {
+    return utf8Slice.call(bytes, start, start + length)
   }
 
   /**
@@ -542,6 +1066,20 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       throw new DecoderError('Header is invalid')
     }
 
+    this.headerCount += 1
+    const maxCount =
+      this.state === 'trailers' ? this.maxTrailerCount : this.maxHeaderCount
+    if (this.headerCount > maxCount) {
+      if (this.state === 'trailers') {
+        throw new DecoderError('Too many trailers')
+      }
+
+      throw new HttpDecoderError(
+        'Too many headers',
+        HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+      )
+    }
+
     this.pendingName = name
     this.pendingValue = value
   }
@@ -561,16 +1099,18 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   }
 
   /**
-   * Keeps the body framing headers
+   * Keeps the body framing and Host headers
    * @param name header name as sent
    * @param value header value
    */
   private noteFraming(name: string, value: string): void {
     const size = name.length
-    if (size !== 14 && size !== 17) return
+    if (size !== 4 && size !== 14 && size !== 17) return
 
     const key = name.toLowerCase()
-    if (key === 'content-length') {
+    if (key === 'host') {
+      this.hosts += 1
+    } else if (key === 'content-length') {
       this.lengths = this.lengths === null ? value : `${this.lengths},${value}`
     } else if (key === 'transfer-encoding') {
       this.codings = this.codings === null ? value : `${this.codings},${value}`
@@ -583,6 +1123,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    */
   private endHeaderBlock(out: HttpObject[]): void {
     if (this.state === 'trailers') {
+      this.deadline?.stop()
       out.push(new LastHttpContent(new Uint8Array(0), this.headers))
       this.endMessage()
       return
@@ -594,6 +1135,21 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.deadline?.stop()
 
     const mode = this.bodyMode(message)
+    if (message instanceof HttpRequest) {
+      const validHost = message.version.keepAliveDefault
+        ? this.hosts === 1
+        : this.hosts <= 1
+      if (!validHost) throw new DecoderError('Host header is invalid')
+
+      if (
+        message.headers.hasConnection &&
+        message.headers.hasToken('connection', 'upgrade') &&
+        message.headers.has('upgrade')
+      ) {
+        this.pauseAfterMessage = true
+      }
+    }
+
     out.push(message)
     if (mode === 'fixed' && this.remaining > 0) {
       this.state = 'fixed'
@@ -628,9 +1184,9 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     const lengths = this.lengths
     const codings = this.codings
     if (codings !== null) {
-      return HttpObjectDecoder.codedMode(
+      return this.codedMode(
         message,
-        HttpObjectDecoder.readCodings(codings),
+        HttpObjectDecoder.readCodings(codings, message instanceof HttpRequest),
         lengths !== null,
       )
     }
@@ -649,12 +1205,16 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * @param chunked chunked is the final coding
    * @param sized also had a Content-Length
    */
-  private static codedMode(
+  private codedMode(
     message: HttpMessage,
     chunked: boolean,
     sized: boolean,
   ): BodyMode {
     const request = message instanceof HttpRequest
+    if (request && sized) {
+      throw new DecoderError('Transfer encoding and content length conflict')
+    }
+
     if (request && !(chunked && message.version.keepAliveDefault)) {
       throw new HttpDecoderError(
         'Transfer encoding is unsupported',
@@ -666,18 +1226,15 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     if (!sized) return 'chunked'
 
     message.headers.remove('content-length')
-    if (request && !message.headers.hasToken('connection', 'close')) {
-      message.headers.add('Connection', 'close')
-    }
-
     return 'chunked'
   }
 
   /**
-   * Chunked is the final coding
+   * Chunked is the final coding, and alone for requests
    * @param codings the header values joined by commas
+   * @param request whether this is an inbound request
    */
-  private static readCodings(codings: string): boolean {
+  private static readCodings(codings: string, request: boolean): boolean {
     if (codings === 'chunked') return true
 
     const parts = codings.split(',')
@@ -691,6 +1248,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       if (first === -1 && coding.toLowerCase() === 'chunked') first = index
     }
 
+    if (request) return parts.length === 1 && first === 0
     return first === parts.length - 1
   }
 
@@ -756,18 +1314,35 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Reads the hex size, dropping extensions, and moves on to trailers at zero
+   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    */
-  private readChunkSize(input: ByteBuf): void {
+  private readChunkSize(context: HandlerContext, input: ByteBuf): void {
     const line = this.readLine(
       input,
       this.maxInitialLineLength,
       'Chunk size is invalid',
+      null,
+      true,
     )
-    if (line === null) return
+    if (line === null) {
+      this.deadline?.start(context)
+      return
+    }
 
-    const text = HttpHeaders.trim(line.split(';')[0] ?? '')
+    const semi = line.indexOf(';')
+    const rawSize = semi === -1 ? line : line.slice(0, semi)
+    const first = rawSize.charCodeAt(0)
+    if (first === 0x20 || first === 0x09) {
+      throw new DecoderError('Chunk size is invalid')
+    }
+
+    const text = HttpHeaders.trim(rawSize)
     if (!/^[0-9a-fA-F]{1,13}$/.test(text)) {
+      throw new DecoderError('Chunk size is invalid')
+    }
+
+    if (semi !== -1 && !HttpObjectDecoder.isValidChunkExt(line, semi + 1)) {
       throw new DecoderError('Chunk size is invalid')
     }
 
@@ -778,8 +1353,23 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       return
     }
 
+    this.deadline?.stop()
     this.remaining = size
     this.state = 'chunkData'
+  }
+
+  /**
+   * Checks that a chunk extension has no CR, NUL or control characters
+   * @param line chunk size line
+   * @param start index right after the semicolon
+   */
+  private static isValidChunkExt(line: string, start: number): boolean {
+    for (let index = start; index < line.length; index++) {
+      const code = line.charCodeAt(index)
+      if (code !== 0x09 && (code < 0x20 || code === 0x7f)) return false
+    }
+
+    return true
   }
 
   /**
@@ -802,13 +1392,19 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Expects an empty line straight after the chunk data
+   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    */
-  private readChunkEnd(input: ByteBuf): void {
-    const line = this.readLine(input, 0, 'Chunk is invalid')
-    if (line === null) return
+  private readChunkEnd(context: HandlerContext, input: ByteBuf): void {
+    const line = this.readLine(input, 0, 'Chunk is invalid', null, true)
+    if (line === null) {
+      this.deadline?.start(context)
+      return
+    }
+
     if (line !== '') throw new DecoderError('Chunk is invalid')
 
+    this.deadline?.stop()
     this.state = 'chunkSize'
   }
 
@@ -831,20 +1427,26 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private begin(headers: HttpHeaders, state: 'headers' | 'trailers'): void {
     this.headers = headers
     this.headerSize = 0
+    this.headerCount = 0
     this.pendingName = null
     this.pendingValue = ''
     this.lengths = null
     this.codings = null
+    this.hosts = 0
     this.state = state
   }
 
   /**
-   * Back to waiting for a first line
+   * Back to waiting for a first line, pausing after an upgrade request
    */
   private endMessage(): void {
     this.state = 'initial'
     this.message = null
     this.remaining = 0
+    if (this.pauseAfterMessage) {
+      this.pauseAfterMessage = false
+      this.paused = true
+    }
   }
 
   /**
@@ -867,12 +1469,16 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * @param limit line length cap, not counting the ending
    * @param error message for going over the cap
    * @param status reply for an overlong line, or null
+   * @param strictCrLf whether a CR before LF is required
+   * @param badEnding message for a missing CR
    */
   private readLine(
     input: ByteBuf,
     limit: number,
     error: string,
     status: HttpResponseStatus | null = null,
+    strictCrLf = false,
+    badEnding: string = error,
   ): string | null {
     const end = input.indexOf(0x0a, input.readerIndex + this.scanned)
     if (end === -1) {
@@ -888,6 +1494,8 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
     const length = end - input.readerIndex
     const carriage = length > 0 && input.getUint8(end - 1) === 0x0d
+    if (strictCrLf && !carriage) throw new DecoderError(badEnding)
+
     const size = carriage ? length - 1 : length
     if (size > limit) throw HttpObjectDecoder.overlong(error, status)
 

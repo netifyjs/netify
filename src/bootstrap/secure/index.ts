@@ -53,7 +53,7 @@ export class SecureDispatcher extends Dispatcher {
        */
       open: (socket: Socket<SocketData>): void => {
         this.open(socket)
-        if (socket.data !== undefined) this.arm(socket)
+        if (socket.data?.isActive === true) this.arm(socket)
       },
       /**
        * Stops the clock on a finished handshake

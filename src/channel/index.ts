@@ -554,6 +554,25 @@ export class Channel {
   }
 
   /**
+   * Hands a borrowed byte range straight to the outbound queue
+   * @param source array the bytes live in
+   * @param start where they begin
+   * @param length how many there are
+   */
+  public queueBorrowedRange(
+    source: Uint8Array,
+    start: number,
+    length: number,
+  ): void {
+    if (this.outbound.writeBorrowedRange !== undefined) {
+      this.outbound.writeBorrowedRange(source, start, length)
+      return
+    }
+
+    this.queueOutbound(source.subarray(start, start + length))
+  }
+
+  /**
    * Wraps the outbound side in another one, like a write shaper
    * @param decorator builds the wrapper around what's there now
    */

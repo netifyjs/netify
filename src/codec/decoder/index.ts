@@ -394,6 +394,8 @@ export abstract class ByteToMessageDecoder<
         return
       }
 
+      if (!input.isReadable()) return
+
       if (input.readableBytes === before) {
         if (out.length > 0) throw new DecoderError('Decoder did not read')
         return
@@ -408,6 +410,8 @@ export abstract class ByteToMessageDecoder<
    */
   private deliver(context: HandlerContext, out: readonly O[]): void {
     const tracked = this.depth === 1 && this.batch === null
+    const pool = this.pool
+    const channel = context.channel
     if (tracked) this.batch = out
 
     for (let index = 0; index < out.length; index++) {
@@ -415,9 +419,9 @@ export abstract class ByteToMessageDecoder<
 
       const message = out[index]
       context.fireChannelRead(message)
-      ByteToMessageDecoder.recycle(message)
+      if (pool !== null) ByteToMessageDecoder.recycle(message)
 
-      if (index + 1 < out.length && this.stopped(context)) {
+      if (index + 1 < out.length && channel.isReadPaused && channel.isActive) {
         this.held = out.slice(index + 1)
         if (tracked) this.batch = null
         return

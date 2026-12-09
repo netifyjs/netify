@@ -1,9 +1,11 @@
-import { linkSync, renameSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, linkSync, renameSync, rmSync, statSync } from 'node:fs'
+import { isIPv4 } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { deserialize, serialize } from 'bun:jsc'
 
+import { Admission } from '../../bootstrap/admission/index.ts'
 import { Bootstrap } from '../../bootstrap/client/index.ts'
 import { ServerBootstrap } from '../../bootstrap/server/index.ts'
 import { ByteBuf } from '../../buffer/index.ts'
@@ -429,6 +431,11 @@ class LinkGate {
   public static readonly handshakeFrame: number = 256
 
   /**
+   * Untrusted connections allowed from one remote host at once
+   */
+  public static readonly perAddressLimit: number = 64
+
+  /**
    * Largest frame once it is
    */
   private readonly frameLimit: number
@@ -439,6 +446,16 @@ class LinkGate {
   private readonly limit: number
 
   /**
+   * Untrusted connections allowed from one remote host at once
+   */
+  private readonly perAddressMax: number
+
+  /**
+   * Untrusted connections open now by peer group
+   */
+  private readonly perAddress: Map<string, number>
+
+  /**
    * Untrusted connections open now
    */
   private strangers: number
@@ -446,10 +463,17 @@ class LinkGate {
   /**
    * @param frameLimit largest frame a trusted connection sends
    * @param limit untrusted connections allowed at once
+   * @param perAddressMax untrusted connections allowed from one host
    */
-  public constructor(frameLimit: number, limit: number) {
+  public constructor(
+    frameLimit: number,
+    limit: number,
+    perAddressMax: number = LinkGate.perAddressLimit,
+  ) {
     this.frameLimit = frameLimit
     this.limit = limit
+    this.perAddressMax = perAddressMax
+    this.perAddress = new Map<string, number>()
     this.strangers = 0
   }
 
@@ -475,10 +499,18 @@ class LinkGate {
   }
 
   /**
-   * Counts a new untrusted connection, false if there are too many
+   * Counts a new untrusted connection, false if overall or per host limits are full
+   * @param address the peer's IP, or empty for Unix sockets
    */
-  public enter(): boolean {
+  public enter(address: string): boolean {
     if (this.strangers >= this.limit) return false
+    if (address !== '') {
+      const group = Admission.groupOf(address)
+      const count = this.perAddress.get(group) ?? 0
+      if (count >= this.perAddressMax) return false
+
+      this.perAddress.set(group, count + 1)
+    }
 
     this.strangers += 1
     return true
@@ -486,9 +518,16 @@ class LinkGate {
 
   /**
    * Stops counting an untrusted connection
+   * @param address the peer's IP, same as enter saw
    */
-  public leave(): void {
+  public leave(address: string): void {
     this.strangers -= 1
+    if (address === '') return
+
+    const group = Admission.groupOf(address)
+    const left = (this.perAddress.get(group) ?? 1) - 1
+    if (left <= 0) this.perAddress.delete(group)
+    else this.perAddress.set(group, left)
   }
 
   /**
@@ -566,6 +605,16 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   private counted: boolean
 
   /**
+   * Remote address recorded on activation
+   */
+  private remote: string
+
+  /**
+   * Whether the dialler has been refused and closed
+   */
+  private closed: boolean
+
+  /**
    * Guards one incoming connection
    * @param link where messages go
    * @param handshake checks the secret, or null
@@ -596,6 +645,8 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
     this.trusted = false
     this.timer = null
     this.counted = false
+    this.remote = ''
+    this.closed = false
   }
 
   /**
@@ -603,7 +654,8 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
    * @param context the new connection
    */
   public override channelActive(context: HandlerContext): Outcome {
-    if (!this.gate.enter()) {
+    this.remote = context.channel.remoteAddress
+    if (!this.gate.enter(this.remote)) {
       this.refuse(context, 'Link was refused')
       return
     }
@@ -632,6 +684,8 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
    * @param frame incoming bytes
    */
   public override channelRead(context: HandlerContext, frame: ByteBuf): void {
+    if (this.closed) return
+
     const bytes = frame.toUint8Array()
     if (!this.trusted) {
       this.greet(context, bytes)
@@ -708,6 +762,9 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
    * @param reason what the dialler is told
    */
   private refuse(context: HandlerContext, reason: string): void {
+    if (this.closed) return
+
+    this.closed = true
     this.settle()
     this.refused()
     context.writeAndFlush(LinkHandshake.refusal(reason))
@@ -718,7 +775,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
    * Clears the handshake clock and stops counting the connection
    */
   private settle(): void {
-    if (this.counted) this.gate.leave()
+    if (this.counted) this.gate.leave(this.remote)
     this.counted = false
     if (this.timer === null) return
 
@@ -930,9 +987,9 @@ export class ShardLink {
   private static readonly headLimit: number = 256
 
   /**
-   * Frames under this size are copied next to their length
+   * Frames up to this size are copied next to their length
    */
-  private static readonly stagedBelow: number = 1024
+  private static readonly stagedBelow: number = 4092
 
   /**
    * Messages kept for a shard that hasn't answered the dial yet
@@ -2035,13 +2092,46 @@ export class ShardLink {
    */
   private exposed(): boolean {
     if (this.discovery !== null) return true
+    if (
+      this.own !== null &&
+      'hostname' in this.own &&
+      !ShardLink.isLoopback(this.own.hostname)
+    ) {
+      return true
+    }
 
-    return [...this.peers.values()].some((peer: ShardPeer): boolean => {
-      if (!('hostname' in peer)) return false
+    return [...this.peers.values()].some(
+      (peer: ShardPeer): boolean =>
+        'hostname' in peer && !ShardLink.isLoopback(peer.hostname),
+    )
+  }
 
-      const host = peer.hostname
-      return host !== 'localhost' && host !== '::1' && !host.startsWith('127.')
-    })
+  /**
+   * Whether a host stays on the local loopback interface
+   * @param host host name or IP literal
+   */
+  private static isLoopback(host: string): boolean {
+    let plain = host.trim().toLowerCase()
+    if (plain.startsWith('[') && plain.endsWith(']')) {
+      plain = plain.slice(1, -1)
+    }
+
+    if (
+      plain === 'localhost' ||
+      plain === '::1' ||
+      plain === '0:0:0:0:0:0:0:1'
+    ) {
+      return true
+    }
+
+    if (isIPv4(plain) && plain.startsWith('127.')) return true
+
+    if (plain.startsWith('::ffff:')) {
+      const mapped = plain.slice(7)
+      return isIPv4(mapped) && mapped.startsWith('127.')
+    }
+
+    return false
   }
 
   /**
@@ -2049,8 +2139,7 @@ export class ShardLink {
    * @param options link settings
    */
   private static handshakeFor(options: ShardLinkOptions): LinkHandshake | null {
-    const secret =
-      options.secret ?? (options.peers === undefined ? Cluster.secret : null)
+    const secret = options.secret ?? Cluster.secret
     if (secret === null) return null
     if (secret.length === 0) throw new RangeError('Secret is empty')
 
@@ -2065,7 +2154,21 @@ export class ShardLink {
     if (own === null) return
 
     this.removeSocket()
-    this.server = await new ServerBootstrap()
+    const bootstrap = new ServerBootstrap()
+    if (!('unix' in own)) {
+      bootstrap.options({
+        /**
+         * Caps open connections on the shard listener
+         */
+        maxConnections: ShardLink.maxShards * 4,
+        /**
+         * Caps open connections from one remote host
+         */
+        maxConnectionsPerAddress: ShardLink.maxShards * 2,
+      })
+    }
+
+    this.server = await bootstrap
       .childHandler((channel: Channel): void => {
         this.frame(channel)
         channel.pipeline.addLast<ShardReceiver>(
@@ -2083,6 +2186,7 @@ export class ShardLink {
         )
       })
       .bind(own)
+    if ('unix' in own) chmodSync(own.unix, 0o600)
     this.socket = this.socketIdentity()
   }
 
@@ -2205,6 +2309,8 @@ export class ShardLink {
       known.messages.push(message)
       return true
     }
+
+    if (this.strangers.size >= 256) return false
 
     const timer = setTimeout((): void => {
       const gone = this.strangers.get(shard)
@@ -2453,8 +2559,7 @@ export class ShardLink {
   private emit(peer: Peer, kind: number, body: Uint8Array): boolean {
     const channel = peer.channel
     if (channel !== null) {
-      ShardLink.write(channel, peer.cipher, kind, body)
-      return true
+      return ShardLink.write(channel, peer.cipher, kind, body)
     }
 
     peer.parked.push({ kind, body })
@@ -2463,7 +2568,7 @@ export class ShardLink {
   }
 
   /**
-   * Queues one frame on a channel as a single write
+   * Queues one frame on a channel, returning true if the caller may reuse body
    * @param channel where it goes
    * @param cipher seals the frame, or null
    * @param kind messages or relayed records
@@ -2474,25 +2579,59 @@ export class ShardLink {
     cipher: LinkCipher | null,
     kind: number,
     body: Uint8Array,
-  ): void {
-    const lead =
-      kind === ShardLink.relayKind ? ShardLink.relayLead : ShardLink.messageLead
-    const payload = cipher === null ? body : cipher.seal(body, lead)
-    const marked = cipher === null ? 1 : 0
-    const size = payload.length + marked
+  ): boolean {
+    if (cipher !== null) {
+      const lead =
+        kind === ShardLink.relayKind
+          ? ShardLink.relayLead
+          : ShardLink.messageLead
+      const frame = cipher.seal(body, lead, 4)
+      const size = frame.length - 4
+      frame[0] = size >>> 24
+      frame[1] = (size >>> 16) & 0xff
+      frame[2] = (size >>> 8) & 0xff
+      frame[3] = size & 0xff
+      channel.send(frame)
+      return true
+    }
 
-    const offset = size < ShardLink.stagedBelow ? channel.reserve(size + 4) : -1
-    const target = offset < 0 ? new Uint8Array(size + 4) : channel.stagingBuffer
-    const at = Math.max(0, offset)
-    target[at] = size >>> 24
-    target[at + 1] = (size >>> 16) & 0xff
-    target[at + 2] = (size >>> 8) & 0xff
-    target[at + 3] = size & 0xff
-    if (marked === 1) target[at + 4] = kind
-    ByteBuf.copyBytes(payload, 0, target, at + 4 + marked, payload.length)
+    const size = body.length + 1
+    if (size <= ShardLink.stagedBelow) {
+      const offset = channel.reserve(size + 4)
+      if (offset >= 0) {
+        const target = channel.stagingBuffer
+        target[offset] = size >>> 24
+        target[offset + 1] = (size >>> 16) & 0xff
+        target[offset + 2] = (size >>> 8) & 0xff
+        target[offset + 3] = size & 0xff
+        target[offset + 4] = kind
+        ByteBuf.copyBytes(body, 0, target, offset + 5, body.length)
+        channel.commit()
+        return true
+      }
+    }
 
-    if (offset < 0) channel.send(target)
-    else channel.commit()
+    const headOffset = channel.reserve(5)
+    if (headOffset >= 0) {
+      const target = channel.stagingBuffer
+      target[headOffset] = size >>> 24
+      target[headOffset + 1] = (size >>> 16) & 0xff
+      target[headOffset + 2] = (size >>> 8) & 0xff
+      target[headOffset + 3] = size & 0xff
+      target[headOffset + 4] = kind
+      channel.commit()
+    } else {
+      const head = new Uint8Array(5)
+      head[0] = size >>> 24
+      head[1] = (size >>> 16) & 0xff
+      head[2] = (size >>> 8) & 0xff
+      head[3] = size & 0xff
+      head[4] = kind
+      channel.queueOutbound(head)
+    }
+
+    channel.send(body)
+    return false
   }
 
   /**

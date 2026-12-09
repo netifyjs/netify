@@ -13,6 +13,16 @@ export type Endian = 'big' | 'little'
 type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
 
 /**
+ * Writes UTF-8 into part of a byte array
+ */
+type Utf8Write = (
+  this: Uint8Array,
+  text: string,
+  offset: number,
+  length: number,
+) => number
+
+/**
  * Copies bytes from one byte array into another
  */
 type ByteCopy = (
@@ -31,6 +41,11 @@ type BufferMethods = {
    * Decodes a UTF-8 range from any byte array
    */
   readonly utf8Slice: Utf8Slice
+
+  /**
+   * Encodes UTF-8 directly into any byte array
+   */
+  readonly utf8Write: Utf8Write
 
   /**
    * Copies a byte range into another array
@@ -84,16 +99,18 @@ export class ByteBuf {
   private static readonly scanAt: number = 64
 
   /**
-   * One encoder for every buffer, they're stateless
-   */
-  private static readonly encoder: TextEncoder = new TextEncoder()
-
-  /**
    * Reads UTF-8 out of part of any byte array
    */
   private static readonly utf8Slice: Utf8Slice = (
     Buffer.prototype as unknown as BufferMethods
   ).utf8Slice
+
+  /**
+   * Writes UTF-8 into part of any byte array
+   */
+  private static readonly utf8Write: Utf8Write = (
+    Buffer.prototype as unknown as BufferMethods
+  ).utf8Write
 
   /**
    * Copies byte ranges natively across any Uint8Array
@@ -208,6 +225,13 @@ export class ByteBuf {
   }
 
   /**
+   * Whether its backing array may be overwritten after release
+   */
+  public get sharesBacking(): boolean {
+    return this.home !== null && !this.home.isDiscard
+  }
+
+  /**
    * Adds an owner, so it isn't reused while you hold it
    */
   public retain(): this {
@@ -232,7 +256,7 @@ export class ByteBuf {
     if (ByteBuf.debugFrames) {
       this.storage = ByteBuf.released
       this.view = null
-    } else {
+    } else if (!home.isDiscard) {
       home.give(this)
     }
 
@@ -290,7 +314,29 @@ export class ByteBuf {
    * @param value text to encode
    */
   public static fromString(value: string): ByteBuf {
-    return ByteBuf.wrap(ByteBuf.encoder.encode(value))
+    const length = value.length
+    if (length === 0) return ByteBuf.wrap(new Uint8Array(0))
+
+    if (length <= 128) {
+      const bytes = new Uint8Array(length)
+      let ascii = true
+      for (let index = 0; index < length; index++) {
+        const code = value.charCodeAt(index)
+        if (code > 0x7f) {
+          ascii = false
+          break
+        }
+
+        bytes[index] = code
+      }
+
+      if (ascii) return ByteBuf.wrap(bytes)
+    }
+
+    const size = Buffer.byteLength(value, 'utf8')
+    const bytes = new Uint8Array(size)
+    ByteBuf.utf8Write.call(bytes, value, 0, size)
+    return ByteBuf.wrap(bytes)
   }
 
   /**
@@ -1274,6 +1320,8 @@ export class ByteBuf {
    */
   public writeString(value: string): number {
     const length = value.length
+    if (length === 0) return 0
+
     if (length <= 1024) {
       const start = this.advanceWriter(length) + this.base
       const storage = this.storage
@@ -1297,10 +1345,10 @@ export class ByteBuf {
    * @param value text to write
    */
   private writeEncoded(value: string): number {
-    const bytes = ByteBuf.encoder.encode(value)
+    const size = Buffer.byteLength(value, 'utf8')
+    const start = this.advanceWriter(size) + this.base
 
-    this.writeBytes(bytes)
-    return bytes.length
+    return ByteBuf.utf8Write.call(this.storage, value, start, size)
   }
 
   /**

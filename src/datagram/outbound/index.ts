@@ -86,9 +86,19 @@ export class DatagramOutbound implements Outbound, Flushable {
   private readonly waiters: Waiter[]
 
   /**
-   * Bytes waiting in total
+   * Accounted bytes waiting in total, at least 1 per packet
    */
   private size: number
+
+  /**
+   * Exact payload bytes waiting in total
+   */
+  private actual: number
+
+  /**
+   * Accounted bytes the socket has taken, for settling waiters
+   */
+  private accounted: number
 
   /**
    * Bytes the socket has taken
@@ -145,6 +155,8 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.lending = 0
     this.waiters = []
     this.size = 0
+    this.actual = 0
+    this.accounted = 0
     this.written = 0
     this.writable = true
     this.wanted = false
@@ -322,7 +334,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     if (this.failure !== null) return Promise.reject(this.failure)
     if (this.size === 0) return Promise.resolve()
 
-    const target = this.written + this.size
+    const target = this.accounted + this.size
     const last = this.waiters.at(-1)
     if (last?.target === target) return last.result.promise
 
@@ -347,6 +359,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.first = 0
     this.lending = 0
     this.size = 0
+    this.actual = 0
     for (const waiter of this.waiters.splice(0)) waiter.result.reject(error)
   }
 
@@ -365,18 +378,20 @@ export class DatagramOutbound implements Outbound, Flushable {
     }
 
     const bytes = content instanceof ByteBuf ? content.toUint8Array() : content
-    if (this.size + bytes.length > this.limits.maxPendingBytes) {
+    const weight = bytes.length === 0 ? 1 : bytes.length
+    if (this.size + weight > this.limits.maxPendingBytes) {
       this.transport.lose(1)
       return
     }
 
-    const borrowed = content instanceof ByteBuf && content.pooled
+    const borrowed = content instanceof ByteBuf && content.sharesBacking
     const lent = borrowed && this.inside
     this.packets.push(borrowed && !lent ? bytes.slice() : bytes)
     this.recipients.push(recipient)
     this.lent.push(lent)
     if (lent) this.lending += 1
-    this.resize(bytes.length)
+    this.actual += bytes.length
+    this.resize(weight)
   }
 
   /**
@@ -416,19 +431,24 @@ export class DatagramOutbound implements Outbound, Flushable {
   private consume(count: number): void {
     const end = this.first + count
     if (end === this.packets.length) {
-      const bytes = this.size
+      const bytes = this.actual
+      const weight = this.size
       this.packets.length = 0
       this.recipients.length = 0
       this.lent.length = 0
       this.first = 0
       this.lending = 0
-      this.advance(bytes)
+      this.actual = 0
+      this.advance(bytes, weight)
       return
     }
 
     let bytes = 0
+    let weight = 0
     for (let index = this.first; index < end; index++) {
-      bytes += this.packets[index]?.length ?? 0
+      const length = this.packets[index]?.length ?? 0
+      bytes += length
+      weight += length === 0 ? 1 : length
       this.packets[index] = DatagramOutbound.gone
       this.recipients[index] = null
       if (this.lent[index] === true) this.lending -= 1
@@ -442,16 +462,19 @@ export class DatagramOutbound implements Outbound, Flushable {
       this.first = 0
     }
 
-    this.advance(bytes)
+    this.actual -= bytes
+    this.advance(bytes, weight)
   }
 
   /**
    * Counts bytes the socket took and settles anyone waiting on them
-   * @param taken bytes the socket took
+   * @param taken exact bytes the socket took
+   * @param weight accounted bytes to release
    */
-  private advance(taken: number): void {
+  private advance(taken: number, weight: number): void {
     this.written += taken
-    this.resize(-taken)
+    this.accounted += weight
+    this.resize(-weight)
 
     const waiters = this.waiters
     if (waiters.length === 0) return
@@ -459,7 +482,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     let settled = 0
     while (settled < waiters.length) {
       const waiter = waiters[settled]
-      if (waiter === undefined || waiter.target > this.written) break
+      if (waiter === undefined || waiter.target > this.accounted) break
 
       waiter.result.resolve(undefined)
       settled += 1

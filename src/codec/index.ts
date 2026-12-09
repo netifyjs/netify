@@ -75,11 +75,19 @@ export type {
   WebSocketDecoderOptions,
   WebSocketEncoderOptions,
   WebSocketOpcodeValue,
+  WebSocketProtocolOptions,
   WebSocketServerOptions,
 } from './websocket/index.ts'
 export { BinaryCodec } from './binary/index.ts'
 export type { BinaryCodecOptions } from './binary/index.ts'
+export { CompressionCodec } from './compression/index.ts'
+export type {
+  CompressionAlgorithm,
+  CompressionOptions,
+} from './compression/index.ts'
 export { MessagePackCodec } from './msgpack/index.ts'
 export type { MessagePacker } from './msgpack/index.ts'
 export { ProtobufCodec } from './protobuf/index.ts'
 export type { ProtobufType } from './protobuf/index.ts'
+export { ProxyProtocolHandler } from './proxy/index.ts'
+export type { ProxyAddress, ProxyProtocolOptions } from './proxy/index.ts'

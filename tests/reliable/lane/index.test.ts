@@ -117,5 +117,26 @@ describe('Lane', (): void => {
     expect<number[]>(
       delivered.map((content: Uint8Array): number => content.length),
     ).toEqual([10, 100, 100, 12])
+
+    const unordered = new Lane(
+      { delivery: 'reliable-unordered' },
+      { window: 4, maxMessageSize: 1024, maxHeldBytes: 2048 },
+    )
+    expect<boolean>(
+      unordered.receive(0, 0, 4, new Uint8Array(0), deliver),
+    ).toBe(false)
+    for (let id = 0; id < 20; id++) {
+      expect<boolean>(
+        unordered.receive(id, 0, 2, new Uint8Array([id]), deliver),
+      ).toBe(true)
+    }
+
+    expect<boolean>(
+      unordered.receive(20, 0, 2, new Uint8Array([1]), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      unordered.receive(21, 1, 2, new Uint8Array([2]), deliver),
+    ).toBe(true)
+    expect<number>(delivered.at(-1)?.length ?? 0).toBe(2)
   })
 })

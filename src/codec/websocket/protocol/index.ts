@@ -7,6 +7,16 @@ import { PongWebSocketFrame } from '../frame/pong/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 
 /**
+ * Shared behaviour options for WebSocketProtocolHandler
+ */
+export type WebSocketProtocolOptions = {
+  /**
+   * Automatically reply to Ping frames with Pong, true by default
+   */
+  readonly autoPong?: boolean
+}
+
+/**
  * Shared WebSocket plumbing that answers pings and runs the close handshake
  * @class
  */
@@ -17,18 +27,28 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
   private readonly closeAfterSending: boolean
 
   /**
+   * Whether incoming pings get automatic pong replies
+   */
+  private readonly autoPong: boolean
+
+  /**
    * Whether a close frame went out already
    */
   private closeSent: boolean
 
   /**
-   * Sets the close behaviour for this side
+   * Sets the close and ping behaviour for this side
    * @param closeAfterSending true on the server
+   * @param options optional ping handling settings
    */
-  protected constructor(closeAfterSending: boolean) {
+  protected constructor(
+    closeAfterSending: boolean,
+    options: WebSocketProtocolOptions = {},
+  ) {
     super()
 
     this.closeAfterSending = closeAfterSending
+    this.autoPong = options.autoPong ?? true
     this.closeSent = false
   }
 
@@ -104,7 +124,11 @@ export abstract class WebSocketProtocolHandler extends DuplexHandlerAdapter {
    */
   private readControl(context: HandlerContext, frame: WebSocketFrame): void {
     if (frame instanceof PingWebSocketFrame) {
-      context.writeAndFlush(new PongWebSocketFrame(frame.content))
+      if (!this.autoPong) {
+        context.fireChannelRead(frame)
+      } else if (!this.closeSent && context.channel.isWritable) {
+        context.writeAndFlush(new PongWebSocketFrame(frame.content))
+      }
     } else if (frame instanceof CloseWebSocketFrame) {
       this.answerClose(context, frame)
     } else if (!(frame instanceof PongWebSocketFrame)) {

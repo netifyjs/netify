@@ -68,6 +68,25 @@ export class PacketCipher {
   public static readonly overhead = counterSize + tagSize
 
   /**
+   * Reusable SPKI DER buffer for importing 32 byte X25519 public keys
+   */
+  private static readonly spki: Buffer = Buffer.from([
+    0x30,
+    0x2a,
+    0x30,
+    0x05,
+    0x06,
+    0x03,
+    0x2b,
+    0x65,
+    0x6e,
+    0x03,
+    0x21,
+    0x00,
+    ...new Uint8Array(32),
+  ])
+
+  /**
    * Key pair the last private key was imported from, or null
    */
   private static importedPair: KeyPair | null = null
@@ -186,13 +205,22 @@ export class PacketCipher {
    * @param raw 32 bytes
    */
   private static publicKeyOf(raw: Uint8Array): KeyObject {
+    if (raw.length !== 32) throw new RangeError('Key length is invalid')
+
+    PacketCipher.spki.set(raw, 12)
     return createPublicKey({
-      key: {
-        kty: 'OKP',
-        crv: 'X25519',
-        x: Buffer.from(raw).toString('base64url'),
-      },
-      format: 'jwk',
+      /**
+       * X25519 SPKI DER bytes
+       */
+      key: PacketCipher.spki,
+      /**
+       * Binary DER encoding
+       */
+      format: 'der',
+      /**
+       * SubjectPublicKeyInfo layout
+       */
+      type: 'spki',
     })
   }
 
@@ -254,9 +282,21 @@ export class PacketCipher {
   public open(packet: Uint8Array): Uint8Array | null {
     if (packet.length < dataHeaderSize + PacketCipher.overhead) return null
 
-    const header = packet.subarray(0, dataHeaderSize)
     const nonce = this.nonce
     nonce.set(packet.subarray(dataHeaderSize, dataHeaderSize + counterSize), 4)
+    const high = nonce.readUInt32BE(4)
+    if (high >= 0x20_0000) {
+      this.refusals += 1
+      return null
+    }
+
+    const counter = high * 0x1_0000_0000 + nonce.readUInt32BE(8)
+    if (!this.canAdmit(counter)) {
+      this.refusals += 1
+      return null
+    }
+
+    const header = packet.subarray(0, dataHeaderSize)
     const decipher = createDecipheriv('aes-256-gcm', this.receiveKey, nonce)
     decipher.setAAD(header)
     decipher.setAuthTag(packet.subarray(packet.length - tagSize))
@@ -270,19 +310,22 @@ export class PacketCipher {
       return null
     }
 
-    const high = nonce.readUInt32BE(4)
-    if (high >= 0x20_0000) {
-      this.refusals += 1
-      return null
-    }
-
-    const counter = high * 0x1_0000_0000 + nonce.readUInt32BE(8)
-    if (!this.admit(counter)) {
-      this.refusals += 1
-      return null
-    }
-
+    this.admit(counter)
     return body
+  }
+
+  /**
+   * Whether a counter falls inside the open replay window without changing state
+   * @param counter the sender's packet counter
+   */
+  private canAdmit(counter: number): boolean {
+    const newest = this.newest
+    if (counter > newest) return true
+
+    return (
+      newest - counter < replayWindow &&
+      this.opened[counter & (replayWindow - 1)] !== 1
+    )
   }
 
   /**

@@ -398,7 +398,12 @@ export class Cluster {
    */
   private async replaceBefore(index: number): Promise<boolean> {
     const fresh = this.spawn(index)
-    if (!(await this.waitReady(fresh)) || !this.running) {
+    if (
+      !(await this.waitReady(fresh)) ||
+      !this.running ||
+      fresh.exitCode !== null ||
+      fresh.killed
+    ) {
       await this.retire(fresh)
       return false
     }

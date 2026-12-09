@@ -14,15 +14,17 @@ import {
   type ServerChannel,
   type ServerOptions,
 } from '../../src/bootstrap/index.ts'
-import type {
-  Channel,
-  HandlerContext,
-  InboundHandler,
+import {
+  ShutdownEvent,
+  type Channel,
+  type HandlerContext,
+  type InboundHandler,
 } from '../../src/channel/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { Collector } from '../fixtures/collector/index.ts'
 import { EchoHandler } from '../fixtures/handlers/index.ts'
 import { MemoryLogger } from '../fixtures/logger/index.ts'
+import { caught } from '../fixtures/rejection/index.ts'
 
 /**
  * A connected client and what it has read
@@ -286,13 +288,17 @@ describe('Bootstrap', (): void => {
         '2001:0db8:0001:0002:ffff:0:0:9',
         '2001:db8:1:3::1',
         '::ffff:10.0.0.1',
+        '::ffff:0a00:0001',
+        '0:0:0:0:0:ffff:10.0.0.1',
         '10.0.0.1',
       ].map((address: string): string => Admission.groupOf(address)),
     ).toEqual([
       '2001:db8:1:2::/64',
       '2001:db8:1:2::/64',
       '2001:db8:1:3::/64',
-      '::ffff:10.0.0.1',
+      '10.0.0.1',
+      '10.0.0.1',
+      '10.0.0.1',
       '10.0.0.1',
     ])
   }, 5000)
@@ -344,5 +350,159 @@ describe('Bootstrap', (): void => {
       [FirstReadHandler.handlerName, 'echo'],
       ['echo'],
     ])
+  }, 5000)
+
+  test('filters sockets before channel allocation without leaking slots', async (): Promise<void> => {
+    let allow = false
+    let allocations = 0
+    const server = await bind(
+      new ServerBootstrap()
+        .options({
+          /**
+           * Only one connection allowed
+           */
+          maxConnections: 1,
+          /**
+           * Controlled by the allow flag
+           */
+          admit: (): boolean => allow,
+        })
+        .childHandler((channel: Channel): void => {
+          allocations += 1
+          channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
+        }),
+    )
+
+    await connect({ hostname, port: server.port }).then(
+      (client: Client): Promise<void> => client.channel.closed,
+      (): void => undefined,
+    )
+    expect<number>(allocations).toBe(0)
+    expect<number>(server.connections).toBe(0)
+
+    allow = true
+    const admitted = await connect({ hostname, port: server.port })
+    expect<string>(await roundTrip(admitted, 'ok')).toBe('ok')
+    expect<number>(allocations).toBe(1)
+  })
+
+  test('supports connectTimeout, AbortSignal and ServerChannel.drain', async (): Promise<void> => {
+    const preAborted = new AbortController()
+    preAborted.abort(new Error('cancelled'))
+    const bootstrap = new Bootstrap()
+      .options({
+        /**
+         * Quiet logger
+         */
+        logger: new MemoryLogger(),
+      })
+      .handler((): void => {
+        return
+      })
+
+    const abortedError = await caught(
+      bootstrap.connect(
+        { hostname, port: 1 },
+        {
+          /**
+           * Already aborted signal
+           */
+          signal: preAborted.signal,
+        },
+      ),
+    )
+    expect<string>(abortedError.message).toBe('Connect aborted')
+
+    const timedBootstrap = new Bootstrap()
+      .options({
+        /**
+         * Short connect timeout
+         */
+        connectTimeout: 50,
+        /**
+         * Quiet logger
+         */
+        logger: new MemoryLogger(),
+      })
+      .handler((): void => {
+        return
+      })
+
+    const unroutable = await timedBootstrap
+      .connect({ hostname: '192.0.2.1', port: 65000 })
+      .then(
+        (): string => 'connected',
+        (error: unknown): string =>
+          error instanceof Error ? error.message : String(error),
+      )
+    expect<boolean>(
+      unroutable === 'Connect timed out' || unroutable === 'Connection failed',
+    ).toBe(true)
+
+    const shutdownEvents: ShutdownEvent[] = []
+    const server = await bind(
+      new ServerBootstrap().childHandler((channel: Channel): void => {
+        channel.pipeline.addLast<InboundHandler>('graceful', {
+          /**
+           * Records shutdown events and closes cleanly
+           * @param context pipeline slot
+           * @param event user event
+           */
+          userEventTriggered: (
+            context: HandlerContext,
+            event: unknown,
+          ): void => {
+            if (event instanceof ShutdownEvent) {
+              shutdownEvents.push(event)
+              setTimeout((): void => {
+                void context.close()
+              }, 20)
+            }
+          },
+        })
+      }),
+    )
+    const client = await connect({ hostname, port: server.port })
+    while (server.connections < 1) await Bun.sleep(1)
+
+    await server.drain({
+      /**
+       * Plenty of time for the 20 ms handler close
+       */
+      timeout: 1000,
+    })
+
+    expect<number>(shutdownEvents.length).toBe(1)
+    expect<boolean>(server.isOpen).toBe(false)
+    expect<number>(server.connections).toBe(0)
+    await client.collector.inactive
+
+    const sticky = await bind(
+      new ServerBootstrap().childHandler((): void => {
+        return
+      }),
+    )
+    const linger = await connect({ hostname, port: sticky.port })
+    while (sticky.connections < 1) await Bun.sleep(1)
+
+    const drainAbort = new AbortController()
+    setTimeout((): void => {
+      drainAbort.abort()
+    }, 25)
+    const startedAt = performance.now()
+    await sticky.drain({
+      /**
+       * Long timeout cut short by signal
+       */
+      timeout: 5000,
+      /**
+       * Cancels wait early
+       */
+      signal: drainAbort.signal,
+    })
+
+    expect<number>(performance.now() - startedAt).toBeLessThan(1000)
+    expect<number>(sticky.connections).toBe(0)
+    await linger.collector.inactive
   }, 5000)
 })

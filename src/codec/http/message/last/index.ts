@@ -7,9 +7,9 @@ import { HttpContent, type ContentSource } from '../content/index.ts'
  */
 export class LastHttpContent extends HttpContent {
   /**
-   * Headers sent after a chunked body
+   * Stored trailers, created lazily on first access
    */
-  public readonly trailers: HttpHeaders
+  private trailersStore: HttpHeaders | null
 
   /**
    * Builds the final chunk, empty by default
@@ -17,11 +17,26 @@ export class LastHttpContent extends HttpContent {
    * @param trailers trailing headers, none by default
    */
   public constructor(
-    content: ContentSource = new Uint8Array(0),
-    trailers: HttpHeaders = new HttpHeaders(),
+    content: ContentSource = HttpContent.empty,
+    trailers?: HttpHeaders,
   ) {
     super(content)
 
-    this.trailers = trailers
+    this.trailersStore = trailers ?? null
+  }
+
+  /**
+   * Headers sent after a chunked body
+   */
+  public get trailers(): HttpHeaders {
+    this.trailersStore ??= new HttpHeaders()
+    return this.trailersStore
+  }
+
+  /**
+   * Existing trailers without allocating an empty instance, or null
+   */
+  public get rawTrailers(): HttpHeaders | null {
+    return this.trailersStore
   }
 }

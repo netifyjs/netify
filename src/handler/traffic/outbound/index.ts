@@ -271,8 +271,10 @@ export class ShapedOutbound implements Outbound {
    */
   public fail(error: Error): void {
     this.cancel()
+    const unsent = this.heldBytes
     this.held = []
     this.heldBytes = 0
+    if (unsent > 0) this.bucket.refund(unsent)
     this.emptied?.reject(error)
     this.emptied = null
     this.inner.fail(error)
@@ -294,7 +296,9 @@ export class ShapedOutbound implements Outbound {
    * @param wait milliseconds the bucket asked for
    */
   private hold(message: unknown, size: number, wait: number): void {
-    if (this.pendingBytes + size > this.limits.maxPendingBytes) {
+    const accounted = size > 0 ? size : 1
+    if (this.pendingBytes + accounted > this.limits.maxPendingBytes) {
+      if (size > 0) this.bucket.refund(size)
       this.events.failed(new QueueFullError())
       return
     }

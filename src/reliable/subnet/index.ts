@@ -1,25 +1,10 @@
-import { isIPv6 } from 'node:net'
+import { Admission } from '../../bootstrap/admission/index.ts'
 
 /**
  * Running counts by host, with IPv6 hosts sharing their /64
  * @class
  */
 export class SubnetTally {
-  /**
-   * Groups of an IPv6 address that make up its /64
-   */
-  private static readonly prefixGroups: number = 4
-
-  /**
-   * Groups in a whole IPv6 address
-   */
-  private static readonly allGroups: number = 8
-
-  /**
-   * Prefix of an IPv4 address carried in IPv6
-   */
-  private static readonly mapped: string = '::ffff:'
-
   /**
    * Counts by subnet key
    */
@@ -37,38 +22,7 @@ export class SubnetTally {
    * @param hostname an IP the socket reported
    */
   public static keyOf(hostname: string): string {
-    if (!isIPv6(hostname)) return hostname
-
-    const zone = hostname.indexOf('%')
-    const address = (
-      zone < 0 ? hostname : hostname.slice(0, zone)
-    ).toLowerCase()
-    if (address.startsWith(SubnetTally.mapped) && address.includes('.')) {
-      return address.slice(SubnetTally.mapped.length)
-    }
-
-    const prefix = SubnetTally.groupsOf(address).slice(
-      0,
-      SubnetTally.prefixGroups,
-    )
-    return `${prefix.join(':')}::/64`
-  }
-
-  /**
-   * Every group of an IPv6 address written out, without leading zeros
-   * @param address an IPv6 address with no zone
-   */
-  private static groupsOf(address: string): string[] {
-    const [head = '', tail] = address.split('::')
-    const left = head === '' ? [] : head.split(':')
-    const right = tail === undefined || tail === '' ? [] : tail.split(':')
-    const dotted = right.at(-1)?.includes('.') === true ? 1 : 0
-    const missing = SubnetTally.allGroups - left.length - right.length - dotted
-    const zeros = new Array<string>(Math.max(missing, 0)).fill('0')
-
-    return [...left, ...zeros, ...right].map((group: string): string =>
-      group.includes('.') ? group : Number.parseInt(group, 16).toString(16),
-    )
+    return Admission.groupOf(hostname)
   }
 
   /**

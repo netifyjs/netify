@@ -70,6 +70,11 @@ export type ServerOptions = {
    * Milliseconds a TLS handshake may take, 10 seconds by default and 0 for no limit
    */
   readonly handshakeTimeout?: number
+
+  /**
+   * Decides whether to accept a socket before allocating a channel
+   */
+  readonly admit?: (address: string) => boolean
 }
 
 /**
@@ -197,7 +202,7 @@ export class ServerBootstrap {
   }
 
   /**
-   * Admission hooks for the connection limits, or none without limits
+   * Admission hooks for connection limits and custom filters, or none
    */
   private admission(): Pick<DispatcherEvents, 'admit' | 'release'> {
     const maxTotal =
@@ -205,15 +210,39 @@ export class ServerBootstrap {
     const maxPerAddress =
       this.serverSettings.maxConnectionsPerAddress ?? Number.POSITIVE_INFINITY
     const unlimited = Number.POSITIVE_INFINITY
-    if (maxTotal === unlimited && maxPerAddress === unlimited) return {}
+    const filter = this.serverSettings.admit
+    if (
+      maxTotal === unlimited &&
+      maxPerAddress === unlimited &&
+      filter === undefined
+    ) {
+      return {}
+    }
+
+    if (
+      maxTotal === unlimited &&
+      maxPerAddress === unlimited &&
+      filter !== undefined
+    ) {
+      return {
+        /**
+         * Turns away peers rejected by the admission hook
+         * @param address the peer's IP
+         */
+        admit: (address: string): boolean => filter(address),
+      }
+    }
 
     const admission = new Admission(maxTotal, maxPerAddress)
     return {
       /**
-       * Turns away connections past the overall or per peer limit
+       * Turns away rejected peers or connections past the limits
        * @param address the peer's IP
        */
-      admit: (address: string): boolean => admission.admit(address),
+      admit: (address: string): boolean => {
+        if (filter !== undefined && !filter(address)) return false
+        return admission.admit(address)
+      },
       /**
        * Frees the slot an admitted connection held
        * @param address the peer's IP
