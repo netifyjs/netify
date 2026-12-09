@@ -1,4 +1,5 @@
 import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
+import { RingQueue } from '../../../queue/index.ts'
 import type { HttpDecoderOptions } from '../decoder/object/index.ts'
 import { HttpResponseDecoder } from '../decoder/response/index.ts'
 import { HttpRequestEncoder } from '../encoder/request/index.ts'
@@ -16,14 +17,17 @@ class AnsweringResponseDecoder extends HttpResponseDecoder {
   /**
    * Shared with the codec, oldest request first
    */
-  private readonly methods: HttpMethod[]
+  private readonly methods: RingQueue<HttpMethod>
 
   /**
    * Sets up the decoder with the codec's queue
    * @param options size limits for incoming responses
    * @param methods queue the codec pushes to on each write
    */
-  public constructor(options: HttpDecoderOptions, methods: HttpMethod[]) {
+  public constructor(
+    options: HttpDecoderOptions,
+    methods: RingQueue<HttpMethod>,
+  ) {
     super(options)
 
     this.methods = methods
@@ -52,7 +56,7 @@ export class HttpClientCodec extends DuplexHandlerAdapter {
   /**
    * Methods of requests sent but not answered yet
    */
-  private readonly methods: HttpMethod[]
+  private readonly methods: RingQueue<HttpMethod>
 
   /**
    * Handles everything inbound
@@ -71,7 +75,7 @@ export class HttpClientCodec extends DuplexHandlerAdapter {
   public constructor(options: HttpDecoderOptions = {}) {
     super()
 
-    this.methods = []
+    this.methods = new RingQueue<HttpMethod>()
     this.decoder = new AnsweringResponseDecoder(options, this.methods)
     this.encoder = new HttpRequestEncoder()
   }

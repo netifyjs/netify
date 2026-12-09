@@ -263,8 +263,14 @@ export type {
   SlotMover,
   SlotShift,
 } from './shard/index.ts'
-export { WorkerGroup, WorkerPool, WorkerService } from './worker/index.ts'
+export {
+  SharedRingBuffer,
+  WorkerGroup,
+  WorkerPool,
+  WorkerService,
+} from './worker/index.ts'
 export type {
+  SharedRingOptions,
   WorkerGroupOptions,
   WorkerGroupStats,
   WorkerPoolOptions,
@@ -273,6 +279,8 @@ export type {
   WorkerRequest,
   WorkerTask,
 } from './worker/index.ts'
+export { RingQueue } from './queue/index.ts'
+export type { RingQueueOptions } from './queue/index.ts'
 export {
   BinaryCodec,
   CompressionCodec,

@@ -149,26 +149,6 @@ export type OutboundDecorator<T extends Outbound = Outbound> = (
 ) => T
 
 /**
- * Bytes queued for the socket
- */
-type Entry = {
-  /**
-   * What's left to send
-   */
-  bytes: Uint8Array
-
-  /**
-   * Staging slab the bytes sit in, or null
-   */
-  arena: StagingArena | null
-
-  /**
-   * Whether the bytes belong to the read that's running
-   */
-  lent: boolean
-}
-
-/**
  * Someone waiting for the socket to take a certain number of bytes
  */
 type Waiter = {
@@ -197,6 +177,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Largest write copied into staging
    */
   public static readonly stagingLimit = 4096
+
+  /**
+   * Starting ring capacity for queued pieces
+   */
+  private static readonly initialCapacity = 16
 
   /**
    * Most bytes gathered into one write
@@ -231,14 +216,34 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private readonly events: OutboundEvents
 
   /**
-   * Pieces waiting, from first onwards
+   * Byte slices waiting in the ring
    */
-  private entries: Entry[]
+  private entryBytes: Uint8Array[]
 
   /**
-   * Index of the oldest waiting piece
+   * Staging slabs lined up with entryBytes
    */
-  private first: number
+  private entryArenas: (StagingArena | null)[]
+
+  /**
+   * Whether each queued piece is lent for the read
+   */
+  private entryLent: boolean[]
+
+  /**
+   * Ring index of the oldest waiting piece
+   */
+  private head: number
+
+  /**
+   * Pieces currently waiting in the ring
+   */
+  private count: number
+
+  /**
+   * Bitmask for wrapping ring indices
+   */
+  private mask: number
 
   /**
    * People waiting on flushed()
@@ -358,8 +363,12 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.transport = transport
     this.limits = limits
     this.events = events
-    this.entries = []
-    this.first = 0
+    this.entryBytes = []
+    this.entryArenas = []
+    this.entryLent = []
+    this.head = 0
+    this.count = 0
+    this.mask = 0
     this.waiters = []
     this.staging = StreamOutbound.unstaged
     this.arena = null
@@ -589,12 +598,19 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     Upkeep.shared.forget(this)
     this.close()
 
-    for (let index = this.first; index < this.entries.length; index++) {
-      this.entries[index]?.arena?.release()
+    const mask = this.mask
+    let slot = this.head
+    for (let seen = 0; seen < this.count; seen++) {
+      this.entryArenas[slot]?.release()
+      slot = (slot + 1) & mask
     }
 
-    this.entries = []
-    this.first = 0
+    this.entryBytes = []
+    this.entryArenas = []
+    this.entryLent = []
+    this.head = 0
+    this.count = 0
+    this.mask = 0
     this.borrowedBytes = null
     this.lending = 0
     this.size = 0
@@ -640,11 +656,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
 
     this.seal()
     const view = source.subarray(start, start + length)
-    this.entries.push({
-      bytes: borrowed ? view.slice() : view,
-      arena: null,
-      lent: false,
-    })
+    this.enqueue(borrowed ? view.slice() : view, null, false)
     this.resize(length)
   }
 
@@ -669,23 +681,23 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Hands queued bytes to the socket while it takes them
    */
   private push(): void {
-    if (this.first === this.entries.length) {
+    if (this.count === 0) {
       if (this.borrowedBytes === null) this.pushStaged()
       else this.pushBorrowed(this.borrowedBytes)
       return
     }
 
     this.seal()
-    while (this.first < this.entries.length && this.failure === null) {
-      const head = this.entries[this.first]
-      if (head === undefined) return
+    while (this.count > 0 && this.failure === null) {
+      const headBytes = this.entryBytes[this.head]
+      if (headBytes === undefined) return
 
       const gathered = this.gather()
-      const attempted = gathered > 0 ? gathered : head.bytes.length
+      const attempted = gathered > 0 ? gathered : headBytes.length
       const taken =
         gathered > 0
           ? this.attempt(StreamOutbound.scratch, 0, gathered)
-          : this.attempt(head.bytes, 0, attempted)
+          : this.attempt(headBytes, 0, attempted)
       if (taken < 0) return
 
       this.consume(taken)
@@ -768,21 +780,27 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Copies leading pieces into the scratch array and says how many bytes, or 0 for one piece
    */
   private gather(): number {
-    const entries = this.entries
-    const head = entries[this.first]
-    const next = entries[this.first + 1]
-    if (head === undefined || next === undefined) return 0
+    if (this.count < 2) return 0
+
+    const entryBytes = this.entryBytes
+    const mask = this.mask
+    const head = this.head
+    const first = entryBytes[head]
+    const second = entryBytes[(head + 1) & mask]
+    if (first === undefined || second === undefined) return 0
 
     const limit = StreamOutbound.gatherLimit
-    if (head.bytes.length + next.bytes.length > limit) return 0
+    if (first.length + second.length > limit) return 0
 
     let size = 0
-    for (let index = this.first; index < entries.length; index++) {
-      const bytes = entries[index]?.bytes
+    let slot = head
+    for (let seen = 0; seen < this.count; seen++) {
+      const bytes = entryBytes[slot]
       if (bytes === undefined || size + bytes.length > limit) break
 
       StreamOutbound.scratch.set(bytes, size)
       size += bytes.length
+      slot = (slot + 1) & mask
     }
 
     return size
@@ -793,32 +811,91 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * @param taken bytes the socket took
    */
   private consume(taken: number): void {
-    const entries = this.entries
+    const entryBytes = this.entryBytes
+    const entryArenas = this.entryArenas
+    const entryLent = this.entryLent
+    const mask = this.mask
     let remaining = taken
 
-    while (this.first < entries.length) {
-      const entry = entries[this.first]
-      if (entry === undefined) break
-      if (remaining < entry.bytes.length) {
-        if (remaining > 0) entry.bytes = entry.bytes.subarray(remaining)
+    while (this.count > 0) {
+      const slot = this.head
+      const bytes = entryBytes[slot]
+      if (bytes === undefined) break
+      if (remaining < bytes.length) {
+        if (remaining > 0) entryBytes[slot] = bytes.subarray(remaining)
         break
       }
 
-      remaining -= entry.bytes.length
-      if (entry.lent) this.lending -= 1
-      entry.arena?.release()
-      this.first += 1
+      remaining -= bytes.length
+      if (entryLent[slot] === true) this.lending -= 1
+      entryArenas[slot]?.release()
+      entryBytes[slot] = StreamOutbound.unstaged
+      entryArenas[slot] = null
+      entryLent[slot] = false
+      this.head = (slot + 1) & mask
+      this.count -= 1
     }
 
-    if (this.first === entries.length) {
-      entries.length = 0
-      this.first = 0
-    } else if (this.first > 1024 && this.first * 2 > entries.length) {
-      this.entries = entries.slice(this.first)
-      this.first = 0
-    }
+    if (this.count === 0) this.head = 0
 
     this.advance(taken)
+  }
+
+  /**
+   * Appends one queued piece into the parallel ring arrays
+   * @param bytes slice waiting for the socket
+   * @param arena slab holding the slice, or null
+   * @param lent whether the slice belongs to the running read
+   */
+  private enqueue(
+    bytes: Uint8Array,
+    arena: StagingArena | null,
+    lent: boolean,
+  ): void {
+    if (this.count === this.entryBytes.length) this.growEntries()
+
+    const slot = (this.head + this.count) & this.mask
+    this.entryBytes[slot] = bytes
+    this.entryArenas[slot] = arena
+    this.entryLent[slot] = lent
+    this.count += 1
+  }
+
+  /**
+   * Doubles the entry ring arrays and lays waiting pieces out from slot zero
+   */
+  private growEntries(): void {
+    const oldBytes = this.entryBytes
+    const oldArenas = this.entryArenas
+    const oldLent = this.entryLent
+    const oldLength = oldBytes.length
+    const nextLength =
+      oldLength === 0 ? StreamOutbound.initialCapacity : oldLength * 2
+    const nextBytes = new Array<Uint8Array>(nextLength).fill(
+      StreamOutbound.unstaged,
+    )
+    const nextArenas = new Array<StagingArena | null>(nextLength).fill(null)
+    const nextLent = new Array<boolean>(nextLength).fill(false)
+    const head = this.head
+    const tail = oldLength - head
+
+    for (let index = 0; index < tail; index++) {
+      nextBytes[index] = oldBytes[head + index] ?? StreamOutbound.unstaged
+      nextArenas[index] = oldArenas[head + index] ?? null
+      nextLent[index] = oldLent[head + index] ?? false
+    }
+
+    for (let index = 0; index < head; index++) {
+      nextBytes[tail + index] = oldBytes[index] ?? StreamOutbound.unstaged
+      nextArenas[tail + index] = oldArenas[index] ?? null
+      nextLent[tail + index] = oldLent[index] ?? false
+    }
+
+    this.entryBytes = nextBytes
+    this.entryArenas = nextArenas
+    this.entryLent = nextLent
+    this.head = 0
+    this.mask = nextLength - 1
   }
 
   /**
@@ -851,12 +928,16 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.lend()
     if (this.lending === 0) return
 
-    for (let index = this.first; index < this.entries.length; index++) {
-      const entry = this.entries[index]
-      if (entry?.lent !== true) continue
+    const mask = this.mask
+    let slot = this.head
+    for (let seen = 0; seen < this.count; seen++) {
+      const bytes = this.entryBytes[slot]
+      if (this.entryLent[slot] === true && bytes !== undefined) {
+        this.entryBytes[slot] = bytes.slice()
+        this.entryLent[slot] = false
+      }
 
-      entry.bytes = entry.bytes.slice()
-      entry.lent = false
+      slot = (slot + 1) & mask
     }
 
     this.lending = 0
@@ -869,11 +950,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     const bytes = this.borrowedBytes
     if (bytes === null) return
 
-    this.entries.push({
-      bytes: bytes.subarray(this.borrowedFrom, this.borrowedTo),
-      arena: null,
-      lent: true,
-    })
+    this.enqueue(bytes.subarray(this.borrowedFrom, this.borrowedTo), null, true)
     this.lending += 1
     this.borrowedBytes = null
   }
@@ -931,15 +1008,18 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.stalled = true
     this.seal()
 
-    const entries = this.entries
-    for (let index = this.first; index < entries.length; index++) {
-      const entry = entries[index]
-      const arena = entry?.arena ?? null
-      if (entry === undefined || arena?.isShared !== true) continue
+    const mask = this.mask
+    let slot = this.head
+    for (let seen = 0; seen < this.count; seen++) {
+      const bytes = this.entryBytes[slot]
+      const arena = this.entryArenas[slot] ?? null
+      if (bytes !== undefined && arena?.isShared === true) {
+        this.entryBytes[slot] = bytes.slice()
+        this.entryArenas[slot] = null
+        arena.release()
+      }
 
-      entry.bytes = entry.bytes.slice()
-      entry.arena = null
-      arena.release()
+      slot = (slot + 1) & mask
     }
   }
 
@@ -956,11 +1036,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       return
     }
 
-    this.entries.push({
-      bytes: this.staging.subarray(this.stagedFrom, this.stagedTo),
+    this.enqueue(
+      this.staging.subarray(this.stagedFrom, this.stagedTo),
       arena,
-      lent: false,
-    })
+      false,
+    )
     this.arena = null
     this.staging = StreamOutbound.unstaged
     this.stagedFrom = 0

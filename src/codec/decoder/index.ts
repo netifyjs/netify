@@ -281,7 +281,11 @@ export abstract class ByteToMessageDecoder<
     const pool = this.pool
     if (pool === null || this.depth > 1) return input.slice(index, size)
 
-    return input.sliceInto(index, size, pool.take() ?? ByteBuf.forPool(pool))
+    return input.sliceInto(
+      index,
+      size,
+      pool.take(size) ?? ByteBuf.forPool(pool),
+    )
   }
 
   /**

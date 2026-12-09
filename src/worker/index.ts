@@ -9,3 +9,5 @@ export type {
 } from './pool/index.ts'
 export { WorkerService } from './service/index.ts'
 export type { WorkerTask } from './service/index.ts'
+export { SharedRingBuffer } from './ring/index.ts'
+export type { SharedRingOptions } from './ring/index.ts'

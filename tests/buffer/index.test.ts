@@ -164,4 +164,34 @@ describe('ByteBuf', (): void => {
     expect<ByteBuf | null>(pool.take()).toBe(frame)
     expect<ByteBuf | null>(pool.take()).toBeNull()
   })
+
+  test('segregates pooled buffers by size class and enforces limit and discard', (): void => {
+    const pool = new ByteBufPool(3)
+    const small = ByteBuf.allocate(64)
+    const medium = ByteBuf.allocate(1024)
+    const large = ByteBuf.allocate(65536)
+    const extra = ByteBuf.allocate(64)
+
+    pool.give(small)
+    pool.give(large)
+    pool.give(medium)
+    pool.give(extra)
+
+    expect<ByteBuf | null>(pool.take(64)).toBe(small)
+    expect<ByteBuf | null>(pool.take(64)).toBe(medium)
+    expect<ByteBuf | null>(pool.take(64)).toBeNull()
+    expect<ByteBuf | null>(pool.take(65536)).toBe(large)
+    expect<ByteBuf | null>(pool.take()).toBeNull()
+
+    pool.give(small)
+    pool.give(large)
+    expect<ByteBuf | null>(pool.take()).toBe(large)
+    expect<ByteBuf | null>(pool.take()).toBe(small)
+
+    const discard = new ByteBufPool(0)
+    discard.give(small)
+    expect<boolean>(discard.isDiscard).toBe(true)
+    expect<ByteBuf | null>(discard.take()).toBeNull()
+    expect<ByteBuf | null>(discard.take(64)).toBeNull()
+  })
 })

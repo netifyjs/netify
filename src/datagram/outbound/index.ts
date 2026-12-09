@@ -31,6 +31,11 @@ type Waiter = {
  */
 export class DatagramOutbound implements Outbound, Flushable {
   /**
+   * Starting ring capacity for queued packets
+   */
+  private static readonly initialCapacity = 16
+
+  /**
    * Most packets handed to one sendMany
    */
   private static readonly batchLimit = 1024
@@ -56,7 +61,7 @@ export class DatagramOutbound implements Outbound, Flushable {
   private readonly events: OutboundEvents
 
   /**
-   * Payloads waiting, from first onwards
+   * Payloads waiting in the ring
    */
   private packets: Uint8Array[]
 
@@ -66,14 +71,24 @@ export class DatagramOutbound implements Outbound, Flushable {
   private recipients: (PacketAddress | null)[]
 
   /**
-   * Whether each payload is only lent for the read
+   * Whether each payload is lent for the read
    */
   private lent: boolean[]
 
   /**
-   * Index of the oldest waiting packet
+   * Ring index of the oldest waiting packet
    */
-  private first: number
+  private head: number
+
+  /**
+   * Packets currently waiting in the ring
+   */
+  private count: number
+
+  /**
+   * Bitmask for wrapping ring indices
+   */
+  private mask: number
 
   /**
    * Waiting packets that are still lent
@@ -151,7 +166,9 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets = []
     this.recipients = []
     this.lent = []
-    this.first = 0
+    this.head = 0
+    this.count = 0
+    this.mask = 0
     this.lending = 0
     this.waiters = []
     this.size = 0
@@ -261,7 +278,7 @@ export class DatagramOutbound implements Outbound, Flushable {
 
     if (this.bursting) {
       this.wanted = true
-      if (this.packets.length - this.first >= DatagramOutbound.batchLimit) {
+      if (this.count >= DatagramOutbound.batchLimit) {
         this.send()
       }
 
@@ -356,7 +373,9 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets = []
     this.recipients = []
     this.lent = []
-    this.first = 0
+    this.head = 0
+    this.count = 0
+    this.mask = 0
     this.lending = 0
     this.size = 0
     this.actual = 0
@@ -386,9 +405,13 @@ export class DatagramOutbound implements Outbound, Flushable {
 
     const borrowed = content instanceof ByteBuf && content.sharesBacking
     const lent = borrowed && this.inside
-    this.packets.push(borrowed && !lent ? bytes.slice() : bytes)
-    this.recipients.push(recipient)
-    this.lent.push(lent)
+    if (this.count === this.packets.length) this.grow()
+
+    const slot = (this.head + this.count) & this.mask
+    this.packets[slot] = borrowed && !lent ? bytes.slice() : bytes
+    this.recipients[slot] = recipient
+    this.lent[slot] = lent
+    this.count += 1
     if (lent) this.lending += 1
     this.actual += bytes.length
     this.resize(weight)
@@ -398,15 +421,17 @@ export class DatagramOutbound implements Outbound, Flushable {
    * Hands queued packets to the socket in batches
    */
   private push(): void {
-    while (this.first < this.packets.length && this.failure === null) {
+    while (this.count > 0 && this.failure === null) {
+      const contiguous = this.packets.length - this.head
       const count = Math.min(
-        this.packets.length - this.first,
+        this.count,
+        contiguous,
         DatagramOutbound.batchLimit,
       )
       const sent = this.transport.sendBatch(
         this.packets,
         this.recipients,
-        this.first,
+        this.head,
         count,
       )
       if (sent < 0) {
@@ -429,14 +454,22 @@ export class DatagramOutbound implements Outbound, Flushable {
    * @param count how many it took
    */
   private consume(count: number): void {
-    const end = this.first + count
-    if (end === this.packets.length) {
+    if (count === 0) return
+
+    const mask = this.mask
+    let slot = this.head
+    if (count === this.count) {
       const bytes = this.actual
       const weight = this.size
-      this.packets.length = 0
-      this.recipients.length = 0
-      this.lent.length = 0
-      this.first = 0
+      for (let seen = 0; seen < count; seen++) {
+        this.packets[slot] = DatagramOutbound.gone
+        this.recipients[slot] = null
+        this.lent[slot] = false
+        slot = (slot + 1) & mask
+      }
+
+      this.head = 0
+      this.count = 0
       this.lending = 0
       this.actual = 0
       this.advance(bytes, weight)
@@ -445,25 +478,63 @@ export class DatagramOutbound implements Outbound, Flushable {
 
     let bytes = 0
     let weight = 0
-    for (let index = this.first; index < end; index++) {
-      const length = this.packets[index]?.length ?? 0
+    for (let seen = 0; seen < count; seen++) {
+      const length = this.packets[slot]?.length ?? 0
       bytes += length
       weight += length === 0 ? 1 : length
-      this.packets[index] = DatagramOutbound.gone
-      this.recipients[index] = null
-      if (this.lent[index] === true) this.lending -= 1
+      this.packets[slot] = DatagramOutbound.gone
+      this.recipients[slot] = null
+      if (this.lent[slot] === true) {
+        this.lent[slot] = false
+        this.lending -= 1
+      }
+
+      slot = (slot + 1) & mask
     }
 
-    this.first = end
-    if (this.first > 1024 && this.first * 2 > this.packets.length) {
-      this.packets = this.packets.slice(this.first)
-      this.recipients = this.recipients.slice(this.first)
-      this.lent = this.lent.slice(this.first)
-      this.first = 0
-    }
-
+    this.head = slot
+    this.count -= count
     this.actual -= bytes
     this.advance(bytes, weight)
+  }
+
+  /**
+   * Doubles the packet ring arrays and lays waiting entries out from slot zero
+   */
+  private grow(): void {
+    const oldPackets = this.packets
+    const oldRecipients = this.recipients
+    const oldLent = this.lent
+    const oldLength = oldPackets.length
+    const nextLength =
+      oldLength === 0 ? DatagramOutbound.initialCapacity : oldLength * 2
+    const nextPackets = new Array<Uint8Array>(nextLength).fill(
+      DatagramOutbound.gone,
+    )
+    const nextRecipients = new Array<PacketAddress | null>(nextLength).fill(
+      null,
+    )
+    const nextLent = new Array<boolean>(nextLength).fill(false)
+    const head = this.head
+    const tail = oldLength - head
+
+    for (let index = 0; index < tail; index++) {
+      nextPackets[index] = oldPackets[head + index] ?? DatagramOutbound.gone
+      nextRecipients[index] = oldRecipients[head + index] ?? null
+      nextLent[index] = oldLent[head + index] ?? false
+    }
+
+    for (let index = 0; index < head; index++) {
+      nextPackets[tail + index] = oldPackets[index] ?? DatagramOutbound.gone
+      nextRecipients[tail + index] = oldRecipients[index] ?? null
+      nextLent[tail + index] = oldLent[index] ?? false
+    }
+
+    this.packets = nextPackets
+    this.recipients = nextRecipients
+    this.lent = nextLent
+    this.head = 0
+    this.mask = nextLength - 1
   }
 
   /**
@@ -497,12 +568,16 @@ export class DatagramOutbound implements Outbound, Flushable {
   private keep(): void {
     if (this.lending === 0) return
 
-    for (let index = this.first; index < this.packets.length; index++) {
-      const bytes = this.packets[index]
-      if (this.lent[index] !== true || bytes === undefined) continue
+    const mask = this.mask
+    let slot = this.head
+    for (let seen = 0; seen < this.count; seen++) {
+      const bytes = this.packets[slot]
+      if (this.lent[slot] === true && bytes !== undefined) {
+        this.packets[slot] = bytes.slice()
+        this.lent[slot] = false
+      }
 
-      this.packets[index] = bytes.slice()
-      this.lent[index] = false
+      slot = (slot + 1) & mask
     }
 
     this.lending = 0

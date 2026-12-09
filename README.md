@@ -86,12 +86,12 @@ One core, 64-byte messages, Ryzen 7 7800X3D. Method and full results are on the 
 
 | Test                                | Netify      | Compared with                                      |
 | ----------------------------------- | ----------- | -------------------------------------------------- |
-| TCP echo, length-framed             | 4.63M msg/s | Netty 2.45M, `node:net` 4.20M, `Bun.listen` 5.43M  |
-| UDP echo                            | 240k msg/s  | `node:dgram` 185k, `Bun.udpSocket` 253k            |
-| WebSocket echo                      | 1.29M msg/s | `ws` 1.33M, uWebSockets.js 1.33M                   |
-| WebSocket broadcast to 1000 clients | 4.29M msg/s | uWebSockets.js 4.34M, `ws` 240k                    |
-| HTTP plaintext, pipelined           | 1.00M req/s | `Bun.serve` 179k, `node:http` 185k                 |
-| TCP echo on 4 cores                 | 15.1M msg/s | Netty 8.92M, `node:net` 14.0M, `Bun.listen` 18.0M  |
+| TCP echo, length-framed             | 5.21M msg/s | Netty 2.45M, `node:net` 4.57M, `Bun.listen` 6.29M  |
+| UDP echo                            | 315k msg/s  | `node:dgram` 223k, `Bun.udpSocket` 323k            |
+| WebSocket echo                      | 1.72M msg/s | `ws` 1.69M, uWebSockets.js 1.50M                   |
+| WebSocket broadcast to 1000 clients | 5.52M msg/s | uWebSockets.js 5.73M, `ws` 320k                    |
+| HTTP plaintext, pipelined           | 1.24M req/s | `Bun.serve` 226k, `node:http` 184k                 |
+| TCP echo on 4 cores                 | 17.3M msg/s | Netty 8.92M, `node:net` 15.0M, `Bun.listen` 20.1M  |
 
 ## Docs
 

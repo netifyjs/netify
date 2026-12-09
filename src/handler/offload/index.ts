@@ -1,5 +1,6 @@
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
+import { RingQueue } from '../../queue/index.ts'
 import type { WorkerPool } from '../../worker/pool/index.ts'
 import type { Transferable } from 'bun'
 
@@ -93,7 +94,7 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
   /**
    * Steps in arrival order, oldest first
    */
-  private readonly steps: Step[]
+  private readonly steps: RingQueue<Step>
 
   /**
    * Jobs started and not yet delivered
@@ -121,7 +122,7 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
     this.takes = options.accepts
     this.maxInFlight = options.maxInFlight ?? OffloadHandler.defaultMaxInFlight
     this.moved = options.transfer ?? null
-    this.steps = []
+    this.steps = new RingQueue<Step>()
     this.inFlight = 0
     this.paused = false
     this.waitingForRoom = false
@@ -238,7 +239,7 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
   private drain(context: HandlerContext): void {
     const steps = this.steps
 
-    while (steps[0]?.ready === true) {
+    while (steps.peek()?.ready === true) {
       const step = steps.shift()
       if (step === undefined) return
       if (step.job) this.inFlight -= 1
