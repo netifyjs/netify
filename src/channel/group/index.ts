@@ -112,17 +112,21 @@ export class ChannelGroup implements Iterable<Channel> {
     bytes: Uint8Array | ByteBuf,
     matcher: ChannelMatcher | null = null,
   ): number {
-    const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+    if (this.channels.size === 0) return 0
+
     const list = this.snapshot()
     if (matcher === null) {
+      const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
       for (const channel of list) channel.send(shared)
       return list.length
     }
 
+    let shared: Uint8Array | null = null
     let count = 0
     for (const channel of list) {
       if (!matcher(channel)) continue
 
+      shared ??= bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
       channel.send(shared)
       count += 1
     }
@@ -139,6 +143,9 @@ export class ChannelGroup implements Iterable<Channel> {
     bytes: Uint8Array | ByteBuf,
     excluded: Channel,
   ): number {
+    if (this.channels.size === 0) return 0
+    if (this.channels.size === 1 && this.channels.has(excluded)) return 0
+
     const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
     const list = this.snapshot()
     let count = 0
@@ -161,12 +168,15 @@ export class ChannelGroup implements Iterable<Channel> {
     bytes: Uint8Array | ByteBuf,
     predicate: ChannelMatcher,
   ): number {
-    const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+    if (this.channels.size === 0) return 0
+
     const list = this.snapshot()
+    let shared: Uint8Array | null = null
     let count = 0
     for (const channel of list) {
       if (!channel.isActive || !predicate(channel)) continue
 
+      shared ??= bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
       channel.send(shared)
       count += 1
     }

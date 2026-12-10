@@ -239,4 +239,49 @@ describe('Shutdown', (): void => {
       }),
     ).toThrow(RangeError)
   })
+
+  test('bounds hung close targets to the timeout budget and isolates throwing onError', async (): Promise<void> => {
+    const errors: string[] = []
+    const closed: string[] = []
+    const hung: ShutdownTarget = {
+      /**
+       * Never settles
+       */
+      close: (): Promise<void> => new Promise<void>((): void => undefined),
+    }
+    const next: ShutdownTarget = {
+      /**
+       * Still closes after a hung target times out and onError throws
+       */
+      close: (): Promise<void> => {
+        closed.push('next')
+        return Promise.resolve()
+      },
+    }
+
+    const shutdown = Shutdown.watch([hung, next], {
+      /**
+       * Short timeout for hung close target
+       */
+      timeout: 30,
+      /**
+       * Captures errors then throws to verify loop isolation
+       * @param error target error
+       */
+      onError: (error: unknown): void => {
+        errors.push(error instanceof Error ? error.message : String(error))
+        throw new Error('logger failed')
+      },
+      /**
+       * Signal used for watching
+       */
+      signals: ['SIGUSR2'],
+    })
+
+    await shutdown.run()
+
+    expect<string[]>(errors).toEqual(['Shutdown timed out'])
+    expect<string[]>(closed).toEqual(['next'])
+    expect<boolean>(shutdown.isDone).toBe(true)
+  })
 })

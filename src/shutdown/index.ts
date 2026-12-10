@@ -222,12 +222,13 @@ export class Shutdown {
 
     try {
       for (const target of this.targets) {
+        const remaining = Math.min(
+          this.timeout,
+          Math.max(0, Math.ceil(deadline - performance.now())),
+        )
+
         try {
           if (target.drain !== undefined) {
-            const remaining = Math.min(
-              this.timeout,
-              Math.max(0, Math.ceil(deadline - performance.now())),
-            )
             await target.drain({
               /**
                * Remaining shutdown budget in milliseconds
@@ -235,11 +236,11 @@ export class Shutdown {
               timeout: remaining,
             })
           } else {
-            await target.close()
+            await Shutdown.closeWithin(target, remaining)
           }
         } catch (error) {
           failed = true
-          this.onError?.(error)
+          this.report(error)
         }
       }
     } finally {
@@ -249,6 +250,61 @@ export class Shutdown {
     }
 
     if (this.exit) process.exit(failed ? 1 : 0)
+  }
+
+  /**
+   * Closes one target within the remaining timeout budget
+   * @param target resource without a drain hook
+   * @param remaining milliseconds left in the shutdown budget
+   */
+  private static closeWithin(
+    target: ShutdownTarget,
+    remaining: number,
+  ): Promise<void> {
+    const closing = target.close()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let timedOut = false
+
+    return new Promise<void>(
+      (resolve: () => void, reject: (error: Error) => void): void => {
+        timer = setTimeout((): void => {
+          timedOut = true
+          reject(new Error('Shutdown timed out'))
+        }, remaining)
+        timer.unref()
+
+        void closing.then(
+          (): void => {
+            if (timer !== null) clearTimeout(timer)
+            if (!timedOut) resolve()
+          },
+          (error: unknown): void => {
+            if (timer !== null) clearTimeout(timer)
+            if (!timedOut) {
+              reject(
+                error instanceof Error
+                  ? error
+                  : new Error('Shutdown failed', { cause: error }),
+              )
+            }
+          },
+        )
+      },
+    )
+  }
+
+  /**
+   * Forwards a shutdown error without aborting remaining targets
+   * @param error failure thrown by a target
+   */
+  private report(error: unknown): void {
+    if (this.onError === null) return
+
+    try {
+      this.onError(error)
+    } catch {
+      return
+    }
   }
 
   /**
