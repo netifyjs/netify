@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import type { ByteBuf } from '../../../src/buffer/index.ts'
+import { ByteBuf } from '../../../src/buffer/index.ts'
 import { Channel } from '../../../src/channel/index.ts'
 import {
   DecoderError,
@@ -377,5 +377,69 @@ describe('ProxyProtocolHandler', (): void => {
     expect<string>(
       (slowloris.recorder.errors[0] as Error | undefined)?.message ?? '',
     ).toBe('Proxy header timed out')
+  })
+
+  test('grows fixed-capacity slices and caps buffered bytes past maxHeaderLength', (): void => {
+    const growing = withRemote(
+      '127.0.0.1',
+      new ProxyProtocolHandler({
+        /**
+         * Trust local loopback
+         */
+        trustedProxies: ['127.0.0.1'],
+        /**
+         * Small header cap below the combined trailing payload
+         */
+        maxHeaderLength: 64,
+      }),
+    )
+    const first = ByteBuf.wrap(new TextEncoder().encode('PROXY ')).slice(0, 6)
+    const payload = 'x'.repeat(200)
+    const second = ByteBuf.fromString(
+      `TCP4 1.2.3.4 5.6.7.8 111 222\r\n${payload}`,
+    )
+
+    growing.channel.receive(first, first.readableBytes)
+    growing.channel.receive(second, second.readableBytes)
+
+    expect<ProxyAddress | null>(
+      growing.channel.attributes.get<ProxyAddress>(
+        ProxyProtocolHandler.address,
+      ),
+    ).toEqual({
+      sourceAddress: '1.2.3.4',
+      sourcePort: 111,
+      destinationAddress: '5.6.7.8',
+      destinationPort: 222,
+      version: 1,
+      local: false,
+    })
+    const combined = growing.recorder.messages
+      .map((item: unknown): string =>
+        item instanceof ByteBuf ? item.toString() : '',
+      )
+      .join('')
+    expect<string>(combined).toBe(payload)
+
+    const oversized = withRemote(
+      '127.0.0.1',
+      new ProxyProtocolHandler({
+        /**
+         * Trust local loopback
+         */
+        trustedProxies: ['127.0.0.1'],
+        /**
+         * Small header cap
+         */
+        maxHeaderLength: 32,
+      }),
+    )
+    oversized.channel.receive(ByteBuf.fromString('PROXY '), 6)
+    oversized.channel.receive(ByteBuf.fromString('A'.repeat(4096)), 4096)
+
+    expect<boolean>(oversized.transport.ended).toBe(true)
+    expect<string>(
+      (oversized.recorder.errors[0] as Error | undefined)?.message ?? '',
+    ).toBe('Proxy header is too large')
   })
 })

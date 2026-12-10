@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/netify",
   "description": "A Netty-inspired networking framework for Bun, for TCP, UDP, reliable UDP and WebSocket game servers",
-  "version": "1.0.0-beta.9",
+  "version": "1.0.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -17,7 +17,7 @@
     "check": "bun run typecheck && bun run lint && bun --bun prettier --check . && bun test"
   },
   "engines": {
-    "bun": ">=1.2.0"
+    "bun": ">=1.4.0"
   },
   "author": "Sxip",
   "license": "MIT",

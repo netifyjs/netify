@@ -107,4 +107,39 @@ describe('WebSocketFrameEncoder', (): void => {
     if (!(text instanceof TextWebSocketFrame)) throw new Error('Not text')
     expect<string>(text.text()).toBe('hi')
   })
+
+  test('encodes string-backed text frames without materialising a ByteBuf', async (): Promise<void> => {
+    const plain = new Harness(new WebSocketFrameEncoder({ maskPayload: false }))
+    const masked = new Harness(new WebSocketFrameEncoder({ maskPayload: true }))
+    const plainDecoder = new Harness(
+      new WebSocketFrameDecoder({ expectMaskedFrames: false }),
+    )
+    const maskedDecoder = new Harness(
+      new WebSocketFrameDecoder({ expectMaskedFrames: true }),
+    )
+    const ascii = new TextWebSocketFrame('hello world')
+    const unicode = new TextWebSocketFrame('caf\u00e9 \u{1f680}')
+
+    plain.channel.write(ascii)
+    plain.channel.writeAndFlush(unicode)
+    masked.channel.write(ascii)
+    masked.channel.writeAndFlush(unicode)
+    await Promise.all([plain.channel.flushed(), masked.channel.flushed()])
+
+    expect<boolean>(ascii.hasContent).toBe(false)
+    expect<boolean>(unicode.hasContent).toBe(false)
+
+    await plainDecoder.feed(Uint8Array.from(plain.transport.written()))
+    await maskedDecoder.feed(Uint8Array.from(masked.transport.written()))
+    expect<string[]>(
+      plainDecoder.recorder.messages.map((item: unknown): string =>
+        item instanceof TextWebSocketFrame ? item.text() : '',
+      ),
+    ).toEqual(['hello world', 'caf\u00e9 \u{1f680}'])
+    expect<string[]>(
+      maskedDecoder.recorder.messages.map((item: unknown): string =>
+        item instanceof TextWebSocketFrame ? item.text() : '',
+      ),
+    ).toEqual(['hello world', 'caf\u00e9 \u{1f680}'])
+  })
 })

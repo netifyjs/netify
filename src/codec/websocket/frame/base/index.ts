@@ -59,6 +59,20 @@ export abstract class WebSocketFrame {
   }
 
   /**
+   * Whether the lazy ByteBuf payload has been created
+   */
+  public get hasContent(): boolean {
+    return this.buffer !== null
+  }
+
+  /**
+   * Backing string for an unmaterialised text frame, or null
+   */
+  public get rawText(): string | null {
+    return this.buffer === null ? this.source : null
+  }
+
+  /**
    * Rebinds a text frame to new text and its measured UTF-8 byte length
    * @param text replacement text payload
    * @param byteLength UTF-8 byte length of text

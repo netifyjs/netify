@@ -8,6 +8,7 @@ import {
   ShutdownEvent,
   type ChannelOptions,
   type HandlerContext,
+  type InboundHandler,
 } from '../../src/channel/index.ts'
 import {
   BinaryWebSocketFrame,
@@ -18,6 +19,7 @@ import {
 import {
   WebSocketBootstrap,
   WebSocketChannel,
+  WebSocketTopics,
   type UpgradeVerdict,
   type WebSocketBootstrapOptions,
   type WebSocketServer,
@@ -732,6 +734,24 @@ describe('WebSocketBootstrap', (): void => {
       expect<string | ArrayBuffer | undefined>(first.received[1]).toBe('tick')
       expect<string | ArrayBuffer | undefined>(second.received[0]).toBe('tick')
 
+      const [firstChannel, secondChannel] = server.channels
+      if (firstChannel === undefined || secondChannel === undefined) {
+        throw new Error('Missing channels')
+      }
+
+      firstChannel.publish('room', 'from-old')
+      secondChannel.publish('room', 'from-new')
+      await until(
+        (): boolean =>
+          first.received.length === 3 && second.received.length === 2,
+      )
+      expect<string | ArrayBuffer | undefined>(second.received[1]).toBe(
+        'from-old',
+      )
+      expect<string | ArrayBuffer | undefined>(first.received[2]).toBe(
+        'from-new',
+      )
+
       const bad = await caught(
         server.reloadTls({ key: 'invalid', cert: 'invalid' }),
       )
@@ -798,5 +818,55 @@ describe('WebSocketBootstrap', (): void => {
 
     expect<number>(response.status).toBe(503)
     expect<number>(server.connections).toBe(0)
+  })
+
+  test('retains text frames across await and preserves negative publish results', async (): Promise<void> => {
+    const kept: TextWebSocketFrame[] = []
+    const delayed: string[] = []
+    const server = await new WebSocketBootstrap()
+      .options({ path: '/game' })
+      .childHandler((channel: WebSocketChannel): void => {
+        channel.pipeline.addLast<InboundHandler>('text', {
+          /**
+           * Retains each text frame before awaiting
+           * @param context pipeline slot
+           * @param message incoming frame
+           */
+          channelRead: async (
+            context: HandlerContext,
+            message: unknown,
+          ): Promise<void> => {
+            if (!(message instanceof TextWebSocketFrame)) return
+
+            message.content.retain()
+            kept.push(message)
+            await Bun.sleep(15)
+            delayed.push(message.text())
+            message.content.release()
+            context.writeAndFlush(new TextWebSocketFrame(message.text()))
+          },
+        })
+      })
+      .bind({ hostname: '127.0.0.1', port: 0 })
+    servers.push(server)
+
+    const client = await connect(server.port)
+    client.socket.send('alpha')
+    client.socket.send('beta')
+    await until((): boolean => client.received.length === 2)
+    client.socket.close()
+
+    expect<string[]>(delayed).toEqual(['alpha', 'beta'])
+    expect<TextWebSocketFrame | undefined>(kept[0]).not.toBe(kept[1])
+    expect<string[]>(
+      kept.map((frame: TextWebSocketFrame): string => frame.text()),
+    ).toEqual(['alpha', 'beta'])
+    expect<number[]>([
+      WebSocketTopics.combine(10, 20),
+      WebSocketTopics.combine(10, -1),
+      WebSocketTopics.combine(-1, 10),
+      WebSocketTopics.combine(-1, -1),
+      WebSocketTopics.combine(0, 12),
+    ]).toEqual([30, -1, -1, -1, 12])
   })
 })

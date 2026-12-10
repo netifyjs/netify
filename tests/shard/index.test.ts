@@ -577,4 +577,39 @@ describe('ShardLink', (): void => {
       secondError instanceof Error ? secondError.message : '',
     ).toBe('Secret is missing')
   })
+
+  test('sends a compact error reply for oversized or unserialisable replies', async (): Promise<void> => {
+    const base = 34000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const logger = new MemoryLogger()
+    const first = await ShardLink.open({
+      id: 0,
+      peers,
+      maxMessageSize: 512,
+      timeout: 2000,
+      logger,
+    })
+    const second = await ShardLink.open({
+      id: 1,
+      peers,
+      maxMessageSize: 512,
+      timeout: 2000,
+      logger,
+    })
+
+    second.handle('huge', (): Uint8Array => new Uint8Array(2048))
+    second.handle('bad', (): unknown => (): void => undefined)
+
+    const oversized = await caught(first.request<unknown>(1, 'huge', null))
+    const unserialisable = await caught(first.request<unknown>(1, 'bad', null))
+
+    expect<string>(oversized.message).toBe('Message is too large')
+    expect<string>(unserialisable.message).toBe(
+      'Message could not be serialised',
+    )
+    await Promise.all([first.close(), second.close()])
+  })
 })

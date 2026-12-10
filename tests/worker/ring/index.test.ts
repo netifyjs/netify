@@ -195,4 +195,36 @@ describe('SharedRingBuffer', (): void => {
       peer.read(),
     ).toThrow('Frame is corrupted')
   })
+
+  test('writes frames larger than half capacity on an empty ring from any offset', (): void => {
+    const ring = SharedRingBuffer.create({ capacity: 64 })
+    const peer = SharedRingBuffer.from(ring.buffer)
+
+    const half = Uint8Array.from(
+      { length: 28 },
+      (_: unknown, index: number): number => index + 1,
+    )
+    expect<boolean>(ring.write(half)).toBe(true)
+    expect<Uint8Array | null>(peer.read()).toEqual(half)
+    expect<number>(ring.readableBytes).toBe(0)
+    expect<number>(ring.writableBytes).toBe(60)
+
+    const large = Uint8Array.from(
+      { length: 44 },
+      (_: unknown, index: number): number => (index * 3 + 7) & 0xff,
+    )
+    expect<boolean>(ring.write(large)).toBe(true)
+    expect<Uint8Array | null>(peer.read()).toEqual(large)
+    expect<number>(ring.readableBytes).toBe(0)
+
+    const maximum = Uint8Array.from(
+      { length: 56 },
+      (_: unknown, index: number): number => (255 - index) & 0xff,
+    )
+    expect<boolean>(ring.write(maximum)).toBe(true)
+    const target = new Uint8Array(56)
+    expect<number>(peer.readInto(target)).toBe(56)
+    expect<Uint8Array>(target).toEqual(maximum)
+    expect<number>(ring.readableBytes).toBe(0)
+  })
 })

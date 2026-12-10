@@ -40,12 +40,21 @@ export class RedisDiscovery implements Discovery {
   private static readonly claimScript: string = `
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local lease = tonumber(ARGV[4])
+local lease = tonumber(ARGV[3])
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
+for i = 1, #expired do
+  redis.call('HDEL', KEYS[2], expired[i])
+end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
-for id = tonumber(ARGV[5]), tonumber(ARGV[6]) do
-  local value = cjson.encode({ id = id, address = cjson.decode(ARGV[2]), instance = ARGV[3] })
-  if redis.call('SET', ARGV[1] .. id, value, 'NX', 'PX', lease) then
-    redis.call('ZADD', KEYS[1], now + lease, value)
+for id = tonumber(ARGV[4]), tonumber(ARGV[5]) do
+  local field = tostring(id)
+  local current = redis.call('HGET', KEYS[2], field)
+  local score = redis.call('ZSCORE', KEYS[1], field)
+  if not current or not score or tonumber(score) <= now then
+    redis.call('ZREM', KEYS[1], field)
+    local value = cjson.encode({ id = id, address = cjson.decode(ARGV[1]), instance = ARGV[2] })
+    redis.call('HSET', KEYS[2], field, value)
+    redis.call('ZADD', KEYS[1], now + lease, field)
     return id
   end
 end
@@ -55,12 +64,17 @@ return -1`
    * Extends this shard's lease, 0 if another process holds the id now
    */
   private static readonly renewScript: string = `
-local value = redis.call('GET', KEYS[1])
-if not value or cjson.decode(value).instance ~= ARGV[1] then return 0 end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-redis.call('PEXPIRE', KEYS[1], ARGV[2])
-redis.call('ZADD', KEYS[2], now + tonumber(ARGV[2]), value)
+local value = redis.call('HGET', KEYS[2], ARGV[1])
+if not value or cjson.decode(value).instance ~= ARGV[2] then return 0 end
+local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not score or tonumber(score) <= now then
+  redis.call('ZREM', KEYS[1], ARGV[1])
+  redis.call('HDEL', KEYS[2], ARGV[1])
+  return 0
+end
+redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[1])
 return 1`
 
   /**
@@ -69,17 +83,31 @@ return 1`
   private static readonly membersScript: string = `
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
+for i = 1, #expired do
+  redis.call('HDEL', KEYS[2], expired[i])
+end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
-return redis.call('ZRANGE', KEYS[1], 0, -1)`
+local ids = redis.call('ZRANGE', KEYS[1], 0, -1)
+local result = {}
+for i = 1, #ids do
+  local value = redis.call('HGET', KEYS[2], ids[i])
+  if value then
+    result[#result + 1] = value
+  else
+    redis.call('ZREM', KEYS[1], ids[i])
+  end
+end
+return result`
 
   /**
    * Gives the id back if this process still holds it
    */
   private static readonly leaveScript: string = `
-local value = redis.call('GET', KEYS[1])
-if value and cjson.decode(value).instance == ARGV[1] then
-  redis.call('DEL', KEYS[1])
-  redis.call('ZREM', KEYS[2], value)
+local value = redis.call('HGET', KEYS[2], ARGV[1])
+if value and cjson.decode(value).instance == ARGV[2] then
+  redis.call('HDEL', KEYS[2], ARGV[1])
+  redis.call('ZREM', KEYS[1], ARGV[1])
 end
 return 1`
 
@@ -99,14 +127,14 @@ return 1`
   private readonly redis: RedisClient
 
   /**
-   * Prefix of every key, with a hash tag so they share a cluster slot
-   */
-  private readonly prefix: string
-
-  /**
    * Who holds a lease, by expiry
    */
   private readonly index: string
+
+  /**
+   * Per-id lease entries sharing the cluster hash slot
+   */
+  private readonly leases: string
 
   /**
    * Hears about renewals that failed
@@ -119,9 +147,9 @@ return 1`
   private instance: string | null
 
   /**
-   * Key of this shard's lease, or null before it joins
+   * Claimed shard id field in the leases hash, or null before it joins
    */
-  private key: string | null
+  private shardField: string | null
 
   /**
    * Safe deadline from the last good renewal
@@ -147,16 +175,22 @@ return 1`
       throw new RangeError('Lease is invalid')
     }
 
-    if (options.cluster === '') throw new RangeError('Cluster is invalid')
+    if (
+      options.cluster === '' ||
+      options.cluster.includes('{') ||
+      options.cluster.includes('}')
+    ) {
+      throw new RangeError('Cluster name is invalid')
+    }
 
     this.lease = lease
     this.grace = 0
     this.redis = options.redis
-    this.prefix = `netify:{${options.cluster}}:shard:`
     this.index = `netify:{${options.cluster}}:members`
+    this.leases = `netify:{${options.cluster}}:leases`
     this.logger = options.logger ?? new ConsoleLogger()
     this.instance = null
-    this.key = null
+    this.shardField = null
     this.until = 0
     this.timer = null
     this.ended = false
@@ -176,9 +210,9 @@ return 1`
     const started = performance.now()
     const claimed: unknown = await this.redis.send('EVAL', [
       RedisDiscovery.claimScript,
-      '1',
+      '2',
       this.index,
-      this.prefix,
+      this.leases,
       JSON.stringify(self.address),
       self.instance,
       String(this.lease),
@@ -191,7 +225,7 @@ return 1`
     }
 
     this.instance = self.instance
-    this.key = `${this.prefix}${String(claimed)}`
+    this.shardField = String(claimed)
     this.until = started + (this.lease * 2) / 3
     this.schedule()
     return claimed
@@ -203,8 +237,9 @@ return 1`
   public async members(): Promise<readonly ShardMember[]> {
     const values: unknown = await this.redis.send('EVAL', [
       RedisDiscovery.membersScript,
-      '1',
+      '2',
       this.index,
+      this.leases,
     ])
     if (!Array.isArray(values)) throw new Error('Reply is invalid')
 
@@ -231,13 +266,14 @@ return 1`
     this.timer = null
     this.ended = true
     this.until = 0
-    if (this.key === null || this.instance === null) return
+    if (this.shardField === null || this.instance === null) return
 
     await this.redis.send('EVAL', [
       RedisDiscovery.leaveScript,
       '2',
-      this.key,
       this.index,
+      this.leases,
+      this.shardField,
       this.instance,
     ])
   }
@@ -259,17 +295,18 @@ return 1`
    * Extends the lease, moving the safe deadline on success
    */
   private async renew(): Promise<void> {
-    const key = this.key
+    const field = this.shardField
     const instance = this.instance
-    if (key === null || instance === null) return
+    if (field === null || instance === null) return
 
     const started = performance.now()
     try {
       const renewed: unknown = await this.redis.send('EVAL', [
         RedisDiscovery.renewScript,
         '2',
-        key,
         this.index,
+        this.leases,
+        field,
         instance,
         String(this.lease),
       ])
@@ -289,7 +326,7 @@ return 1`
    * Gives up for good once another process took the id
    */
   private lost(): void {
-    this.logger.warn({ shard: this.key }, 'Shard id was taken')
+    this.logger.warn({ shard: this.shardField }, 'Shard id was taken')
     this.ended = true
     this.until = 0
   }

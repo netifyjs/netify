@@ -3,9 +3,12 @@ import { describe, expect, test } from 'bun:test'
 import { ByteBuf } from '../../src/buffer/index.ts'
 import {
   Channel,
+  FlushScheduler,
   QueueFullError,
+  type Flushable,
   type HandlerContext,
   type InboundHandler,
+  type Outbound,
 } from '../../src/channel/index.ts'
 import { MemoryLogger } from '../fixtures/logger/index.ts'
 import { Recorder } from '../fixtures/recorder/index.ts'
@@ -485,5 +488,59 @@ describe('Channel', (): void => {
 
     expect<boolean>(channel.isActive).toBe(false)
     expect<unknown[]>(recorder.errors).toEqual([new Error('Setup failed')])
+  })
+
+  test('copies borrowed ranges without direct support and cancels delayed flushes cleanly', async (): Promise<void> => {
+    const queued: Uint8Array[] = []
+    const transport = new FakeTransport()
+    const channel = new Channel(transport, {
+      /**
+       * Keeps logs out of the test output
+       */
+      logger: new MemoryLogger(),
+      /**
+       * Custom outbound lacking writeBorrowedRange
+       * @param inner unused transport
+       */
+      outbound: (): Outbound => ({
+        isWritable: true,
+        pendingBytes: 0,
+        writtenBytes: 0,
+        stagingBuffer: new Uint8Array(0),
+        write: (message: unknown): void => {
+          if (message instanceof Uint8Array) queued.push(message)
+        },
+        reserve: (): number => -1,
+        commit: (): void => undefined,
+        flush: (): void => undefined,
+        send: (): void => undefined,
+        drain: (): void => undefined,
+        flushed: (): Promise<void> => Promise.resolve(),
+        reading: (): void => undefined,
+        fail: (): void => undefined,
+      }),
+    })
+    const source = Uint8Array.of(10, 20, 30, 40)
+    channel.queueBorrowedRange(source, 1, 2)
+    source.fill(0)
+
+    expect<number[]>([...(queued[0] ?? [])]).toEqual([20, 30])
+
+    let fired = 0
+    const target: Flushable = {
+      /**
+       * Counts delayed flushes
+       */
+      send: (): void => {
+        fired += 1
+      },
+    }
+    const scheduler = new FlushScheduler()
+    scheduler.cancel(target)
+    scheduler.later(target, 15)
+    scheduler.cancel(target)
+    await Bun.sleep(30)
+
+    expect<number>(fired).toBe(0)
   })
 })

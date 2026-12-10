@@ -116,7 +116,7 @@ export class ChannelGroup implements Iterable<Channel> {
 
     const list = this.snapshot()
     if (matcher === null) {
-      const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+      const shared = ChannelGroup.bytesOf(bytes)
       for (const channel of list) channel.send(shared)
       return list.length
     }
@@ -126,7 +126,7 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (!matcher(channel)) continue
 
-      shared ??= bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+      shared ??= ChannelGroup.bytesOf(bytes)
       channel.send(shared)
       count += 1
     }
@@ -146,7 +146,7 @@ export class ChannelGroup implements Iterable<Channel> {
     if (this.channels.size === 0) return 0
     if (this.channels.size === 1 && this.channels.has(excluded)) return 0
 
-    const shared = bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+    const shared = ChannelGroup.bytesOf(bytes)
     const list = this.snapshot()
     let count = 0
     for (const channel of list) {
@@ -176,12 +176,23 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (!channel.isActive || !predicate(channel)) continue
 
-      shared ??= bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+      shared ??= ChannelGroup.bytesOf(bytes)
       channel.send(shared)
       count += 1
     }
 
     return count
+  }
+
+  /**
+   * Extracts raw bytes to broadcast, copying a pooled buffer that shares backing memory
+   * @param bytes whole frames
+   */
+  private static bytesOf(bytes: Uint8Array | ByteBuf): Uint8Array {
+    if (!(bytes instanceof ByteBuf)) return bytes
+
+    const view = bytes.toUint8Array()
+    return bytes.sharesBacking ? view.slice() : view
   }
 
   /**

@@ -54,4 +54,28 @@ describe('HttpHeaders', (): void => {
     expect<number | null>(matching.contentLength()).toBe(5)
     expect<number | null>(exoticSpace.contentLength()).toBeNull()
   })
+
+  test('tracks exact wire size across single, repeated and non-ASCII replacements', (): void => {
+    const headers = new HttpHeaders([
+      ['Content-Type', 'text/plain'],
+      ['X-Tag', 'one'],
+      ['X-Tag', 'two'],
+    ])
+    expect<number>(headers.measureWire()).toBe(headers.serialize().length)
+
+    headers.set('Content-Type', 'application/json')
+    expect<number>(headers.measureWire()).toBe(headers.serialize().length)
+
+    headers.set('X-Tag', 'solo')
+    expect<number>(headers.measureWire()).toBe(headers.serialize().length)
+
+    headers.set('X-Tag', 'caf\u00e9')
+    expect<number>(headers.measureWire()).toBe(-1)
+
+    headers.set('X-Tag', 'plain')
+    expect<number>(headers.measureWire()).toBe(headers.serialize().length)
+    expect<string | null | undefined>(headers.getOnly('x-tag')).toBe('plain')
+    headers.add('X-Tag', 'extra')
+    expect<string | null | undefined>(headers.getOnly('x-tag')).toBeUndefined()
+  })
 })

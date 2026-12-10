@@ -244,4 +244,30 @@ describe('CompressionCodec', (): void => {
       'Decompressed frame is too large',
     ])
   })
+
+  test('falls back to uncompressed for incompressible data and stages directly onto the socket', async (): Promise<void> => {
+    const direct = new Harness(
+      new CompressionCodec({
+        /**
+         * Low threshold so random bytes attempt compression
+         */
+        minBytes: 32,
+      }),
+    )
+    const random = new Uint8Array(128)
+    crypto.getRandomValues(random)
+    direct.channel.writeAndFlush(ByteBuf.wrap(random))
+    await direct.channel.flushed()
+
+    const wire = Uint8Array.from(direct.transport.written())
+    expect<number | undefined>(wire[0]).toBe(CompressionCodec.uncompressedFlag)
+    expect<Uint8Array>(wire.subarray(1)).toEqual(random)
+
+    const receiver = new Harness(new CompressionCodec({ minBytes: 32 }))
+    receiver.channel.receive(ByteBuf.wrap(wire), wire.length)
+    const decoded = receiver.recorder.messages[0]
+    expect<Uint8Array>(
+      decoded instanceof ByteBuf ? decoded.toUint8Array() : new Uint8Array(0),
+    ).toEqual(random)
+  })
 })

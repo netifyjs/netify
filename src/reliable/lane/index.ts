@@ -710,7 +710,17 @@ export class Lane {
     if (payload.length === 0) return false
 
     const base = (id - index) & 0xffff
+    const behind = (this.floor - base) & 0xffff
     const existing = this.groups.get(base)
+    if (behind >= this.window && behind < 0x8000) {
+      if (existing !== undefined) {
+        this.groups.delete(base)
+        this.heldBytes -= existing.cost
+      }
+
+      return false
+    }
+
     const fresh = existing === undefined
     if (fresh && this.groups.size >= this.window) {
       this.pruneGroups()
@@ -721,23 +731,28 @@ export class Lane {
 
     const baseCost = fresh ? Lane.messageOverhead + count * 8 : 0
     const pieceCost = payload.length + Lane.messageOverhead
-    if (!this.fits(group, index, count, payload.length, baseCost + pieceCost)) {
-      return false
+    const cost = baseCost + pieceCost
+    if (!this.fits(group, index, count, payload.length, cost)) {
+      if (this.heldBytes + cost <= this.maxHeldBytes) return false
+
+      this.pruneGroups()
+      if (!this.fits(group, index, count, payload.length, cost)) return false
     }
 
-    this.mark(id)
     group.pieces[index] = payload.slice()
     group.received += 1
     group.bytes += payload.length
-    group.cost += baseCost + pieceCost
-    this.heldBytes += baseCost + pieceCost
+    group.cost += cost
+    this.heldBytes += cost
     if (group.received < count) {
       if (fresh) this.groups.set(base, group)
+      this.mark(id)
       return true
     }
 
     this.groups.delete(base)
     this.heldBytes -= group.cost
+    this.mark(id)
     deliver(Lane.concat(group))
     return true
   }
@@ -800,9 +815,18 @@ export class Lane {
     seen[id & mask] = 1
 
     let floor = this.floor
+    const hasGroups = this.groups.size > 0
     while (seen[floor & mask] === 1) {
       seen[floor & mask] = 0
       floor = (floor + 1) & 0xffff
+      if (hasGroups && this.groups.size > 0) {
+        const expired = (floor - this.window - 1) & 0xffff
+        const stale = this.groups.get(expired)
+        if (stale !== undefined) {
+          this.groups.delete(expired)
+          this.heldBytes -= stale.cost
+        }
+      }
     }
 
     this.floor = floor

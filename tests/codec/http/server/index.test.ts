@@ -263,4 +263,45 @@ describe('HttpServerCodec', (): void => {
     await Bun.sleep(80)
     expect<boolean>(idle.transport.ended).toBe(true)
   })
+
+  test('keeps shared response headers clean at the request cap and waits for pipelined requests before idling', async (): Promise<void> => {
+    const shared = new FullHttpResponse(HttpResponseStatus.OK)
+    shared.setContentLength(0)
+    const capped = new Harness(
+      new HttpServerCodec({
+        /**
+         * Close after 1 response
+         */
+        maxRequestsPerConnection: 1,
+      }),
+    )
+
+    await capped.feed('GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+    capped.channel.writeAndFlush(shared)
+
+    expect<string | null>(shared.headers.get('Connection')).toBeNull()
+    expect<string>(capped.transport.text()).toBe(
+      'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+    )
+    expect<boolean>(capped.transport.ended).toBe(true)
+
+    const pipelined = new Harness(
+      new HttpServerCodec({
+        /**
+         * Tight idle timeout between requests
+         */
+        keepAliveTimeout: 40,
+      }),
+    )
+    await pipelined.feed(
+      'GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n',
+    )
+    pipelined.channel.writeAndFlush(shared)
+    await Bun.sleep(70)
+    expect<boolean>(pipelined.transport.ended).toBe(false)
+
+    pipelined.channel.writeAndFlush(shared)
+    await Bun.sleep(70)
+    expect<boolean>(pipelined.transport.ended).toBe(true)
+  })
 })

@@ -123,10 +123,7 @@ export class CookieJar {
    * @param address where the client is
    */
   private charge(address: PacketAddress): boolean {
-    if (this.hosts.count(address.hostname) >= this.perHost) return false
-
-    this.hosts.add(address.hostname, 1)
-    return true
+    return this.hosts.tryIncrement(address.hostname, this.perHost)
   }
 
   /**

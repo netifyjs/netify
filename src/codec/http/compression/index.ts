@@ -43,21 +43,6 @@ export type HttpCompressionOptions = {
 }
 
 /**
- * One parsed coding token and its quality weight
- */
-type ParsedCoding = {
-  /**
-   * Lowercased content coding name or wildcard
-   */
-  readonly coding: string
-
-  /**
-   * Negotiated quality weight in [0, 1]
-   */
-  readonly weight: number
-}
-
-/**
  * Negotiates Accept-Encoding on inbound HTTP requests and compresses outbound full responses
  * @class
  */
@@ -79,6 +64,16 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
    * Default cap on queued pipelined requests
    */
   public static readonly defaultMaxPending: number = 1024
+
+  /**
+   * Most cached Accept-Encoding values kept per handler
+   */
+  private static readonly maxCachedValues: number = 64
+
+  /**
+   * Longest Accept-Encoding string eligible for caching
+   */
+  private static readonly maxCachedLength: number = 64
 
   /**
    * Configured algorithms in server preference order
@@ -117,6 +112,26 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   private readonly pendingRequests: RingQueue<HttpRequest> | null
 
   /**
+   * Cached negotiation outcomes for single Accept-Encoding header values
+   */
+  private readonly cache: Map<string, CompressionAlgorithm | null>
+
+  /**
+   * Scratch weight for zstd during negotiation
+   */
+  private zstdWeight: number
+
+  /**
+   * Scratch weight for gzip during negotiation
+   */
+  private gzipWeight: number
+
+  /**
+   * Scratch weight for wildcard during negotiation
+   */
+  private wildcardWeight: number
+
+  /**
    * Validates compression settings and sets up the request queue
    * @param options algorithms, minimum size and effort level
    */
@@ -142,6 +157,10 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
     this.pending = new RingQueue<CompressionAlgorithm | null>()
     this.pendingRequests =
       this.filter === null ? null : new RingQueue<HttpRequest>()
+    this.cache = new Map<string, CompressionAlgorithm | null>()
+    this.zstdWeight = -1
+    this.gzipWeight = -1
+    this.wildcardWeight = -1
   }
 
   /**
@@ -162,9 +181,11 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
       if (message.method.name === 'HEAD') {
         this.pending.push(null)
       } else {
-        const first = message.headers.get('accept-encoding')
-        if (first === null) {
+        const only = message.headers.getOnly('accept-encoding')
+        if (only === null) {
           this.pending.push(null)
+        } else if (only !== undefined) {
+          this.pending.push(this.negotiateSingle(only))
         } else {
           this.pending.push(this.negotiate(message.headers))
         }
@@ -284,53 +305,132 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   }
 
   /**
+   * Picks the best encoding for a single Accept-Encoding header value using the bounded cache
+   * @param value single Accept-Encoding header value
+   */
+  private negotiateSingle(value: string): CompressionAlgorithm | null {
+    const cached = this.cache.get(value)
+    if (cached !== undefined) return cached
+
+    this.zstdWeight = -1
+    this.gzipWeight = -1
+    this.wildcardWeight = -1
+    this.scanHeaderValue(value)
+    const chosen = this.pickBest()
+
+    if (
+      value.length <= HttpCompressionHandler.maxCachedLength &&
+      this.cache.size < HttpCompressionHandler.maxCachedValues
+    ) {
+      this.cache.set(value, chosen)
+    }
+
+    return chosen
+  }
+
+  /**
    * Picks the best mutually acceptable encoding from Accept-Encoding headers, or null
    * @param headers request headers containing Accept-Encoding
    */
   private negotiate(headers: HttpHeaders): CompressionAlgorithm | null {
-    let zstdWeight = -1
-    let gzipWeight = -1
-    let wildcardWeight = -1
+    this.zstdWeight = -1
+    this.gzipWeight = -1
+    this.wildcardWeight = -1
 
     for (const headerValue of headers.getAll('accept-encoding')) {
-      let start = 0
-      while (start <= headerValue.length) {
-        let end = headerValue.indexOf(',', start)
-        if (end === -1) end = headerValue.length
-
-        const part = HttpHeaders.trim(headerValue.slice(start, end))
-        start = end + 1
-        if (part === '') continue
-
-        const parsed = HttpCompressionHandler.parseCoding(part)
-        if (parsed === null) continue
-
-        if (parsed.coding === 'zstd') {
-          zstdWeight = HttpCompressionHandler.mergeWeight(
-            zstdWeight,
-            parsed.weight,
-          )
-        } else if (parsed.coding === 'gzip' || parsed.coding === 'x-gzip') {
-          gzipWeight = HttpCompressionHandler.mergeWeight(
-            gzipWeight,
-            parsed.weight,
-          )
-        } else if (parsed.coding === '*') {
-          wildcardWeight = HttpCompressionHandler.mergeWeight(
-            wildcardWeight,
-            parsed.weight,
-          )
-        }
-      }
+      this.scanHeaderValue(headerValue)
     }
 
+    return this.pickBest()
+  }
+
+  /**
+   * Parses every comma-separated coding inside one Accept-Encoding header value
+   * @param headerValue raw header value
+   */
+  private scanHeaderValue(headerValue: string): void {
+    const total = headerValue.length
+    let start = 0
+
+    while (start <= total) {
+      let end = headerValue.indexOf(',', start)
+      if (end === -1) end = total
+
+      let memberStart = start
+      let memberEnd = end
+      while (
+        memberStart < memberEnd &&
+        HttpCompressionHandler.isBlank(headerValue.charCodeAt(memberStart))
+      ) {
+        memberStart += 1
+      }
+
+      while (
+        memberEnd > memberStart &&
+        HttpCompressionHandler.isBlank(headerValue.charCodeAt(memberEnd - 1))
+      ) {
+        memberEnd -= 1
+      }
+
+      start = end + 1
+      if (memberStart >= memberEnd) continue
+
+      const semi = headerValue.indexOf(';', memberStart)
+      const hasSemi = semi !== -1 && semi < memberEnd
+      let codingEnd = hasSemi ? semi : memberEnd
+      while (
+        codingEnd > memberStart &&
+        HttpCompressionHandler.isBlank(headerValue.charCodeAt(codingEnd - 1))
+      ) {
+        codingEnd -= 1
+      }
+
+      const coding = HttpCompressionHandler.matchCoding(
+        headerValue,
+        memberStart,
+        codingEnd,
+      )
+      if (coding === 0) continue
+
+      const weight = hasSemi
+        ? HttpCompressionHandler.parseWeight(headerValue, semi + 1, memberEnd)
+        : 1000
+      if (weight < 0) continue
+
+      if (coding === 1) {
+        this.zstdWeight = HttpCompressionHandler.mergeWeight(
+          this.zstdWeight,
+          weight,
+        )
+      } else if (coding === 2) {
+        this.gzipWeight = HttpCompressionHandler.mergeWeight(
+          this.gzipWeight,
+          weight,
+        )
+      } else {
+        this.wildcardWeight = HttpCompressionHandler.mergeWeight(
+          this.wildcardWeight,
+          weight,
+        )
+      }
+    }
+  }
+
+  /**
+   * Selects the preferred algorithm from accumulated weights, or null
+   */
+  private pickBest(): CompressionAlgorithm | null {
     let best: CompressionAlgorithm | null = null
     let bestWeight = 0
 
     for (const algorithm of this.algorithms) {
-      const explicit = algorithm === 'zstd' ? zstdWeight : gzipWeight
+      const explicit = algorithm === 'zstd' ? this.zstdWeight : this.gzipWeight
       const weight =
-        explicit !== -1 ? explicit : wildcardWeight !== -1 ? wildcardWeight : 0
+        explicit !== -1
+          ? explicit
+          : this.wildcardWeight !== -1
+            ? this.wildcardWeight
+            : 0
       if (weight > bestWeight) {
         best = algorithm
         bestWeight = weight
@@ -423,84 +523,173 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   }
 
   /**
-   * Parses one Accept-Encoding member and its optional q weight, or null
-   * @param entry trimmed comma-separated member
+   * Space or tab
+   * @param code character code to test
    */
-  private static parseCoding(entry: string): ParsedCoding | null {
-    const semi = entry.indexOf(';')
-    if (semi === -1) {
-      return {
-        coding: entry.toLowerCase(),
-        weight: 1,
+  private static isBlank(code: number): boolean {
+    return code === 0x20 || code === 0x09
+  }
+
+  /**
+   * Classifies a coding token range as 1 for zstd, 2 for gzip or x-gzip, 3 for wildcard, or 0
+   * @param text raw header value
+   * @param start token start offset
+   * @param end token end offset
+   */
+  private static matchCoding(
+    text: string,
+    start: number,
+    end: number,
+  ): 0 | 1 | 2 | 3 {
+    const length = end - start
+    if (length === 1) return text.charCodeAt(start) === 0x2a ? 3 : 0
+
+    if (length === 4) {
+      const c0 = text.charCodeAt(start) | 0x20
+      const c1 = text.charCodeAt(start + 1) | 0x20
+      const c2 = text.charCodeAt(start + 2) | 0x20
+      const c3 = text.charCodeAt(start + 3) | 0x20
+      if (c0 === 0x7a && c1 === 0x73 && c2 === 0x74 && c3 === 0x64) return 1
+      if (c0 === 0x67 && c1 === 0x7a && c2 === 0x69 && c3 === 0x70) return 2
+      return 0
+    }
+
+    if (length === 6) {
+      if (
+        (text.charCodeAt(start) | 0x20) === 0x78 &&
+        text.charCodeAt(start + 1) === 0x2d &&
+        (text.charCodeAt(start + 2) | 0x20) === 0x67 &&
+        (text.charCodeAt(start + 3) | 0x20) === 0x7a &&
+        (text.charCodeAt(start + 4) | 0x20) === 0x69 &&
+        (text.charCodeAt(start + 5) | 0x20) === 0x70
+      ) {
+        return 2
       }
     }
 
-    const coding = HttpHeaders.trim(entry.slice(0, semi)).toLowerCase()
-    if (coding === '') return null
+    return 0
+  }
 
-    let weight = 1
+  /**
+   * Parses semicolon parameters for a scaled quality weight in [0, 1000], or -1 if invalid
+   * @param text raw header value
+   * @param from offset past the first semicolon
+   * @param limit end offset of the member
+   */
+  private static parseWeight(
+    text: string,
+    from: number,
+    limit: number,
+  ): number {
+    let weight = 1000
     let seenWeight = false
-    let start = semi + 1
-    while (start <= entry.length) {
-      let end = entry.indexOf(';', start)
-      if (end === -1) end = entry.length
+    let start = from
 
-      const param = HttpHeaders.trim(entry.slice(start, end))
+    while (start <= limit) {
+      let end = text.indexOf(';', start)
+      if (end === -1 || end > limit) end = limit
+
+      let paramStart = start
+      let paramEnd = end
+      while (
+        paramStart < paramEnd &&
+        HttpCompressionHandler.isBlank(text.charCodeAt(paramStart))
+      ) {
+        paramStart += 1
+      }
+
+      while (
+        paramEnd > paramStart &&
+        HttpCompressionHandler.isBlank(text.charCodeAt(paramEnd - 1))
+      ) {
+        paramEnd -= 1
+      }
+
       start = end + 1
-      if (param === '') continue
+      if (paramStart >= paramEnd) continue
 
-      const equals = param.indexOf('=')
-      if (equals === -1) continue
+      const equals = text.indexOf('=', paramStart)
+      if (equals === -1 || equals >= paramEnd) continue
 
-      const key = HttpHeaders.trim(param.slice(0, equals)).toLowerCase()
-      if (key !== 'q') continue
-      if (seenWeight) return null
+      let keyEnd = equals
+      while (
+        keyEnd > paramStart &&
+        HttpCompressionHandler.isBlank(text.charCodeAt(keyEnd - 1))
+      ) {
+        keyEnd -= 1
+      }
+
+      if (keyEnd - paramStart !== 1) continue
+      const keyCode = text.charCodeAt(paramStart)
+      if (keyCode !== 0x71 && keyCode !== 0x51) continue
+      if (seenWeight) return -1
+
+      let valueStart = equals + 1
+      while (
+        valueStart < paramEnd &&
+        HttpCompressionHandler.isBlank(text.charCodeAt(valueStart))
+      ) {
+        valueStart += 1
+      }
 
       const parsed = HttpCompressionHandler.parseQuality(
-        HttpHeaders.trim(param.slice(equals + 1)),
+        text,
+        valueStart,
+        paramEnd,
       )
-      if (parsed === null) return null
+      if (parsed < 0) return -1
 
       weight = parsed
       seenWeight = true
     }
 
-    return { coding, weight }
+    return weight
   }
 
   /**
-   * Parses an RFC 9110 qvalue in [0, 1] with up to three decimal places, or null
-   * @param text raw quality value
+   * Parses an RFC 9110 qvalue into an integer weight in [0, 1000], or -1
+   * @param text raw header value
+   * @param start first character offset
+   * @param end exclusive end offset
    */
-  private static parseQuality(text: string): number | null {
-    const length = text.length
-    if (length === 0 || length > 5) return null
+  private static parseQuality(
+    text: string,
+    start: number,
+    end: number,
+  ): number {
+    const length = end - start
+    if (length === 0 || length > 5) return -1
 
-    const first = text.charCodeAt(0)
+    const first = text.charCodeAt(start)
     if (first === 0x30) {
       if (length === 1) return 0
-      if (text.charCodeAt(1) !== 0x2e) return null
+      if (text.charCodeAt(start + 1) !== 0x2e) return -1
 
-      for (let index = 2; index < length; index++) {
-        const code = text.charCodeAt(index)
-        if (code < 0x30 || code > 0x39) return null
+      let value = 0
+      let scale = 100
+      for (let index = start + 2; index < end; index++) {
+        const digit = text.charCodeAt(index) - 0x30
+        if (digit < 0 || digit > 9) return -1
+
+        value += digit * scale
+        scale = Math.trunc(scale / 10)
       }
 
-      return Number(text)
+      return value
     }
 
     if (first === 0x31) {
-      if (length === 1) return 1
-      if (text.charCodeAt(1) !== 0x2e) return null
+      if (length === 1) return 1000
+      if (text.charCodeAt(start + 1) !== 0x2e) return -1
 
-      for (let index = 2; index < length; index++) {
-        if (text.charCodeAt(index) !== 0x30) return null
+      for (let index = start + 2; index < end; index++) {
+        if (text.charCodeAt(index) !== 0x30) return -1
       }
 
-      return 1
+      return 1000
     }
 
-    return null
+    return -1
   }
 
   /**

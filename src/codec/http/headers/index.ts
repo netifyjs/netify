@@ -249,6 +249,29 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   }
 
   /**
+   * Single value for this name, null if absent, or undefined if repeated
+   * @param name any case works
+   */
+  public getOnly(name: string): string | null | undefined {
+    const list = this.list
+    if (list.length === 0) return null
+
+    const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
+    const bit = HttpHeaders.bitOf(key)
+    if (bit !== 0 && (this.special & bit) === 0) return null
+
+    let found: string | null = null
+    for (const header of list) {
+      if (header.key !== key) continue
+      if (found !== null) return undefined
+
+      found = header.value
+    }
+
+    return found
+  }
+
+  /**
    * All values for this name, in order
    * @param name any case works
    */
@@ -399,19 +422,32 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
       const bit = HttpHeaders.bitOf(key)
       if (bit === 0 || (this.special & bit) !== 0) {
         let replaced = false
+        let delta = 0
         for (let index = 0; index < list.length; index++) {
-          if (list[index]?.key !== key) continue
+          const entry = list[index]
+          if (entry?.key !== key) continue
           if (!replaced) {
+            delta =
+              name.length +
+              text.length -
+              (entry.name.length + entry.value.length)
             list[index] = { key, name, value: text }
             replaced = true
           } else {
+            delta -= entry.name.length + entry.value.length + 4
             list.splice(index, 1)
             index -= 1
           }
         }
 
         if (replaced) {
-          this.recomputeWire()
+          if (this.wireSize >= 0) {
+            if (kind === 1) this.wireSize += delta
+            else this.wireSize = -1
+          } else if (kind === 1) {
+            this.recomputeWire()
+          }
+
           return this
         }
       }

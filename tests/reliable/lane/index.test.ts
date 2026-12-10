@@ -139,4 +139,85 @@ describe('Lane', (): void => {
     ).toBe(true)
     expect<number>(delivered.at(-1)?.length ?? 0).toBe(2)
   })
+
+  test('prunes stale unordered groups on held byte pressure and 16-bit wrap', (): void => {
+    const delivered: Uint8Array[] = []
+    const deliver = (content: Uint8Array): void => {
+      delivered.push(content)
+    }
+
+    const starved = new Lane(
+      { delivery: 'reliable-unordered' },
+      { window: 8, maxMessageSize: 512, maxHeldBytes: 450 },
+    )
+    expect<boolean>(
+      starved.receive(0, 0, 2, new Uint8Array(100).fill(1), deliver),
+    ).toBe(true)
+    for (let id = 1; id < 8; id++) {
+      expect<boolean>(
+        starved.receive(id, 0, 1, new Uint8Array([id]), deliver),
+      ).toBe(true)
+    }
+
+    expect<boolean>(
+      starved.receive(8, 0, 2, new Uint8Array(100).fill(2), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      starved.receive(9, 1, 2, new Uint8Array(100).fill(3), deliver),
+    ).toBe(true)
+    expect<number>(delivered.at(-1)?.length ?? 0).toBe(200)
+
+    const wrapped = new Lane(
+      { delivery: 'reliable-unordered' },
+      { window: 8, maxMessageSize: 512, maxHeldBytes: 4096 },
+    )
+    expect<boolean>(
+      wrapped.receive(0, 0, 3, new Uint8Array([1, 2]), deliver),
+    ).toBe(true)
+    for (let id = 1; id < 0x10000; id++) {
+      expect<boolean>(
+        wrapped.receive(id & 0xffff, 0, 1, new Uint8Array([9]), deliver),
+      ).toBe(true)
+    }
+
+    expect<boolean>(
+      wrapped.receive(0, 0, 2, new Uint8Array([10, 20]), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      wrapped.receive(1, 1, 2, new Uint8Array([30, 40]), deliver),
+    ).toBe(true)
+    expect<number[]>([...(delivered.at(-1) ?? [])]).toEqual([10, 20, 30, 40])
+
+    const accounting = new Lane(
+      { delivery: 'reliable-unordered' },
+      { window: 8, maxMessageSize: 1024, maxHeldBytes: 1200 },
+    )
+    for (let index = 0; index < 6; index++) {
+      expect<boolean>(
+        accounting.receive(
+          index,
+          index,
+          7,
+          new Uint8Array(40).fill(1),
+          deliver,
+        ),
+      ).toBe(true)
+    }
+
+    expect<boolean>(
+      accounting.receive(7, 0, 1, new Uint8Array([7]), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      accounting.receive(8, 0, 1, new Uint8Array([8]), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      accounting.receive(9, 0, 1, new Uint8Array([9]), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      accounting.receive(6, 6, 7, new Uint8Array(40).fill(2), deliver),
+    ).toBe(true)
+    expect<boolean>(
+      accounting.receive(10, 0, 2, new Uint8Array(1300).fill(3), deliver),
+    ).toBe(false)
+  })
 })

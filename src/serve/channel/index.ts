@@ -5,7 +5,7 @@ import { Channel, type ChannelOptions } from '../../channel/index.ts'
 import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.ts'
 import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
 import { WebSocketOutbound } from '../outbound/index.ts'
-import type { WebSocketTopics } from '../topics/index.ts'
+import type { TopicPublisher, WebSocketTopics } from '../topics/index.ts'
 import { WebSocketTransport, type WebSocketState } from '../transport/index.ts'
 
 /**
@@ -39,6 +39,11 @@ export class WebSocketChannel extends Channel {
   private readonly pooled: boolean
 
   /**
+   * Server generation owning this socket, or null
+   */
+  private readonly owner: TopicPublisher | null
+
+  /**
    * Frame ready for the next binary message, or null
    */
   private spare: BinaryWebSocketFrame | null
@@ -54,12 +59,14 @@ export class WebSocketChannel extends Channel {
    * @param options same knobs as any other channel
    * @param topics shared by every channel on the server
    * @param pooled whether binary frames are reused
+   * @param owner server generation owning this socket, or null
    */
   public constructor(
     socket: ServerWebSocket<WebSocketState>,
     options: ChannelOptions,
     topics: WebSocketTopics,
     pooled = true,
+    owner: TopicPublisher | null = null,
   ) {
     const transport = new WebSocketTransport(socket, topics)
     super(transport, { ...options, outbound: WebSocketOutbound.of })
@@ -71,6 +78,7 @@ export class WebSocketChannel extends Channel {
     this.sender = outbound
     this.topics = topics
     this.pooled = pooled
+    this.owner = owner
     this.spare = null
     this.spareText = null
   }
@@ -116,7 +124,14 @@ export class WebSocketChannel extends Channel {
       TextWebSocketFrame.wrapInto(text, size, frame)
 
       this.receive(frame, size)
-      if (!ByteBuf.debugFrames) this.spareText = frame
+      if (!frame.hasContent) {
+        if (!this.hasPaused() && !ByteBuf.debugFrames) {
+          TextWebSocketFrame.wrapInto('', -1, frame)
+          this.spareText = frame
+        }
+      } else {
+        frame.content.release()
+      }
     } finally {
       this.sender.clearTextSize()
     }
@@ -139,7 +154,10 @@ export class WebSocketChannel extends Channel {
     ByteBuf.wrapInto(bytes, frame.content)
 
     this.receive(frame, bytes.length)
-    if (frame.content.release() && !ByteBuf.debugFrames) this.spare = frame
+    if (!this.hasPaused() && frame.content.release() && !ByteBuf.debugFrames) {
+      frame.content.clearBacking()
+      this.spare = frame
+    }
   }
 
   /**
@@ -178,6 +196,12 @@ export class WebSocketChannel extends Channel {
     const message =
       content instanceof ByteBuf ? content.toUint8Array() : content
 
-    return this.topics.publish(this.socket, topic, message, this.sender)
+    return this.topics.publish(
+      this.socket,
+      topic,
+      message,
+      this.sender,
+      this.owner,
+    )
   }
 }

@@ -1,5 +1,9 @@
+import { ByteBuf } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
+import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.ts'
+import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
+import { DatagramPacket } from '../../datagram/packet/index.ts'
 import { RingQueue } from '../../queue/index.ts'
 import type { WorkerPool } from '../../worker/pool/index.ts'
 import type { Transferable } from 'bun'
@@ -37,6 +41,21 @@ export type OffloadOptions<I, O> = {
 type StepKind = 'read' | 'complete' | 'inactive' | 'error'
 
 /**
+ * Message held across asynchronous deferral and whether it needs release
+ */
+type Preserved = {
+  /**
+   * Message to deliver or pass to the pool
+   */
+  readonly value: unknown
+
+  /**
+   * Whether value holds an extra pooled reference
+   */
+  readonly retained: boolean
+}
+
+/**
  * One thing waiting its turn to go down the pipeline
  */
 type Step = {
@@ -59,6 +78,11 @@ type Step = {
    * Whether it came from the pool
    */
   readonly job: boolean
+
+  /**
+   * Whether value is a pooled ByteBuf retained by this handler
+   */
+  readonly retained: boolean
 }
 
 /**
@@ -112,6 +136,11 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
   private waitingForRoom: boolean
 
   /**
+   * Whether this handler has been removed from its pipeline
+   */
+  private removed: boolean
+
+  /**
    * Make one per connection, the pool can be shared
    * @param options pool, filter and in-flight cap
    */
@@ -126,6 +155,7 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
     this.inFlight = 0
     this.paused = false
     this.waitingForRoom = false
+    this.removed = false
   }
 
   /**
@@ -135,28 +165,51 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
     if (!this.takes(message)) {
-      if (this.steps.length === 0) context.fireChannelRead(message)
-      else
+      if (this.steps.length === 0) {
+        context.fireChannelRead(message)
+      } else {
+        const preserved = OffloadHandler.preserve(message)
         this.steps.push({
           kind: 'read',
-          value: message,
+          value: preserved.value,
           ready: true,
           job: false,
+          retained: preserved.retained,
         })
+      }
+
       return
     }
 
-    const step: Step = { kind: 'read', value: null, ready: false, job: true }
-    const job = this.pool.isFull ? this.runLater(message) : this.start(message)
+    const preserved = OffloadHandler.preserve(message)
+    const input = preserved.value as I
+    const step: Step = {
+      kind: 'read',
+      value: null,
+      ready: false,
+      job: true,
+      retained: false,
+    }
+
+    let job: Promise<O>
+    try {
+      job = this.pool.isFull ? this.runLater(input) : this.start(input)
+    } catch (error) {
+      if (preserved.retained) OffloadHandler.release(preserved.value)
+      throw error
+    }
+
     this.steps.push(step)
     this.inFlight += 1
 
     job.then(
       (result: O): void => {
+        if (preserved.retained) OffloadHandler.release(preserved.value)
         step.value = result
         this.settle(context, step)
       },
       (error: unknown): void => {
+        if (preserved.retained) OffloadHandler.release(preserved.value)
         step.kind = 'error'
         step.value = error
         this.settle(context, step)
@@ -178,7 +231,13 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
       return
     }
 
-    this.steps.push({ kind: 'complete', value: null, ready: true, job: false })
+    this.steps.push({
+      kind: 'complete',
+      value: null,
+      ready: true,
+      job: false,
+      retained: false,
+    })
   }
 
   /**
@@ -191,7 +250,118 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
       return
     }
 
-    this.steps.push({ kind: 'inactive', value: null, ready: true, job: false })
+    this.steps.push({
+      kind: 'inactive',
+      value: null,
+      ready: true,
+      job: false,
+      retained: false,
+    })
+  }
+
+  /**
+   * Releases queued buffers and resumes reads if this handler paused them
+   * @param context pipeline slot being removed
+   */
+  public handlerRemoved(context: HandlerContext): void {
+    this.removed = true
+    this.inFlight = 0
+    while (!this.steps.isEmpty) {
+      const step = this.steps.shift()
+      if (step?.retained === true) OffloadHandler.release(step.value)
+    }
+
+    if (this.paused) {
+      this.paused = false
+      context.channel.resumeReads()
+    }
+  }
+
+  /**
+   * Keeps a pooled or borrowed message valid across asynchronous deferral
+   * @param message inbound message being queued or offloaded
+   */
+  private static preserve(message: unknown): Preserved {
+    if (message instanceof ByteBuf) {
+      if (message.sharesBacking) {
+        return { value: message.copy(), retained: false }
+      }
+
+      if (message.pooled) {
+        message.retain()
+        return { value: message, retained: true }
+      }
+
+      return { value: message, retained: false }
+    }
+
+    if (message instanceof TextWebSocketFrame) {
+      return {
+        value: new TextWebSocketFrame(message.text(), message.finalFragment),
+        retained: false,
+      }
+    }
+
+    if (message instanceof BinaryWebSocketFrame) {
+      if (message.content.sharesBacking) {
+        return {
+          value: new BinaryWebSocketFrame(
+            message.content.copy(),
+            message.finalFragment,
+          ),
+          retained: false,
+        }
+      }
+
+      if (message.content.pooled) {
+        message.content.retain()
+        return { value: message, retained: true }
+      }
+
+      return { value: message, retained: false }
+    }
+
+    if (message instanceof DatagramPacket) {
+      if (message.content.sharesBacking) {
+        return {
+          value: new DatagramPacket(
+            message.content.copy(),
+            message.recipient,
+            message.sender,
+          ),
+          retained: false,
+        }
+      }
+
+      if (message.content.pooled) {
+        message.content.retain()
+        return { value: message, retained: true }
+      }
+
+      return { value: message, retained: false }
+    }
+
+    return { value: message, retained: false }
+  }
+
+  /**
+   * Releases a pooled message retained by preserve
+   * @param value retained message
+   */
+  private static release(value: unknown): void {
+    if (value instanceof ByteBuf) {
+      value.release()
+      return
+    }
+
+    if (value instanceof BinaryWebSocketFrame) {
+      value.content.release()
+      return
+    }
+
+    if (value instanceof DatagramPacket) {
+      value.content.release()
+    }
   }
 
   /**
@@ -222,6 +392,8 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
    * @param step the finished job
    */
   private settle(context: HandlerContext, step: Step): void {
+    if (this.removed) return
+
     step.ready = true
 
     try {
@@ -246,7 +418,12 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
 
       switch (step.kind) {
         case 'read':
-          context.fireChannelRead(step.value)
+          try {
+            context.fireChannelRead(step.value)
+          } finally {
+            if (step.retained) OffloadHandler.release(step.value)
+          }
+
           break
         case 'error':
           context.fireExceptionCaught(step.value)
@@ -292,17 +469,17 @@ export class OffloadHandler<I, O> extends InboundHandlerAdapter {
    * @param context its slot
    */
   private awaitRoom(context: HandlerContext): void {
-    if (this.waitingForRoom) return
+    if (this.waitingForRoom || this.removed) return
 
     this.waitingForRoom = true
     this.pool.room().then(
       (): void => {
         this.waitingForRoom = false
-        this.relieve(context)
+        if (!this.removed) this.relieve(context)
       },
       (error: unknown): void => {
         this.waitingForRoom = false
-        context.pipeline.fireExceptionCaught(error)
+        if (!this.removed) context.pipeline.fireExceptionCaught(error)
       },
     )
   }

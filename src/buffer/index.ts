@@ -257,10 +257,24 @@ export class ByteBuf {
       this.storage = ByteBuf.released
       this.view = null
     } else if (!home.isDiscard) {
+      this.clearBacking()
       home.give(this)
     }
 
     return true
+  }
+
+  /**
+   * Drops references to backing bytes and resets indices
+   */
+  public clearBacking(): void {
+    this.storage = ByteBuf.empty
+    this.view = null
+    this.readerPosition = 0
+    this.writerPosition = 0
+    this.markedReaderPosition = 0
+    this.base = 0
+    this.end = 0
   }
 
   /**
@@ -1334,6 +1348,32 @@ export class ByteBuf {
     let write = to
     const end = from + size
     while (read < end) target[write++] = source[read++] ?? 0
+  }
+
+  /**
+   * UTF-8 encodes a string directly into a byte array and returns bytes written
+   * @param value text to encode
+   * @param target array receiving the bytes
+   * @param offset where to start writing
+   * @param length UTF-8 byte length of value
+   */
+  public static writeUtf8(
+    value: string,
+    target: Uint8Array,
+    offset: number,
+    length: number,
+  ): number {
+    if (length === 0) return 0
+
+    if (length === value.length && length <= 128) {
+      for (let index = 0; index < length; index++) {
+        target[offset + index] = value.charCodeAt(index)
+      }
+
+      return length
+    }
+
+    return ByteBuf.utf8Write.call(target, value, offset, length)
   }
 
   /**

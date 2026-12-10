@@ -261,6 +261,15 @@ export class SharedRingBuffer {
         return true
       }
 
+      const used = writePos - readPos
+      if (recordSize <= this.capacity - 4 - used) {
+        this.writeWrappedRecord(writePos, bytes, length)
+        const nextWrite = (writePos + recordSize) & this.mask
+        this.localWritePos = nextWrite
+        Atomics.store(this.header, SharedRingBuffer.writeSlot, nextWrite)
+        return true
+      }
+
       return false
     }
 
@@ -303,13 +312,25 @@ export class SharedRingBuffer {
 
     const aligned = (length + 3) & ~3
     const recordSize = 4 + aligned
-    const bound = readPos < writePos ? writePos : this.capacity
-    if (readPos + recordSize > bound) {
+    const available = (writePos - readPos) & this.mask
+    if (recordSize > available) {
       throw new RangeError('Frame is corrupted')
     }
 
-    const start = readPos + 4
-    const result = this.data.slice(start, start + length)
+    const payloadStart = (readPos + 4) & this.mask
+    const firstChunk = Math.min(length, this.capacity - payloadStart)
+    let result: Uint8Array
+    if (firstChunk === length) {
+      result = this.data.slice(payloadStart, payloadStart + length)
+    } else {
+      result = new Uint8Array(length)
+      if (firstChunk > 0) {
+        ByteBuf.copyBytes(this.data, payloadStart, result, 0, firstChunk)
+      }
+
+      ByteBuf.copyBytes(this.data, 0, result, firstChunk, length - firstChunk)
+    }
+
     const nextRead = (readPos + recordSize) & this.mask
     this.localReadPos = nextRead
     Atomics.store(this.header, SharedRingBuffer.readSlot, nextRead)
@@ -345,15 +366,26 @@ export class SharedRingBuffer {
 
     const aligned = (length + 3) & ~3
     const recordSize = 4 + aligned
-    const bound = readPos < writePos ? writePos : this.capacity
-    if (readPos + recordSize > bound) {
+    const available = (writePos - readPos) & this.mask
+    if (recordSize > available) {
       throw new RangeError('Frame is corrupted')
     }
 
     if (target.length < length) return -2
 
-    const start = readPos + 4
-    if (length > 0) ByteBuf.copyBytes(this.data, start, target, 0, length)
+    if (length > 0) {
+      const payloadStart = (readPos + 4) & this.mask
+      const firstChunk = Math.min(length, this.capacity - payloadStart)
+      if (firstChunk === length) {
+        ByteBuf.copyBytes(this.data, payloadStart, target, 0, length)
+      } else {
+        if (firstChunk > 0) {
+          ByteBuf.copyBytes(this.data, payloadStart, target, 0, firstChunk)
+        }
+
+        ByteBuf.copyBytes(this.data, 0, target, firstChunk, length - firstChunk)
+      }
+    }
 
     const nextRead = (readPos + recordSize) & this.mask
     this.localReadPos = nextRead
@@ -400,6 +432,34 @@ export class SharedRingBuffer {
   private writeRecord(offset: number, bytes: Uint8Array, length: number): void {
     this.words[offset >>> 2] = length
     if (length > 0) this.data.set(bytes, offset + 4)
+  }
+
+  /**
+   * Writes a length prefix and payload split across the end of the ring
+   * @param offset aligned byte offset inside the data region
+   * @param bytes payload bytes to copy
+   * @param length payload byte count
+   */
+  private writeWrappedRecord(
+    offset: number,
+    bytes: Uint8Array,
+    length: number,
+  ): void {
+    this.words[offset >>> 2] = length
+    if (length === 0) return
+
+    const payloadStart = (offset + 4) & this.mask
+    const firstChunk = Math.min(length, this.capacity - payloadStart)
+    if (firstChunk === length) {
+      ByteBuf.copyBytes(bytes, 0, this.data, payloadStart, length)
+      return
+    }
+
+    if (firstChunk > 0) {
+      ByteBuf.copyBytes(bytes, 0, this.data, payloadStart, firstChunk)
+    }
+
+    ByteBuf.copyBytes(bytes, firstChunk, this.data, 0, length - firstChunk)
   }
 
   /**

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { ByteBuf } from '../../../src/buffer/index.ts'
+import { ByteBuf, ByteBufPool } from '../../../src/buffer/index.ts'
 import {
   Channel,
   ChannelGroup,
@@ -151,5 +151,42 @@ describe('ChannelGroup', (): void => {
     expect<number>(buffer.readerIndex).toBe(0)
     expect<number>(buffer.readableBytes).toBe(4)
     expect<Uint8Array>(raw).toEqual(Uint8Array.of(33))
+  })
+
+  test('copies pooled buffers that share backing memory before broadcasting', async (): Promise<void> => {
+    const firstTransport = new FakeTransport(0)
+    const secondTransport = new FakeTransport(0)
+    const first = createChannel(firstTransport)
+    const second = createChannel(secondTransport)
+    const group = new ChannelGroup().add(first).add(second)
+    const pool = new ByteBufPool(4)
+
+    const backing = ByteBuf.wrap(Uint8Array.of(1, 2, 3, 4))
+    const pooledAll = backing.sliceInto(0, 4, ByteBuf.forPool(pool))
+    group.broadcast(pooledAll)
+    backing.setUint8(0, 99)
+    pooledAll.release()
+
+    const pooledExcept = backing.sliceInto(1, 2, ByteBuf.forPool(pool))
+    group.broadcastExcept(pooledExcept, first)
+    backing.setUint8(1, 88)
+    pooledExcept.release()
+
+    const pooledWhere = backing.sliceInto(2, 2, ByteBuf.forPool(pool))
+    group.broadcastWhere(
+      pooledWhere,
+      (channel: Channel): boolean => channel === first,
+    )
+    backing.setUint8(2, 77)
+    pooledWhere.release()
+
+    firstTransport.budget = Number.POSITIVE_INFINITY
+    secondTransport.budget = Number.POSITIVE_INFINITY
+    first.drained()
+    second.drained()
+    await Promise.all([first.flushed(), second.flushed()])
+
+    expect<number[]>(firstTransport.written()).toEqual([1, 2, 3, 4, 3, 4])
+    expect<number[]>(secondTransport.written()).toEqual([1, 2, 3, 4, 2, 3])
   })
 })

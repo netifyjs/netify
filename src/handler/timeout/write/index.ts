@@ -28,6 +28,16 @@ export class WriteTimeoutHandler extends OutboundHandlerAdapter {
   private pending: Promise<void> | null
 
   /**
+   * Checks remaining bytes right after a read ends
+   */
+  private readonly afterRead: () => void
+
+  /**
+   * Context queued for a post-read check, or null
+   */
+  private deferredContext: HandlerContext | null
+
+  /**
    * Set after the first timeout
    */
   private fired: boolean
@@ -46,7 +56,13 @@ export class WriteTimeoutHandler extends OutboundHandlerAdapter {
     this.timeout = timeout
     this.timer = null
     this.pending = null
+    this.deferredContext = null
     this.fired = false
+    this.afterRead = (): void => {
+      const context = this.deferredContext
+      this.deferredContext = null
+      if (context !== null && this.pending === null) this.watch(context)
+    }
   }
 
   /**
@@ -55,7 +71,18 @@ export class WriteTimeoutHandler extends OutboundHandlerAdapter {
    */
   public override flush(context: HandlerContext): void {
     context.flush()
-    if (this.pending === null) this.watch(context)
+    if (this.pending !== null) return
+
+    if (context.channel.isReading) {
+      if (this.deferredContext === null) {
+        this.deferredContext = context
+        context.channel.afterRead(this.afterRead)
+      }
+
+      return
+    }
+
+    this.watch(context)
   }
 
   /**
@@ -66,6 +93,7 @@ export class WriteTimeoutHandler extends OutboundHandlerAdapter {
 
     this.timer = null
     this.pending = null
+    this.deferredContext = null
   }
 
   /**

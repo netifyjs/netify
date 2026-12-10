@@ -173,6 +173,16 @@ export class WorkerPool<I, O> {
   private readonly jobTimeout: number
 
   /**
+   * Jobs allowed in flight per worker at once
+   */
+  private readonly maxPerWorker: number
+
+  /**
+   * Threads currently waiting out restart backoff
+   */
+  private pendingRestarts: number
+
+  /**
    * Jobs in flight per worker
    */
   private readonly load: number[]
@@ -237,6 +247,8 @@ export class WorkerPool<I, O> {
     if (reason !== null) throw new RangeError(reason)
 
     this.jobTimeout = options.jobTimeout ?? 0
+    this.maxPerWorker = this.jobTimeout > 0 ? 1 : WorkerPool.pipelined
+    this.pendingRestarts = 0
     this.maxQueued = options.maxQueued ?? WorkerPool.defaultMaxQueued
     this.jobs = new Map<number, Job<O>>()
     this.backlog = []
@@ -322,14 +334,16 @@ export class WorkerPool<I, O> {
     if (this.isFull) return Promise.reject(new Error('Pool is full'))
 
     const worker = this.leastBusy()
-    if (worker < 0) return Promise.reject(new Error('Pool has no workers'))
+    if (worker < 0 && this.pendingRestarts === 0) {
+      return Promise.reject(new Error('Pool has no workers'))
+    }
 
     const queued: Queued<I, O> = {
       request: { id: this.nextId++, input },
       transfer,
       result: Promise.withResolvers<O>(),
     }
-    if ((this.load[worker] ?? 0) < WorkerPool.pipelined) {
+    if (worker >= 0 && (this.load[worker] ?? 0) < this.maxPerWorker) {
       this.post(worker, queued)
     } else {
       this.backlog.push(queued)
@@ -343,6 +357,7 @@ export class WorkerPool<I, O> {
    */
   public close(): Promise<void> {
     this.closed = true
+    this.pendingRestarts = 0
 
     this.policy.cancel()
     for (const worker of this.workers) worker?.terminate()
@@ -394,10 +409,12 @@ export class WorkerPool<I, O> {
     worker.terminate()
     this.fail(index, error)
     this.restarts += 1
+    this.pendingRestarts += 1
 
     this.policy.restart(index, false, (): void => {
       if (this.closed) return
 
+      this.pendingRestarts -= 1
       this.workers[index] = this.spawn(index)
       this.feed(index)
     })
@@ -477,15 +494,20 @@ export class WorkerPool<I, O> {
   private feed(worker: number): void {
     if (this.workers[worker] === null) return
 
-    while ((this.load[worker] ?? 0) < WorkerPool.pipelined) {
+    let dropped = false
+    while ((this.load[worker] ?? 0) < this.maxPerWorker) {
       const queued = this.backlog[this.head]
       if (queued === undefined) break
 
       this.head += 1
-      this.post(worker, queued)
+      if (!this.post(worker, queued)) {
+        this.failed += 1
+        dropped = true
+      }
     }
 
     this.trim()
+    if (dropped) this.release()
   }
 
   /**

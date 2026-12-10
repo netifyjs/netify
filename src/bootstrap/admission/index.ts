@@ -51,6 +51,11 @@ export class Admission {
    * @param address the peer's IP
    */
   public static groupOf(address: string): string {
+    if (!address.includes(':')) {
+      const zone = address.indexOf('%')
+      return zone === -1 ? address : address.slice(0, zone)
+    }
+
     const plain = (address.split('%', 1)[0] ?? address).toLowerCase()
     if (!isIPv6(plain)) return plain
 

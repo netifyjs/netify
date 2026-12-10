@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import type { HandlerContext } from '../../../src/channel/index.ts'
 import { IdleStateEvent, IdleStateHandler } from '../../../src/handler/index.ts'
+import { EchoHandler } from '../../fixtures/handlers/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 /**
@@ -78,5 +79,31 @@ describe('IdleStateHandler', (): void => {
         (): IdleStateHandler => new IdleStateHandler({ allIdle: timeout }),
       ).toThrow('Timeout is invalid')
     }
+
+    const readEvents: IdleStateEvent[] = []
+    const echoIdle = new Harness(
+      new IdleStateHandler({ writerIdle: 30 }),
+      new EchoHandler(),
+      {
+        /**
+         * Collects idle events
+         * @param _context unused
+         * @param event user event
+         */
+        userEventTriggered: (
+          _context: HandlerContext,
+          event: unknown,
+        ): void => {
+          if (event instanceof IdleStateEvent) readEvents.push(event)
+        },
+      },
+    )
+    for (let step = 0; step < 6; step++) {
+      await Bun.sleep(10)
+      await echoIdle.feed(Uint8Array.of(step))
+    }
+
+    await echoIdle.channel.close()
+    expect<IdleStateEvent[]>(readEvents).toEqual([])
   })
 })

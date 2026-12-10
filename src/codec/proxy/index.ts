@@ -322,17 +322,17 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
       return
     }
 
-    this.cumulate(message)
-    const input = this.buffer
-    if (input?.isReadable() !== true) return
-
     try {
+      const remainder = this.cumulate(message)
+      const input = this.buffer
+      if (input?.isReadable() !== true) return
+
       const match = ProxyProtocolHandler.matchSignature(input)
       if (match === 'pending') return
 
       if (match === 'none') {
         if (this.optional) {
-          this.passthrough(context)
+          this.passthrough(context, remainder)
           return
         }
 
@@ -348,7 +348,7 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
       const parsed = match === 'v1' ? this.parseV1(input) : this.parseV2(input)
       if (parsed === null) return
 
-      this.complete(context, parsed)
+      this.complete(context, parsed, remainder)
     } catch (error) {
       const failure =
         error instanceof DecoderError
@@ -654,17 +654,39 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
   }
 
   /**
-   * Appends incoming bytes to the header buffer
+   * Appends incoming bytes to the header buffer up to maxHeaderLength, returning any uncopied remainder
    * @param chunk newly arrived bytes
    */
-  private cumulate(chunk: ByteBuf): void {
+  private cumulate(chunk: ByteBuf): ByteBuf | null {
+    const incoming = chunk.readableBytes
+    if (incoming === 0) return null
+
     const held = this.buffer
     if (held === null) {
-      this.buffer = chunk.detach()
-      return
+      this.buffer = chunk.sharesBacking ? chunk.copy() : chunk.detach()
+      return null
     }
 
-    held.writeBytes(chunk)
+    const room = Math.max(0, this.maxHeaderLength - held.readableBytes)
+    const take = Math.min(incoming, room)
+    if (take > 0) {
+      if (held.writerIndex + take > held.maxCapacity) {
+        const size = held.readableBytes + take
+        const grown = ByteBuf.allocate(
+          size,
+          Math.max(size, ByteBuf.defaultMaxCapacity),
+        )
+        grown.writeBytes(held, held.readerIndex, held.readableBytes)
+        grown.writeBytes(chunk, chunk.readerIndex, take)
+        this.buffer = grown
+      } else {
+        held.writeBytes(chunk, chunk.readerIndex, take)
+      }
+
+      chunk.skipBytes(take)
+    }
+
+    return chunk.isReadable() ? chunk : null
   }
 
   /**
@@ -932,8 +954,13 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
    * Records the parsed address, removes this handler and forwards trailing bytes
    * @param context pipeline slot
    * @param parsed decoded header and byte length
+   * @param remainder uncopied trailing bytes from the last chunk, or null
    */
-  private complete(context: HandlerContext, parsed: ParsedHeader): void {
+  private complete(
+    context: HandlerContext,
+    parsed: ParsedHeader,
+    remainder: ByteBuf | null,
+  ): void {
     this.cancelTimer()
     const input = this.buffer
     this.buffer = null
@@ -952,13 +979,22 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
 
     context.pipeline.remove(context.name)
     if (trailing !== null) context.fireChannelRead(trailing)
+    if (remainder?.isReadable() === true) {
+      context.fireChannelRead(
+        remainder.sharesBacking ? remainder.copy() : remainder.detach(),
+      )
+    }
   }
 
   /**
    * Removes this handler and forwards all buffered bytes in optional mode
    * @param context pipeline slot
+   * @param remainder uncopied trailing bytes from the last chunk, or null
    */
-  private passthrough(context: HandlerContext): void {
+  private passthrough(
+    context: HandlerContext,
+    remainder: ByteBuf | null,
+  ): void {
     this.cancelTimer()
     const input = this.buffer
     this.buffer = null
@@ -966,6 +1002,11 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
 
     context.pipeline.remove(context.name)
     if (input?.isReadable() === true) context.fireChannelRead(input)
+    if (remainder?.isReadable() === true) {
+      context.fireChannelRead(
+        remainder.sharesBacking ? remainder.copy() : remainder.detach(),
+      )
+    }
   }
 
   /**

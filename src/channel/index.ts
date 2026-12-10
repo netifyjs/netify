@@ -292,6 +292,11 @@ export class Channel {
   private inbound: ByteBuf | null
 
   /**
+   * Callbacks queued to run once the active read finishes, or null
+   */
+  private readEnds: (() => void)[] | null
+
+  /**
    * @param transport socket underneath
    * @param options limits, logger and outbound side
    */
@@ -321,6 +326,7 @@ export class Channel {
     this.reported = true
     this.choked = false
     this.inbound = null
+    this.readEnds = null
     this.limits = {
       highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
       lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
@@ -375,8 +381,17 @@ export class Channel {
   /**
    * Whether a read is running on this channel right now
    */
-  protected get isReading(): boolean {
+  public get isReading(): boolean {
     return this.reading
+  }
+
+  /**
+   * Runs a callback right after the current read finishes flushing
+   * @param callback what to run after outbound reading ends
+   */
+  public afterRead(callback: () => void): void {
+    this.readEnds ??= []
+    this.readEnds.push(callback)
   }
 
   /**
@@ -390,6 +405,13 @@ export class Channel {
    * Whether reads are paused
    */
   public get isReadPaused(): boolean {
+    return this.pauses > 0
+  }
+
+  /**
+   * Fresh read-pause check across a pipeline dispatch
+   */
+  protected hasPaused(): boolean {
     return this.pauses > 0
   }
 
@@ -587,7 +609,7 @@ export class Channel {
       return
     }
 
-    this.queueOutbound(source.subarray(start, start + length))
+    this.queueOutbound(source.slice(start, start + length))
   }
 
   /**
@@ -650,7 +672,13 @@ export class Channel {
     ByteBuf.wrapInto(bytes, buffer, ByteBuf.defaultMaxCapacity)
 
     this.receive(buffer, bytes.length)
-    if (buffer.pooled && buffer.release() && !ByteBuf.debugFrames) {
+    if (
+      this.pauses === 0 &&
+      buffer.pooled &&
+      buffer.release() &&
+      !ByteBuf.debugFrames
+    ) {
+      buffer.clearBacking()
       this.inbound = buffer
     }
   }
@@ -746,6 +774,9 @@ export class Channel {
       outbound.reading(false)
       FlushScheduler.shared.leave()
       this.reading = false
+      if (this.readEnds !== null && this.readEnds.length > 0) {
+        this.runReadEnds()
+      }
     }
 
     if (
@@ -754,6 +785,23 @@ export class Channel {
       this.pauses === 0
     ) {
       this.release()
+    }
+  }
+
+  /**
+   * Runs and clears callbacks registered during the read that just ended
+   */
+  private runReadEnds(): void {
+    const callbacks = this.readEnds
+    if (callbacks === null || callbacks.length === 0) return
+
+    this.readEnds = null
+    for (const callback of callbacks) {
+      try {
+        callback()
+      } catch (error) {
+        this.pipeline.fireExceptionCaught(error)
+      }
     }
   }
 

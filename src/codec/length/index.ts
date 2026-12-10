@@ -257,12 +257,12 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
         frameLength <= this.maxFrameLength &&
         strip <= frameLength
       if (!valid) {
-        if (frame !== null) this.spare = frame
+        this.park(frame)
         return at > start
       }
 
       if (limit - at < frameLength) {
-        if (frame !== null) this.spare = frame
+        this.park(frame)
         this.markExhausted()
         return true
       }
@@ -278,19 +278,30 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
 
       at = next
       if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
-        if (frame !== null) this.spare = frame
+        this.park(frame)
         return true
       }
 
       if (at < limit && channel.isReadPaused && channel.isActive) {
-        if (frame !== null) this.spare = frame
+        this.park(frame)
         return true
       }
     }
 
-    if (frame !== null) this.spare = frame
+    this.park(frame)
     this.markExhausted()
     return true
+  }
+
+  /**
+   * Drops backing references and caches a released frame wrapper for later reads
+   * @param frame released frame wrapper, or null
+   */
+  private park(frame: ByteBuf | null): void {
+    if (frame === null) return
+
+    frame.clearBacking()
+    this.spare = frame
   }
 
   /**

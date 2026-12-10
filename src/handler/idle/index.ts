@@ -84,6 +84,11 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   private readonly unwatched: () => void
 
   /**
+   * Checks flushed bytes right after a read ends
+   */
+  private readonly afterRead: () => void
+
+  /**
    * Hands an error from an async channelIdle to the pipeline
    */
   private readonly failed: (error: unknown) => void
@@ -129,6 +134,11 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   private watching: boolean
 
   /**
+   * Whether a post-read write check is queued
+   */
+  private deferredWrite: boolean
+
+  /**
    * Guards against starting the timers twice
    */
   private started: boolean
@@ -157,6 +167,7 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     this.lastWrite = 0
     this.context = null
     this.watching = false
+    this.deferredWrite = false
     this.started = false
     this.wrote = (): void => {
       this.watching = false
@@ -171,6 +182,24 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     }
     this.unwatched = (): void => {
       this.watching = false
+    }
+    this.afterRead = (): void => {
+      if (!this.deferredWrite) return
+      this.deferredWrite = false
+
+      const context = this.context
+      if (!this.started || context === null || this.watching) return
+      if (context.channel.pendingBytes === 0) {
+        if (context.channel.isActive) {
+          this.lastWrite = performance.now()
+          this.writerFirst = true
+          this.allFirst = true
+        }
+
+        return
+      }
+
+      this.watch(context)
     }
     this.failed = (error: unknown): void => {
       this.context?.pipeline.fireExceptionCaught(error)
@@ -266,7 +295,18 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    */
   public override flush(context: HandlerContext): void {
     context.flush()
-    if (!this.watching && this.started) this.watch(context)
+    if (this.watching || !this.started) return
+
+    if (context.channel.isReading) {
+      if (!this.deferredWrite) {
+        this.deferredWrite = true
+        context.channel.afterRead(this.afterRead)
+      }
+
+      return
+    }
+
+    this.watch(context)
   }
 
   /**
@@ -318,6 +358,7 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   private stop(): void {
     this.started = false
     this.context = null
+    this.deferredWrite = false
 
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()

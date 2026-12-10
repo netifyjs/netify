@@ -47,6 +47,20 @@ export class SubnetTally {
   }
 
   /**
+   * Increments an address's subnet count up to a limit, false if already full
+   * @param hostname an IP the socket reported
+   * @param limit maximum count allowed
+   */
+  public tryIncrement(hostname: string, limit: number): boolean {
+    const key = SubnetTally.keyOf(hostname)
+    const current = this.counts.get(key) ?? 0
+    if (current >= limit) return false
+
+    this.counts.set(key, current + 1)
+    return true
+  }
+
+  /**
    * Forgets every count
    */
   public clear(): void {

@@ -120,7 +120,10 @@ export class DatagramChannel extends Channel {
     DatagramPacket.wrapInto(bytes, sender, packet)
 
     this.receive(packet, bytes.length)
-    if (packet.content.release() && !ByteBuf.debugFrames) this.spare = packet
+    if (!this.hasPaused() && packet.content.release() && !ByteBuf.debugFrames) {
+      packet.content.clearBacking()
+      this.spare = packet
+    }
   }
 
   /**

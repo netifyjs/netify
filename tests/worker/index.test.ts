@@ -15,6 +15,7 @@ const square = new URL('../fixtures/square/index.ts', import.meta.url).href
 const thread = new URL('../fixtures/thread/index.ts', import.meta.url).href
 const flaky = new URL('../fixtures/flaky/index.ts', import.meta.url).href
 const stall = new URL('../fixtures/stall/index.ts', import.meta.url).href
+const sleep = new URL('../fixtures/sleep/index.ts', import.meta.url).href
 const pools: WorkerPool<number, number>[] = []
 const groups: WorkerGroup[] = []
 
@@ -137,6 +138,80 @@ describe('WorkerPool', (): void => {
       failed: 1,
       restarts: 1,
     })
+  })
+
+  test('times out per job instead of queued wait, queues during restart backoff and wakes room after feed errors', async (): Promise<void> => {
+    const timed = new WorkerPool<number, number>({
+      /**
+       * Sleeps per job
+       */
+      script: sleep,
+      /**
+       * Single worker forces queueing
+       */
+      workers: 1,
+      /**
+       * Longer than one job, shorter than three combined
+       */
+      jobTimeout: 150,
+    })
+    pools.push(timed)
+
+    const slept = await Promise.all([
+      timed.run(60),
+      timed.run(60),
+      timed.run(60),
+    ])
+    expect<number[]>(slept).toEqual([60, 60, 60])
+
+    const recovering = new WorkerPool<number, number>({
+      /**
+       * Zero input terminates the worker
+       */
+      script: square,
+      /**
+       * Single worker enters backoff after two quick crashes
+       */
+      workers: 1,
+    })
+    pools.push(recovering)
+
+    await caught(recovering.run(0))
+    await caught(recovering.run(0))
+    const queuedDuringBackoff = recovering.run(5)
+    expect<number>(await queuedDuringBackoff).toBe(25)
+
+    const narrow = new WorkerPool<number, number>({
+      /**
+       * Sleeps per job
+       */
+      script: sleep,
+      /**
+       * Single worker with room for three jobs total
+       */
+      workers: 1,
+      /**
+       * Cap that fills after three jobs
+       */
+      maxQueued: 3,
+    })
+    pools.push(narrow)
+
+    const first = narrow.run(25)
+    const second = narrow.run(25)
+    const bad = narrow.run(Symbol('bad') as never)
+    expect<boolean>(narrow.isFull).toBe(true)
+
+    const room = narrow.room()
+    const [firstResult, secondResult, badError] = await Promise.all([
+      first,
+      second,
+      caught(bad),
+      room,
+    ])
+    expect<number[]>([firstResult, secondResult]).toEqual([25, 25])
+    expect<string>(badError.message).toBe('Input is invalid')
+    expect<number>(narrow.stats.failed).toBe(1)
   })
 })
 

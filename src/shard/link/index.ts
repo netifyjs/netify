@@ -2524,6 +2524,8 @@ export class ShardLink {
         this.logger.warn({ err }, 'Shard message could not be serialised')
         if (message.kind === 'request') {
           this.settle(message.id, null, 'Message could not be serialised')
+        } else if (message.kind === 'reply') {
+          this.emitReplyError(peer, message, 'Message could not be serialised')
         }
 
         continue
@@ -2533,7 +2535,41 @@ export class ShardLink {
         this.emit(peer, ShardLink.messageKind, single)
       } else if (message.kind === 'request') {
         this.settle(message.id, null, 'Message is too large')
+      } else if (message.kind === 'reply') {
+        this.emitReplyError(peer, message, 'Message is too large')
       }
+    }
+  }
+
+  /**
+   * Sends a compact error reply after a reply fails to frame
+   * @param peer the connection
+   * @param message reply that could not be framed
+   * @param error reason reported to the requester
+   */
+  private emitReplyError(
+    peer: Peer,
+    message: ShardMessage,
+    error: string,
+  ): void {
+    const compact: ShardMessage = {
+      kind: 'reply',
+      from: message.from,
+      to: message.to,
+      topic: message.topic,
+      id: message.id,
+      data: null,
+      error,
+    }
+    let bytes: Uint8Array
+    try {
+      bytes = serialize([compact], { binaryType: 'nodebuffer' })
+    } catch {
+      return
+    }
+
+    if (bytes.length <= this.maxMessageSize) {
+      this.emit(peer, ShardLink.messageKind, bytes)
     }
   }
 

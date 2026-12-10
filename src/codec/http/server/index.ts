@@ -7,6 +7,7 @@ import { HttpResponseEncoder } from '../encoder/response/index.ts'
 import { FullHttpResponse } from '../message/full/response/index.ts'
 import type { HttpObject } from '../message/index.ts'
 import { LastHttpContent } from '../message/last/index.ts'
+import { HttpRequest } from '../message/request/index.ts'
 import { HttpResponse } from '../message/response/index.ts'
 import { HttpResponseStatus } from '../status/index.ts'
 import type { ByteBuf } from '../../../buffer/index.ts'
@@ -33,27 +34,43 @@ export type HttpServerCodecOptions = HttpDecoderOptions & {
 }
 
 /**
- * Request decoder that answers bad requests
+ * Request decoder that counts decoded requests and optionally answers bad ones
  * @class
  */
-class RefusingRequestDecoder extends HttpRequestDecoder {
+class ServerRequestDecoder extends HttpRequestDecoder {
   /**
    * Encoder the error replies go through
    */
   private readonly encoder: HttpResponseEncoder
 
   /**
-   * Shares the codec's encoder
+   * Whether bad requests receive an error response before closing
+   */
+  private readonly answerBadRequests: boolean
+
+  /**
+   * Called once for each decoded request head
+   */
+  private readonly onRequest: () => void
+
+  /**
+   * Shares the codec's encoder and request counter
    * @param options size limits for incoming requests
    * @param encoder the codec's outbound half
+   * @param answerBadRequests whether bad requests get a reply
+   * @param onRequest called for each decoded request
    */
   public constructor(
     options: HttpDecoderOptions,
     encoder: HttpResponseEncoder,
+    answerBadRequests: boolean,
+    onRequest: () => void,
   ) {
     super(options)
 
     this.encoder = encoder
+    this.answerBadRequests = answerBadRequests
+    this.onRequest = onRequest
   }
 
   /**
@@ -65,12 +82,17 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
     context: HandlerContext,
     error: HttpDecoderError,
   ): void {
+    if (!this.answerBadRequests) {
+      super.timedOut(context, error)
+      return
+    }
+
     this.refuse(context, error)
     context.fireExceptionCaught(error)
   }
 
   /**
-   * Decodes and answers any bad request
+   * Decodes requests, counts them and answers any bad request
    * @param context where the answer and the close go
    * @param input bytes gathered so far
    * @param out heads and body chunks go here
@@ -80,11 +102,26 @@ class RefusingRequestDecoder extends HttpRequestDecoder {
     input: ByteBuf,
     out: HttpObject[],
   ): void {
+    const start = out.length
     try {
       super.decode(context, input, out)
     } catch (error) {
-      this.refuse(context, error)
+      this.countRequests(out, start)
+      if (this.answerBadRequests) this.refuse(context, error)
       throw error
+    }
+
+    this.countRequests(out, start)
+  }
+
+  /**
+   * Reports every newly decoded request head
+   * @param out decoded HTTP objects
+   * @param start first index added during this decode
+   */
+  private countRequests(out: readonly HttpObject[], start: number): void {
+    for (let index = start; index < out.length; index++) {
+      if (out[index] instanceof HttpRequest) this.onRequest()
     }
   }
 
@@ -160,6 +197,11 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   private completedResponses: number
 
   /**
+   * Decoded requests still waiting for a final response
+   */
+  private inFlight: number
+
+  /**
    * Whether the current response head is informational 1xx
    */
   private informational: boolean
@@ -194,13 +236,18 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
     }
 
     this.encoder = new HttpResponseEncoder()
-    this.decoder =
-      options.answerBadRequests === false
-        ? new HttpRequestDecoder(limits)
-        : new RefusingRequestDecoder(limits, this.encoder)
+    this.decoder = new ServerRequestDecoder(
+      limits,
+      this.encoder,
+      options.answerBadRequests !== false,
+      (): void => {
+        this.inFlight += 1
+      },
+    )
     this.keepAliveTimeout = options.keepAliveTimeout ?? 0
     this.maxRequestsPerConnection = options.maxRequestsPerConnection ?? 0
     this.completedResponses = 0
+    this.inFlight = 0
     this.informational = false
     this.closeAfterFlush = false
     this.idleTimer = null
@@ -264,6 +311,7 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
       return
     }
 
+    let outgoing = message
     if (message instanceof HttpResponse) {
       this.informational = message.status.code < 200
       if (
@@ -271,11 +319,22 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
         this.maxRequestsPerConnection > 0 &&
         this.completedResponses + 1 >= this.maxRequestsPerConnection
       ) {
-        message.headers.set('Connection', 'close')
+        const headers = message.headers.copy()
+        headers.set('Connection', 'close')
+        outgoing =
+          message instanceof FullHttpResponse
+            ? new FullHttpResponse(
+                message.status,
+                message.content,
+                message.version,
+                headers,
+                message.rawTrailers ?? undefined,
+              )
+            : new HttpResponse(message.status, message.version, headers)
       }
     }
 
-    this.encoder.write(context, message)
+    this.encoder.write(context, outgoing)
 
     const finished =
       (message instanceof FullHttpResponse ||
@@ -288,6 +347,8 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
       return
     }
 
+    if (this.inFlight > 0) this.inFlight -= 1
+
     if (this.maxRequestsPerConnection > 0) {
       this.completedResponses += 1
       if (this.completedResponses >= this.maxRequestsPerConnection) {
@@ -295,7 +356,11 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
       }
     }
 
-    if (this.keepAliveTimeout > 0 && !this.closeAfterFlush) {
+    if (
+      this.keepAliveTimeout > 0 &&
+      !this.closeAfterFlush &&
+      this.inFlight === 0
+    ) {
       this.armIdle(context)
     }
   }

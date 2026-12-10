@@ -209,6 +209,7 @@ export class WebSocketServer extends ServerChannel {
     this.currentTls = options.tls ?? null
     this.reusePort = options.reusePort ?? false
     this.onStop = options.onStop ?? null
+    this.topics.addServer(server)
   }
 
   /**
@@ -249,6 +250,7 @@ export class WebSocketServer extends ServerChannel {
       const previous = this.server
       this.server = next
       this.currentTls = tls
+      this.topics.addServer(next)
       this.retire(previous)
       return
     }
@@ -266,6 +268,7 @@ export class WebSocketServer extends ServerChannel {
 
       this.server = next
       this.currentTls = tls
+      this.topics.addServer(next)
     } catch (cause) {
       if (cause instanceof Error && cause.message === 'Server is closed') {
         throw cause
@@ -273,7 +276,9 @@ export class WebSocketServer extends ServerChannel {
 
       if (this.isOpen && previousTls !== null) {
         try {
-          this.server = restart(previousTls)
+          const rollback = restart(previousTls)
+          this.server = rollback
+          this.topics.addServer(rollback)
         } catch (rollbackCause) {
           throw new Error('TLS reload rollback failed', {
             cause: rollbackCause,
@@ -299,7 +304,10 @@ export class WebSocketServer extends ServerChannel {
 
     let sent = this.topics.publish(this.server, topic, message, null)
     for (const stale of this.retired) {
-      sent += this.topics.publishExtra(stale, topic, message)
+      sent = WebSocketTopics.combine(
+        sent,
+        this.topics.publishExtra(stale, topic, message),
+      )
     }
 
     return sent
@@ -337,6 +345,7 @@ export class WebSocketServer extends ServerChannel {
     this.retired.add(previous)
     void previous.stop(false).finally((): void => {
       this.retired.delete(previous)
+      this.topics.removeServer(previous)
     })
   }
 }
@@ -543,8 +552,9 @@ export class WebSocketBootstrap {
   ): Server<WebSocketState> {
     const controlFrames = settings.controlFrames ?? false
     const pooled = settings.pooled ?? true
+    let owner: Server<WebSocketState> | null = null
 
-    return Bun.serve<WebSocketState>({
+    owner = Bun.serve<WebSocketState>({
       /**
        * Interface to bind
        */
@@ -600,7 +610,7 @@ export class WebSocketBootstrap {
          * @param socket the new socket
          */
         open: (socket: ServerWebSocket<WebSocketState>): void => {
-          this.open(socket, initializer, children, topics, pooled)
+          this.open(socket, initializer, children, topics, pooled, owner)
         },
         /**
          * Hands each message to the pipeline as a frame
@@ -658,6 +668,7 @@ export class WebSocketBootstrap {
         },
       },
     })
+    return owner
   }
 
   /**
@@ -667,6 +678,7 @@ export class WebSocketBootstrap {
    * @param children open channels
    * @param topics shared with every channel
    * @param pooled whether binary frames are reused
+   * @param owner server generation owning this socket, or null
    */
   private open(
     socket: ServerWebSocket<WebSocketState>,
@@ -674,12 +686,14 @@ export class WebSocketBootstrap {
     children: Set<WebSocketChannel>,
     topics: WebSocketTopics,
     pooled: boolean,
+    owner: Server<WebSocketState> | null,
   ): void {
     const channel = new WebSocketChannel(
       socket,
       this.childSettings,
       topics,
       pooled,
+      owner,
     )
     socket.data.channel = channel
     children.add(channel)

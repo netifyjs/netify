@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
+import { ByteBuf, ByteBufPool } from '../../../src/buffer/index.ts'
 import {
   Channel,
   type DuplexHandler,
@@ -7,8 +8,15 @@ import {
   QueueFullError,
 } from '../../../src/channel/index.ts'
 import {
+  BinaryWebSocketFrame,
+  TextWebSocketFrame,
+} from '../../../src/codec/index.ts'
+import { DatagramPacket } from '../../../src/datagram/index.ts'
+import {
   ChannelTrafficShapingHandler,
   GlobalTrafficShapingHandler,
+  ShapedOutbound,
+  TokenBucket,
 } from '../../../src/handler/index.ts'
 import { EchoHandler } from '../../fixtures/handlers/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
@@ -150,6 +158,91 @@ describe('ChannelTrafficShapingHandler', (): void => {
     expect<number>(closing.transport.written().length).toBe(0)
     expect<number>(removing.transport.written().length).toBe(5000)
     expect<number>(performance.now() - start).toBeLessThan(1000)
+  })
+
+  test('accounts zero-byte writes toward the cap and copies held pooled packets and frames', (): void => {
+    const delivered: unknown[] = []
+    const failures: Error[] = []
+    const shaped = new ShapedOutbound(
+      {
+        isWritable: true,
+        pendingBytes: 0,
+        writtenBytes: 0,
+        stagingBuffer: new Uint8Array(0),
+        write: (message: unknown): void => {
+          delivered.push(message)
+        },
+        reserve: (): number => -1,
+        commit: (): void => undefined,
+        flush: (): void => undefined,
+        send: (): void => undefined,
+        drain: (): void => undefined,
+        flushed: (): Promise<void> => Promise.resolve(),
+        reading: (): void => undefined,
+        fail: (): void => undefined,
+      },
+      {
+        highWaterMark: 1000,
+        lowWaterMark: 500,
+        maxPendingBytes: 120,
+        flushDelay: 0,
+      },
+      {
+        writability: (): void => undefined,
+        failed: (error: Error): void => {
+          failures.push(error)
+        },
+      },
+      new TokenBucket(100),
+      20,
+      (): void => undefined,
+    )
+
+    const pool = new ByteBufPool(0)
+    const packet = new DatagramPacket(ByteBuf.forPool(pool))
+    DatagramPacket.wrapInto(
+      Uint8Array.of(1, 2, 3),
+      { hostname: '127.0.0.1', port: 1 },
+      packet,
+    )
+    const binary = new BinaryWebSocketFrame(ByteBuf.forPool(pool))
+    ByteBuf.wrapInto(Uint8Array.of(4, 5), binary.content)
+    const text = new TextWebSocketFrame('')
+    TextWebSocketFrame.wrapInto('first', 5, text)
+
+    shaped.write(new Uint8Array(110))
+    shaped.write(packet)
+    shaped.write(binary)
+    shaped.write(text)
+    for (let index = 0; index < 10; index++) shaped.write(new Uint8Array(0))
+
+    DatagramPacket.wrapInto(
+      Uint8Array.of(9, 9, 9),
+      { hostname: '127.0.0.1', port: 2 },
+      packet,
+    )
+    ByteBuf.wrapInto(Uint8Array.of(8, 8), binary.content)
+    TextWebSocketFrame.wrapInto('second', 6, text)
+
+    expect<boolean>(failures[0] instanceof QueueFullError).toBe(true)
+    shaped.stop()
+
+    const heldPacket = delivered[1]
+    const heldBinary = delivered[2]
+    const heldText = delivered[3]
+    expect<number[]>(
+      heldPacket instanceof DatagramPacket
+        ? [...heldPacket.content.toUint8Array()]
+        : [],
+    ).toEqual([1, 2, 3])
+    expect<number[]>(
+      heldBinary instanceof BinaryWebSocketFrame
+        ? [...heldBinary.content.toUint8Array()]
+        : [],
+    ).toEqual([4, 5])
+    expect<string>(
+      heldText instanceof TextWebSocketFrame ? heldText.text() : '',
+    ).toBe('first')
   })
 })
 

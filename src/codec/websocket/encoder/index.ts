@@ -25,6 +25,11 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   private readonly maskPayload: boolean
 
   /**
+   * Payload byte length computed by measure for the pending encodeInto call
+   */
+  private measuredLength: number
+
+  /**
    * Sets up an encoder for one side of the connection
    * @param options whether to mask
    */
@@ -32,6 +37,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     super()
 
     this.maskPayload = options.maskPayload
+    this.measuredLength = -1
   }
 
   /**
@@ -200,7 +206,16 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
    * @param message frame going out
    */
   protected override measure(message: WebSocketFrame): number {
-    const length = message.content.readableBytes
+    const text = message.rawText
+    let length: number
+    if (text !== null) {
+      const cached = message.textByteLength
+      length = cached >= 0 ? cached : Buffer.byteLength(text, 'utf8')
+    } else {
+      length = message.content.readableBytes
+    }
+
+    this.measuredLength = length
     if (length > 0xffff) return -1
     if (message.opcode >= 0x8 && (length > 125 || !message.finalFragment)) {
       return -1
@@ -220,8 +235,9 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     target: Uint8Array,
     offset: number,
   ): number {
-    const content = message.content
-    const length = content.readableBytes
+    const text = message.rawText
+    const length =
+      text !== null ? this.measuredLength : message.content.readableBytes
     const extended = length < 126 ? 0 : 2
     const mask = this.maskPayload ? 0x80 : 0
 
@@ -234,8 +250,50 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
       target[offset + 3] = length & 0xff
     }
 
-    this.stagePayload(content, target, offset + 2 + extended, length)
+    if (text !== null) {
+      this.stageText(text, target, offset + 2 + extended, length)
+    } else {
+      this.stagePayload(message.content, target, offset + 2 + extended, length)
+    }
+
     return 2 + extended + (this.maskPayload ? 4 : 0) + length
+  }
+
+  /**
+   * Encodes a string payload straight into the target buffer, masking in place if needed
+   * @param text string payload
+   * @param target the outbound buffer
+   * @param offset where the key or payload goes
+   * @param length UTF-8 byte length of text
+   */
+  private stageText(
+    text: string,
+    target: Uint8Array,
+    offset: number,
+    length: number,
+  ): void {
+    if (!this.maskPayload) {
+      ByteBuf.writeUtf8(text, target, offset, length)
+      return
+    }
+
+    const start = WebSocketFrameEncoder.nextKey()
+    const entropy = WebSocketFrameEncoder.entropy
+    for (let index = 0; index < 4; index++) {
+      target[offset + index] = entropy[start + index] ?? 0
+    }
+
+    const payloadOffset = offset + 4
+    ByteBuf.writeUtf8(text, target, payloadOffset, length)
+    WebSocketFrameEncoder.xor(
+      target,
+      target,
+      payloadOffset,
+      entropy,
+      start,
+      payloadOffset,
+      length,
+    )
   }
 
   /**
@@ -280,8 +338,14 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
    * @param frame frame to send, control frames must be final and 125 bytes or less
    */
   protected encode(context: HandlerContext, frame: WebSocketFrame): ByteBuf {
-    const payload = frame.content.toUint8Array()
-    const length = payload.length
+    const text = frame.rawText
+    const payload = text === null ? frame.content.toUint8Array() : null
+    const length =
+      text !== null
+        ? frame.textByteLength >= 0
+          ? frame.textByteLength
+          : Buffer.byteLength(text, 'utf8')
+        : (payload?.length ?? 0)
     if (frame.isControl && (length > 125 || !frame.finalFragment)) {
       throw new EncoderError('Control frame is invalid')
     }
@@ -304,7 +368,8 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     }
 
     if (!this.maskPayload) {
-      bytes.set(payload, header)
+      if (text !== null) ByteBuf.writeUtf8(text, bytes, header, length)
+      else if (payload !== null) bytes.set(payload, header)
       return ByteBuf.wrap(bytes)
     }
 
@@ -314,13 +379,27 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
       bytes[keyAt + index] = WebSocketFrameEncoder.entropy[start + index] ?? 0
     }
 
-    WebSocketFrameEncoder.xor(
-      payload,
-      bytes,
-      header,
-      WebSocketFrameEncoder.entropy,
-      start,
-    )
+    if (text !== null) {
+      ByteBuf.writeUtf8(text, bytes, header, length)
+      WebSocketFrameEncoder.xor(
+        bytes,
+        bytes,
+        header,
+        WebSocketFrameEncoder.entropy,
+        start,
+        header,
+        length,
+      )
+    } else if (payload !== null) {
+      WebSocketFrameEncoder.xor(
+        payload,
+        bytes,
+        header,
+        WebSocketFrameEncoder.entropy,
+        start,
+      )
+    }
+
     return ByteBuf.wrap(bytes)
   }
 }

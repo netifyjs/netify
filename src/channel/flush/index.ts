@@ -9,6 +9,21 @@ export type Flushable = {
 }
 
 /**
+ * Targets waiting out one delay and their timer
+ */
+type Delayed = {
+  /**
+   * Flushes waiting for this delay
+   */
+  readonly targets: Set<Flushable>
+
+  /**
+   * Timer firing at the end of the delay
+   */
+  readonly timer: Timer
+}
+
+/**
  * Sends flushes asked for outside a channel's own read in one go
  * @class
  */
@@ -41,7 +56,7 @@ export class FlushScheduler {
   /**
    * Flushes waiting out a delay, by length of delay
    */
-  private readonly delayed: Map<number, Set<Flushable>>
+  private readonly delayed: Map<number, Delayed>
 
   /**
    * Sends every flush that's due
@@ -61,7 +76,7 @@ export class FlushScheduler {
     this.due = []
     this.spare = []
     this.booked = false
-    this.delayed = new Map<number, Set<Flushable>>()
+    this.delayed = new Map<number, Delayed>()
     this.sweep = (): void => {
       const due = this.due
       this.due = this.spare
@@ -75,11 +90,11 @@ export class FlushScheduler {
       }
     }
     this.expire = (delay: number): void => {
-      const waiting = this.delayed.get(delay)
-      if (waiting === undefined) return
+      const entry = this.delayed.get(delay)
+      if (entry === undefined) return
 
       this.delayed.delete(delay)
-      for (const target of waiting) target.send()
+      for (const target of entry.targets) target.send()
     }
   }
 
@@ -116,14 +131,18 @@ export class FlushScheduler {
    * @param delay milliseconds to wait
    */
   public later(target: Flushable, delay: number): void {
-    const waiting = this.delayed.get(delay)
-    if (waiting !== undefined) {
-      waiting.add(target)
+    const entry = this.delayed.get(delay)
+    if (entry !== undefined) {
+      entry.targets.add(target)
       return
     }
 
-    this.delayed.set(delay, new Set<Flushable>([target]))
-    setTimeout(this.expire, delay, delay)
+    const timer = setTimeout(this.expire, delay, delay)
+    timer.unref()
+    this.delayed.set(delay, {
+      targets: new Set<Flushable>([target]),
+      timer,
+    })
   }
 
   /**
@@ -131,8 +150,14 @@ export class FlushScheduler {
    * @param target what was waiting
    */
   public cancel(target: Flushable): void {
-    for (const waiting of this.delayed.values()) {
-      waiting.delete(target)
+    if (this.delayed.size === 0) return
+
+    for (const [delay, entry] of this.delayed) {
+      if (!entry.targets.delete(target)) continue
+      if (entry.targets.size > 0) continue
+
+      clearTimeout(entry.timer)
+      this.delayed.delete(delay)
     }
   }
 }

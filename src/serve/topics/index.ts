@@ -72,6 +72,11 @@ export class WebSocketTopics {
   private readonly due: Set<string>
 
   /**
+   * Every live and retired server sharing these topics
+   */
+  private readonly servers: Set<TopicPublisher>
+
+  /**
    * Checks the due topics from a microtask
    */
   private readonly sweeper: () => void
@@ -98,6 +103,7 @@ export class WebSocketTopics {
     this.members = new Map<string, Set<TopicSubscriber>>()
     this.parked = new Map<string, Set<TopicSubscriber>>()
     this.due = new Set<string>()
+    this.servers = new Set<TopicPublisher>()
     this.sweeper = (): void => {
       this.queued = false
       this.sweep()
@@ -152,17 +158,46 @@ export class WebSocketTopics {
   }
 
   /**
+   * Registers a server generation for cross-generation publishes
+   * @param server live or retired server
+   */
+  public addServer(server: TopicPublisher): void {
+    this.servers.add(server)
+  }
+
+  /**
+   * Removes a drained server generation from cross-generation publishes
+   * @param server server that finished draining
+   */
+  public removeServer(server: TopicPublisher): void {
+    this.servers.delete(server)
+  }
+
+  /**
+   * Aggregates signed publish results across server generations without cancelling backpressure
+   * @param first result so far
+   * @param second result from another generation
+   */
+  public static combine(first: number, second: number): number {
+    if (first < 0 || second < 0) return Math.min(first, second)
+
+    return first + second
+  }
+
+  /**
    * Publishes once through Bun and queues it on every parked subscriber
    * @param publisher the server or the publishing socket
    * @param topic the topic
    * @param content what to send
    * @param except the publisher's own subscriber, or null
+   * @param owner server generation owning the publishing socket, or null
    */
   public publish(
     publisher: TopicPublisher,
     topic: string,
     content: Uint8Array | string,
     except: TopicSubscriber | null,
+    owner: TopicPublisher | null = null,
   ): number {
     this.settle()
 
@@ -174,8 +209,19 @@ export class WebSocketTopics {
       }
     }
 
-    const result = publisher.publish(topic, content)
+    let result = publisher.publish(topic, content)
     if (result <= 0) this.defer(topic, content)
+
+    if (owner !== null && this.servers.size > 1) {
+      for (const server of this.servers) {
+        if (server === owner) continue
+
+        result = WebSocketTopics.combine(
+          result,
+          this.publishExtra(server, topic, content),
+        )
+      }
+    }
 
     return result
   }

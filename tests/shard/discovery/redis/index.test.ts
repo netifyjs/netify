@@ -47,7 +47,7 @@ describe.skipIf(redis === null)('RedisDiscovery', (): void => {
 
     await second.close()
     const third = await open(client, 'c')
-    await client.del(`netify:{${cluster}}:shard:${String(third.id)}`)
+    await client.send('HDEL', [`netify:{${cluster}}:leases`, String(third.id)])
     for (let attempt = 0; attempt < 100 && !third.isFenced; attempt++) {
       await Bun.sleep(10)
     }
@@ -58,5 +58,104 @@ describe.skipIf(redis === null)('RedisDiscovery', (): void => {
     expect<boolean>(first.isFenced).toBe(false)
     await first.close()
     await third.close()
+  })
+})
+
+describe('RedisDiscovery validation and cluster keys', (): void => {
+  test('rejects invalid cluster names and declares every key in KEYS', async (): Promise<void> => {
+    const calls: { readonly command: string; readonly args: string[] }[] = []
+    const stub = {
+      /**
+       * Records Redis commands and simulates hash-backed lease replies
+       * @param command Redis command name
+       * @param args command arguments
+       */
+      send: (command: string, args: string[]): Promise<unknown> => {
+        calls.push({ command, args })
+        const script = args[0] ?? ''
+        if (script.includes('ZRANGEBYSCORE') && script.includes('HSET')) {
+          return Promise.resolve(0)
+        }
+
+        if (script.includes('ZRANGE')) {
+          return Promise.resolve([
+            JSON.stringify({
+              id: 0,
+              address: { hostname: '127.0.0.1', port: 9000 },
+              instance: 'inst-1',
+            }),
+          ])
+        }
+
+        return Promise.resolve(1)
+      },
+    } as unknown as RedisClient
+
+    for (const bad of ['', 'bad{name', 'bad}name', '{cluster}']) {
+      expect<() => RedisDiscovery>(
+        (): RedisDiscovery =>
+          new RedisDiscovery({
+            /**
+             * Mock client
+             */
+            redis: stub,
+            /**
+             * Invalid cluster identifier
+             */
+            cluster: bad,
+          }),
+      ).toThrow('Cluster name is invalid')
+    }
+
+    const discovery = new RedisDiscovery({
+      /**
+       * Mock client
+       */
+      redis: stub,
+      /**
+       * Plain cluster identifier
+       */
+      cluster: 'alpha',
+      /**
+       * Lease length in ms
+       */
+      lease: 1000,
+      /**
+       * Silent test logger
+       */
+      logger: new MemoryLogger(),
+    })
+
+    const claimed = await discovery.join({
+      /**
+       * Let Redis assign an id
+       */
+      id: null,
+      /**
+       * Cluster shard limit
+       */
+      limit: 4,
+      /**
+       * Advertised address
+       */
+      address: { hostname: '127.0.0.1', port: 9000 },
+      /**
+       * Process id
+       */
+      instance: 'inst-1',
+    })
+    const listed = await discovery.members()
+    await discovery.leave()
+
+    expect<number>(claimed).toBe(0)
+    expect<number>(listed.length).toBe(1)
+    expect<number>(calls.length).toBe(3)
+    for (const call of calls) {
+      expect<string>(call.command).toBe('EVAL')
+      expect<string | undefined>(call.args[1]).toBe('2')
+      expect<string | undefined>(call.args[2]).toBe('netify:{alpha}:members')
+      expect<string | undefined>(call.args[3]).toBe('netify:{alpha}:leases')
+      expect<boolean>((call.args[0] ?? '').includes('ARGV[1] ..')).toBe(false)
+    }
   })
 })

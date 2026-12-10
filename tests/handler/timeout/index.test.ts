@@ -6,6 +6,7 @@ import {
   WriteTimeoutError,
   WriteTimeoutHandler,
 } from '../../../src/handler/index.ts'
+import { EchoHandler } from '../../fixtures/handlers/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 describe('timeout handlers', (): void => {
@@ -41,5 +42,18 @@ describe('timeout handlers', (): void => {
         (): WriteTimeoutHandler => new WriteTimeoutHandler(timeout),
       ).toThrow('Timeout is invalid')
     }
+
+    const echoed = new Harness(new WriteTimeoutHandler(25), new EchoHandler())
+    const stalled = new Harness(new WriteTimeoutHandler(25), new EchoHandler())
+    stalled.transport.budget = 0
+
+    await echoed.feed(Uint8Array.of(1, 2, 3))
+    await stalled.feed(Uint8Array.of(4, 5, 6))
+    await stalled.channel.closed
+
+    expect<number[]>(echoed.transport.written()).toEqual([1, 2, 3])
+    expect<string[]>(echoed.errors()).toEqual([])
+    expect<boolean>(echoed.channel.isActive).toBe(true)
+    expect<string[]>(stalled.errors()).toEqual(['Write timed out'])
   })
 })

@@ -200,18 +200,75 @@ export class CompressionCodec extends DuplexHandlerAdapter {
 
     const size = message.readableBytes
     if (size < this.minBytes) {
-      const out = ByteBuf.allocate(size + 1)
-      out.writeUint8(CompressionCodec.uncompressedFlag)
-      if (size > 0) out.writeBytes(message, message.readerIndex, size)
-      context.write(out)
+      this.writeFrame(
+        context,
+        CompressionCodec.uncompressedFlag,
+        message.array,
+        message.arrayOffset + message.readerIndex,
+        size,
+      )
       return
     }
 
     const raw = CompressionCodec.sliceBytes(message, message.readerIndex, size)
     const compressed = this.compress(raw)
-    const out = ByteBuf.allocate(compressed.length + 1)
-    out.writeUint8(CompressionCodec.compressedFlag)
-    out.writeBytes(compressed)
+    if (compressed.length >= size) {
+      this.writeFrame(
+        context,
+        CompressionCodec.uncompressedFlag,
+        message.array,
+        message.arrayOffset + message.readerIndex,
+        size,
+      )
+      return
+    }
+
+    this.writeFrame(
+      context,
+      CompressionCodec.compressedFlag,
+      compressed,
+      0,
+      compressed.length,
+    )
+  }
+
+  /**
+   * Stages a flagged frame directly into outbound memory or wraps a fresh buffer
+   * @param context pipeline slot
+   * @param flag compression header byte
+   * @param source payload backing array
+   * @param from start offset in source
+   * @param length payload byte count
+   */
+  private writeFrame(
+    context: HandlerContext,
+    flag: number,
+    source: Uint8Array,
+    from: number,
+    length: number,
+  ): void {
+    if (context.writesToSocket) {
+      const channel = context.channel
+      const offset = channel.reserve(length + 1)
+      if (offset >= 0) {
+        const target = channel.stagingBuffer
+        target[offset] = flag
+        if (length > 0) {
+          ByteBuf.copyBytes(source, from, target, offset + 1, length)
+        }
+
+        channel.commit()
+        return
+      }
+    }
+
+    const out = ByteBuf.allocate(length + 1)
+    out.writeUint8(flag)
+    if (length > 0) {
+      if (from === 0 && length === source.length) out.writeBytes(source)
+      else out.writeBytes(source.subarray(from, from + length))
+    }
+
     context.write(out)
   }
 

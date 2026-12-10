@@ -6,7 +6,13 @@ import type {
 } from '../../../channel/outbound/index.ts'
 import { QueueFullError } from '../../../channel/outbound/error/index.ts'
 import { DatagramPacket } from '../../../datagram/packet/index.ts'
+import { BinaryWebSocketFrame } from '../../../codec/websocket/frame/binary/index.ts'
+import { ContinuationWebSocketFrame } from '../../../codec/websocket/frame/continuation/index.ts'
 import { WebSocketFrame } from '../../../codec/websocket/frame/base/index.ts'
+import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
+import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
+import { TextWebSocketFrame } from '../../../codec/websocket/frame/text/index.ts'
+import { RingQueue } from '../../../queue/index.ts'
 import { TokenBucket } from '../bucket/index.ts'
 
 /**
@@ -19,9 +25,14 @@ type Held = {
   readonly message: unknown
 
   /**
-   * Bytes it counts for
+   * Raw bytes taken from the rate bucket
    */
   readonly size: number
+
+  /**
+   * Pending bytes accounted toward heldBytes, at least 1
+   */
+  readonly accounted: number
 
   /**
    * Release time from performance.now()
@@ -82,12 +93,17 @@ export class ShapedOutbound implements Outbound {
   /**
    * Writes waiting, oldest first
    */
-  private held: Held[]
+  private readonly held: RingQueue<Held>
 
   /**
-   * Bytes waiting in held
+   * Accounted bytes waiting in held
    */
   private heldBytes: number
+
+  /**
+   * Raw token bucket bytes held for refund on failure
+   */
+  private heldTokens: number
 
   /**
    * Whether held writes leave room under the high water mark
@@ -135,8 +151,9 @@ export class ShapedOutbound implements Outbound {
       this.release()
     }
     this.bucket = bucket
-    this.held = []
+    this.held = new RingQueue<Held>()
     this.heldBytes = 0
+    this.heldTokens = 0
     this.writable = true
     this.owed = false
     this.timer = null
@@ -152,6 +169,11 @@ export class ShapedOutbound implements Outbound {
     if (message instanceof Uint8Array) return message.length
     if (typeof message === 'string') return Buffer.byteLength(message)
     if (message instanceof DatagramPacket) return message.content.readableBytes
+    if (message instanceof TextWebSocketFrame && !message.hasContent) {
+      const cached = message.textByteLength
+      return cached >= 0 ? cached : Buffer.byteLength(message.rawText ?? '')
+    }
+
     if (message instanceof WebSocketFrame) return message.content.readableBytes
 
     return 0
@@ -271,9 +293,10 @@ export class ShapedOutbound implements Outbound {
    */
   public fail(error: Error): void {
     this.cancel()
-    const unsent = this.heldBytes
-    this.held = []
+    const unsent = this.heldTokens
+    this.held.clear()
     this.heldBytes = 0
+    this.heldTokens = 0
     if (unsent > 0) this.bucket.refund(unsent)
     this.emptied?.reject(error)
     this.emptied = null
@@ -303,18 +326,76 @@ export class ShapedOutbound implements Outbound {
       return
     }
 
-    if (message instanceof ByteBuf) message.detach()
-
+    const safe = ShapedOutbound.detach(message)
     const last = this.held.at(-1)
     const due = Math.max(performance.now() + wait, last?.due ?? 0)
-    this.held.push({ message, size, due })
-    this.heldBytes += size
+    this.held.push({ message: safe, size, accounted, due })
+    this.heldBytes += accounted
+    this.heldTokens += size
     if (this.writable && this.pendingBytes > this.limits.highWaterMark) {
       this.writable = false
       this.events.writability(false)
     }
 
     this.timer ??= setTimeout(this.expire, wait)
+  }
+
+  /**
+   * Copies or detaches pooled and borrowed buffers held past the current read
+   * @param message outbound message being held
+   */
+  private static detach(message: unknown): unknown {
+    if (message instanceof ByteBuf) {
+      return message.sharesBacking ? message.copy() : message.detach()
+    }
+
+    if (message instanceof DatagramPacket) {
+      if (!message.content.pooled && !message.content.sharesBacking) {
+        return message
+      }
+
+      return new DatagramPacket(
+        message.content.copy(),
+        message.recipient,
+        message.sender,
+      )
+    }
+
+    if (message instanceof TextWebSocketFrame) {
+      return new TextWebSocketFrame(message.text(), message.finalFragment)
+    }
+
+    if (message instanceof BinaryWebSocketFrame) {
+      if (!message.content.pooled && !message.content.sharesBacking) {
+        return message
+      }
+
+      return new BinaryWebSocketFrame(
+        message.content.copy(),
+        message.finalFragment,
+      )
+    }
+
+    if (message instanceof WebSocketFrame && message.hasContent) {
+      if (message.content.pooled || message.content.sharesBacking) {
+        const copied = message.content.copy()
+        if (message instanceof ContinuationWebSocketFrame) {
+          return new ContinuationWebSocketFrame(copied, message.finalFragment)
+        }
+
+        if (message instanceof PingWebSocketFrame) {
+          return new PingWebSocketFrame(copied)
+        }
+
+        if (message instanceof PongWebSocketFrame) {
+          return new PongWebSocketFrame(copied)
+        }
+      }
+
+      message.content.detach()
+    }
+
+    return message
   }
 
   /**
@@ -325,9 +406,9 @@ export class ShapedOutbound implements Outbound {
     const held = this.held
 
     let count = 0
-    while (count < held.length && (held[count]?.due ?? 0) <= now) count += 1
+    while (count < held.length && (held.at(count)?.due ?? 0) <= now) count += 1
 
-    const next = held[count]
+    const next = held.at(count)
     if (next !== undefined) {
       this.timer = setTimeout(this.expire, Math.max(1, next.due - now))
     }
@@ -340,16 +421,21 @@ export class ShapedOutbound implements Outbound {
    * @param count how many to send
    */
   private forward(count: number): void {
-    const entries = this.held.splice(0, count)
     const owed = this.owed
-    if (this.held.length === 0) this.owed = false
+    if (count >= this.held.length) this.owed = false
 
-    for (const entry of entries) {
-      this.heldBytes -= entry.size
+    let forwarded = 0
+    for (let index = 0; index < count; index++) {
+      const entry = this.held.shift()
+      if (entry === undefined) break
+
+      this.heldBytes -= entry.accounted
+      this.heldTokens -= entry.size
       this.pass(entry.message)
+      forwarded += 1
     }
 
-    if (owed && entries.length > 0) this.inner.flush()
+    if (owed && forwarded > 0) this.inner.flush()
 
     const empty = this.held.length === 0
     const low = this.pendingBytes < this.limits.lowWaterMark
