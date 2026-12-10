@@ -569,7 +569,9 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     if (this.failure !== null || this.blocked) return
 
     this.push()
-    if (!this.inside) this.keep()
+    if (!this.inside && (this.borrowedBytes !== null || this.lending > 0)) {
+      this.keep()
+    }
   }
 
   /**
@@ -933,7 +935,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       settled += 1
     }
 
-    if (settled > 0) waiters.splice(0, settled)
+    if (settled === waiters.length) waiters.length = 0
+    else if (settled > 0) waiters.splice(0, settled)
   }
 
   /**

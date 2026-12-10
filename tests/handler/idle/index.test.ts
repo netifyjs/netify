@@ -105,5 +105,17 @@ describe('IdleStateHandler', (): void => {
 
     await echoIdle.channel.close()
     expect<IdleStateEvent[]>(readEvents).toEqual([])
+
+    const readerOnly = new Harness(new IdleStateHandler({ readerIdle: 100 }))
+    let flushedCalls = 0
+    const originalFlushed = readerOnly.channel.flushed.bind(readerOnly.channel)
+    readerOnly.channel.flushed = (): Promise<void> => {
+      flushedCalls += 1
+      return originalFlushed()
+    }
+    readerOnly.channel.writeAndFlush(Uint8Array.of(1, 2, 3))
+    await originalFlushed()
+    expect<number>(flushedCalls).toBe(0)
+    await readerOnly.channel.close()
   })
 })

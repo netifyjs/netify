@@ -139,6 +139,16 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   private deferredWrite: boolean
 
   /**
+   * Whether read activity is tracked
+   */
+  private readonly watchReads: boolean
+
+  /**
+   * Whether write activity is tracked
+   */
+  private readonly watchWrites: boolean
+
+  /**
    * Guards against starting the timers twice
    */
   private started: boolean
@@ -153,11 +163,16 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     const reason = IdleStateHandler.refusal(options)
     if (reason !== null) throw new RangeError(reason)
 
+    const readerIdle = options.readerIdle ?? 0
+    const writerIdle = options.writerIdle ?? 0
+    const allIdle = options.allIdle ?? 0
     this.timeouts = new Map<IdleState, number>([
-      ['reader', options.readerIdle ?? 0],
-      ['writer', options.writerIdle ?? 0],
-      ['all', options.allIdle ?? 0],
+      ['reader', readerIdle],
+      ['writer', writerIdle],
+      ['all', allIdle],
     ])
+    this.watchReads = readerIdle > 0 || allIdle > 0
+    this.watchWrites = writerIdle > 0 || allIdle > 0
     this.timers = new Map<IdleState, Timer>()
     this.readerFirst = true
     this.writerFirst = true
@@ -271,9 +286,11 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    * @param message passed along untouched
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
-    this.reading = true
-    this.readerFirst = true
-    this.allFirst = true
+    if (this.watchReads) {
+      this.reading = true
+      this.readerFirst = true
+      this.allFirst = true
+    }
 
     context.fireChannelRead(message)
   }
@@ -283,8 +300,10 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    * @param context where the event carries on
    */
   public override channelReadComplete(context: HandlerContext): void {
-    this.reading = false
-    this.lastRead = performance.now()
+    if (this.watchReads) {
+      this.reading = false
+      this.lastRead = performance.now()
+    }
 
     context.fireChannelReadComplete()
   }
@@ -295,7 +314,7 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    */
   public override flush(context: HandlerContext): void {
     context.flush()
-    if (this.watching || !this.started) return
+    if (!this.watchWrites || this.watching || !this.started) return
 
     if (context.channel.isReading) {
       if (!this.deferredWrite) {

@@ -543,4 +543,45 @@ describe('Channel', (): void => {
 
     expect<number>(fired).toBe(0)
   })
+
+  test('defers native transport pause until bytes arrive while logically paused', (): void => {
+    let pauseCalls = 0
+    let resumeCalls = 0
+    const transport = new FakeTransport()
+    const basePause = transport.pause.bind(transport)
+    const baseResume = transport.resume.bind(transport)
+    transport.pause = (): boolean => {
+      pauseCalls += 1
+      return basePause()
+    }
+    transport.resume = (): void => {
+      resumeCalls += 1
+      baseResume()
+    }
+
+    const channel = createChannel(transport)
+    const recorder = new Recorder('a')
+    channel.pipeline.addLast<Recorder>('a', recorder)
+    channel.activate()
+
+    channel.pauseReads()
+    expect<boolean>(channel.isReadPaused).toBe(true)
+    expect<boolean>(transport.paused).toBe(false)
+    expect<number[]>([pauseCalls, resumeCalls]).toEqual([0, 0])
+
+    channel.resumeReads()
+    expect<boolean>(channel.isReadPaused).toBe(false)
+    expect<number[]>([pauseCalls, resumeCalls]).toEqual([0, 0])
+
+    channel.pauseReads()
+    channel.receiveBytes(Uint8Array.of(7))
+    expect<boolean>(transport.paused).toBe(true)
+    expect<number[]>([pauseCalls, resumeCalls]).toEqual([1, 0])
+    expect<number>(recorder.messages.length).toBe(0)
+
+    channel.resumeReads()
+    expect<boolean>(transport.paused).toBe(false)
+    expect<number[]>([pauseCalls, resumeCalls]).toEqual([1, 1])
+    expect<number>(recorder.messages.length).toBe(1)
+  })
 })

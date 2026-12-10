@@ -252,6 +252,11 @@ export class Channel {
   private pauses: number
 
   /**
+   * Whether transport.pause() has been called for an active pause
+   */
+  private transportPaused: boolean
+
+  /**
    * Whether a read is being handled right now
    */
   private reading: boolean
@@ -292,7 +297,12 @@ export class Channel {
   private inbound: ByteBuf | null
 
   /**
-   * Callbacks queued to run once the active read finishes, or null
+   * Single callback queued to run after the active read finishes, or null
+   */
+  private readEnd: (() => void) | null
+
+  /**
+   * Extra callbacks queued to run once the active read finishes, or null
    */
   private readEnds: (() => void)[] | null
 
@@ -318,6 +328,7 @@ export class Channel {
     this.writableWaiters = []
     this.received = 0
     this.pauses = 0
+    this.transportPaused = false
     this.reading = false
     this.releasing = false
     this.active = false
@@ -326,6 +337,7 @@ export class Channel {
     this.reported = true
     this.choked = false
     this.inbound = null
+    this.readEnd = null
     this.readEnds = null
     this.limits = {
       highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
@@ -390,7 +402,18 @@ export class Channel {
    * @param callback what to run after outbound reading ends
    */
   public afterRead(callback: () => void): void {
-    this.readEnds ??= []
+    if (this.readEnds === null) {
+      const first = this.readEnd
+      if (first === null) {
+        this.readEnd = callback
+        return
+      }
+
+      this.readEnd = null
+      this.readEnds = [first, callback]
+      return
+    }
+
     this.readEnds.push(callback)
   }
 
@@ -628,7 +651,6 @@ export class Channel {
    */
   public pauseReads(): void {
     this.pauses += 1
-    if (this.pauses === 1) this.transport.pause()
   }
 
   /**
@@ -640,8 +662,26 @@ export class Channel {
     this.pauses -= 1
     if (this.pauses > 0 || this.finished) return
 
-    this.transport.resume()
     this.release()
+    if (this.transportPaused) this.resumeTransport()
+  }
+
+  /**
+   * Resumes the underlying transport if it was paused and no pause or read remains active
+   */
+  private resumeTransport(): void {
+    if (
+      !this.transportPaused ||
+      this.pauses > 0 ||
+      this.finished ||
+      this.reading ||
+      this.releasing
+    ) {
+      return
+    }
+
+    this.transportPaused = false
+    this.transport.resume()
   }
 
   /**
@@ -774,7 +814,10 @@ export class Channel {
       outbound.reading(false)
       FlushScheduler.shared.leave()
       this.reading = false
-      if (this.readEnds !== null && this.readEnds.length > 0) {
+      if (
+        this.readEnd !== null ||
+        (this.readEnds !== null && this.readEnds.length > 0)
+      ) {
         this.runReadEnds()
       }
     }
@@ -786,12 +829,24 @@ export class Channel {
     ) {
       this.release()
     }
+
+    if (this.transportPaused) this.resumeTransport()
   }
 
   /**
    * Runs and clears callbacks registered during the read that just ended
    */
   private runReadEnds(): void {
+    const single = this.readEnd
+    if (single !== null) {
+      this.readEnd = null
+      try {
+        single()
+      } catch (error) {
+        this.pipeline.fireExceptionCaught(error)
+      }
+    }
+
     const callbacks = this.readEnds
     if (callbacks === null || callbacks.length === 0) return
 
@@ -811,6 +866,11 @@ export class Channel {
    * @param size bytes it counts for
    */
   private hold(message: unknown, size: number): void {
+    if (this.pauses > 0 && !this.transportPaused) {
+      this.transportPaused = true
+      this.transport.pause()
+    }
+
     if (this.backlogBytes + size > this.maxBacklogBytes) {
       this.overflow()
       return
@@ -918,7 +978,10 @@ export class Channel {
     if (this.shutting || this.finished) return
 
     this.shutting = true
-    this.transport.pause()
+    if (!this.transportPaused) {
+      this.transportPaused = true
+      this.transport.pause()
+    }
     this.outbound.flush()
     this.outbound.send()
     if (this.outbound.pendingBytes === 0) {
@@ -961,6 +1024,7 @@ export class Channel {
     const error = new Error('Channel is closed')
     this.finished = true
     this.shutting = true
+    this.transportPaused = false
     this.active = false
     this.backlog = []
     this.first = 0

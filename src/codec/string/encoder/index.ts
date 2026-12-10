@@ -1,5 +1,3 @@
-import { Buffer } from 'node:buffer'
-
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { MessageToByteEncoder } from '../../encoder/index.ts'
@@ -37,17 +35,10 @@ export class StringEncoder extends MessageToByteEncoder<string> {
   ).utf8Write
 
   /**
-   * UTF-8 byte length worked out by measure, or -1
-   */
-  private measured: number
-
-  /**
-   * Starts with no measured string
+   * Sets up a UTF-8 string encoder
    */
   public constructor() {
     super()
-
-    this.measured = -1
   }
 
   /**
@@ -68,16 +59,15 @@ export class StringEncoder extends MessageToByteEncoder<string> {
   }
 
   /**
-   * Exact UTF-8 byte length for a short string, or -1 for a long one
+   * Upper UTF-8 byte bound for a short string, or -1 for a long or empty one
    * @param message text to send
    */
   protected override measure(message: string): number {
-    this.measured = -1
-    if (message.length > StringEncoder.inPlace) return -1
+    if (message.length === 0 || message.length > StringEncoder.inPlace) {
+      return -1
+    }
 
-    const size = Buffer.byteLength(message, 'utf8')
-    this.measured = size
-    return size
+    return message.length * 3
   }
 
   /**
@@ -91,11 +81,11 @@ export class StringEncoder extends MessageToByteEncoder<string> {
     target: Uint8Array,
     offset: number,
   ): number {
-    const size =
-      this.measured >= 0 ? this.measured : Buffer.byteLength(message, 'utf8')
-    this.measured = -1
-    if (size === 0) return 0
-
-    return StringEncoder.utf8Write.call(target, message, offset, size)
+    return StringEncoder.utf8Write.call(
+      target,
+      message,
+      offset,
+      message.length * 3,
+    )
   }
 }

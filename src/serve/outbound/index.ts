@@ -511,7 +511,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (this.failure !== null || this.blocked) return
 
     this.push()
-    if (!this.inside) this.keep()
+    if (!this.inside && this.lending > 0) this.keep()
   }
 
   /**
@@ -926,7 +926,8 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       settled += 1
     }
 
-    if (settled > 0) waiters.splice(0, settled)
+    if (settled === waiters.length) waiters.length = 0
+    else if (settled > 0) waiters.splice(0, settled)
   }
 
   /**
