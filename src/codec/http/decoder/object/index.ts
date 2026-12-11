@@ -429,6 +429,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
           if (parsed === 0) {
             this.deadline?.start(context)
+            this.markExhausted()
             return
           }
         }
@@ -440,6 +441,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
           this.stoppedDecoding() ||
           (input.readableBytes === before && this.state === state)
         ) {
+          if (!this.stoppedDecoding()) this.markExhausted()
           break
         }
       }
@@ -634,6 +636,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
       const absEnd = absStart + contentLength
       let colon = absStart
+      let hasUpper = false
       while (colon < absEnd) {
         const byte = bytes[colon] ?? 0
         if (byte === 0x3a) break
@@ -641,6 +644,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
           throw new DecoderError('Header is invalid')
         }
 
+        if (byte >= 0x41 && byte <= 0x5a) hasUpper = true
         colon += 1
       }
 
@@ -680,214 +684,354 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
             ? latin1Slice.call(bytes, valueStart, valueEnd)
             : utf8Slice.call(bytes, valueStart, valueEnd)
       const nameLength = colon - absStart
+      const firstByte = bytes[absStart] ?? 0
       let name: string
       let key: string
-      switch (nameLength) {
-        case 4:
-          if (
-            bytes[absStart] === 0x48 &&
-            bytes[absStart + 1] === 0x6f &&
-            bytes[absStart + 2] === 0x73 &&
-            bytes[absStart + 3] === 0x74
-          ) {
-            name = 'Host'
-            key = 'host'
-          } else {
+      if (hasUpper) {
+        switch (nameLength) {
+          case 4:
+            if (
+              firstByte === 0x48 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ost')
+            ) {
+              name = 'Host'
+              key = 'host'
+            } else if (
+              firstByte === 0x44 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ate')
+            ) {
+              name = 'Date'
+              key = 'date'
+            } else if (
+              firstByte === 0x56 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ary')
+            ) {
+              name = 'Vary'
+              key = 'vary'
+            } else if (
+              firstByte === 0x45 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'Tag')
+            ) {
+              name = 'ETag'
+              key = 'etag'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 6:
+            if (
+              firstByte === 0x41 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ccept')
+            ) {
+              name = 'Accept'
+              key = 'accept'
+            } else if (
+              firstByte === 0x43 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ookie')
+            ) {
+              name = 'Cookie'
+              key = 'cookie'
+            } else if (
+              firstByte === 0x4f &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'rigin')
+            ) {
+              name = 'Origin'
+              key = 'origin'
+            } else if (
+              firstByte === 0x53 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'erver')
+            ) {
+              name = 'Server'
+              key = 'server'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 10:
+            if (
+              firstByte === 0x43 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'onnection')
+            ) {
+              name = 'Connection'
+              key = 'connection'
+            } else if (
+              firstByte === 0x55 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ser-Agent')
+            ) {
+              name = 'User-Agent'
+              key = 'user-agent'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 12:
+            if (
+              firstByte === 0x43 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ontent-Type')
+            ) {
+              name = 'Content-Type'
+              key = 'content-type'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 13:
+            if (
+              firstByte === 0x41 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'uthorization',
+              )
+            ) {
+              name = 'Authorization'
+              key = 'authorization'
+            } else if (
+              firstByte === 0x43 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ache-Control',
+              )
+            ) {
+              name = 'Cache-Control'
+              key = 'cache-control'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 14:
+            if (
+              firstByte === 0x43 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ontent-Length',
+              )
+            ) {
+              name = 'Content-Length'
+              key = 'content-length'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 15:
+            if (
+              firstByte === 0x41 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ccept-Encoding',
+              )
+            ) {
+              name = 'Accept-Encoding'
+              key = 'accept-encoding'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 16:
+            if (
+              firstByte === 0x43 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ontent-Encoding',
+              )
+            ) {
+              name = 'Content-Encoding'
+              key = 'content-encoding'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          case 17:
+            if (
+              firstByte === 0x54 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ransfer-Encoding',
+              )
+            ) {
+              name = 'Transfer-Encoding'
+              key = 'transfer-encoding'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+              key = name.toLowerCase()
+            }
+
+            break
+          default:
             name = latin1Slice.call(bytes, absStart, colon)
             key = name.toLowerCase()
-          }
+        }
+      } else {
+        switch (nameLength) {
+          case 4:
+            if (
+              firstByte === 0x68 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ost')
+            ) {
+              name = 'host'
+            } else if (
+              firstByte === 0x64 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ate')
+            ) {
+              name = 'date'
+            } else if (
+              firstByte === 0x76 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ary')
+            ) {
+              name = 'vary'
+            } else if (
+              firstByte === 0x65 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'tag')
+            ) {
+              name = 'etag'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+            }
 
-          break
-        case 6:
-          if (
-            bytes[absStart] === 0x41 &&
-            bytes[absStart + 1] === 0x63 &&
-            bytes[absStart + 2] === 0x63 &&
-            bytes[absStart + 3] === 0x65 &&
-            bytes[absStart + 4] === 0x70 &&
-            bytes[absStart + 5] === 0x74
-          ) {
-            name = 'Accept'
-            key = 'accept'
-          } else if (
-            bytes[absStart] === 0x43 &&
-            bytes[absStart + 1] === 0x6f &&
-            bytes[absStart + 2] === 0x6f &&
-            bytes[absStart + 3] === 0x6b &&
-            bytes[absStart + 4] === 0x69 &&
-            bytes[absStart + 5] === 0x65
-          ) {
-            name = 'Cookie'
-            key = 'cookie'
-          } else if (
-            bytes[absStart] === 0x4f &&
-            bytes[absStart + 1] === 0x72 &&
-            bytes[absStart + 2] === 0x69 &&
-            bytes[absStart + 3] === 0x67 &&
-            bytes[absStart + 4] === 0x69 &&
-            bytes[absStart + 5] === 0x6e
-          ) {
-            name = 'Origin'
-            key = 'origin'
-          } else {
+            break
+          case 6:
+            if (
+              firstByte === 0x61 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ccept')
+            ) {
+              name = 'accept'
+            } else if (
+              firstByte === 0x63 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ookie')
+            ) {
+              name = 'cookie'
+            } else if (
+              firstByte === 0x6f &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'rigin')
+            ) {
+              name = 'origin'
+            } else if (
+              firstByte === 0x73 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'erver')
+            ) {
+              name = 'server'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+            }
+
+            break
+          case 10:
+            if (
+              firstByte === 0x63 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'onnection')
+            ) {
+              name = 'connection'
+            } else if (
+              firstByte === 0x75 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ser-agent')
+            ) {
+              name = 'user-agent'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+            }
+
+            break
+          case 12:
+            name =
+              firstByte === 0x63 &&
+              HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ontent-type')
+                ? 'content-type'
+                : latin1Slice.call(bytes, absStart, colon)
+            break
+          case 13:
+            if (
+              firstByte === 0x61 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'uthorization',
+              )
+            ) {
+              name = 'authorization'
+            } else if (
+              firstByte === 0x63 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ache-control',
+              )
+            ) {
+              name = 'cache-control'
+            } else {
+              name = latin1Slice.call(bytes, absStart, colon)
+            }
+
+            break
+          case 14:
+            name =
+              firstByte === 0x63 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ontent-length',
+              )
+                ? 'content-length'
+                : latin1Slice.call(bytes, absStart, colon)
+            break
+          case 15:
+            name =
+              firstByte === 0x61 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ccept-encoding',
+              )
+                ? 'accept-encoding'
+                : latin1Slice.call(bytes, absStart, colon)
+            break
+          case 16:
+            name =
+              firstByte === 0x63 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ontent-encoding',
+              )
+                ? 'content-encoding'
+                : latin1Slice.call(bytes, absStart, colon)
+            break
+          case 17:
+            name =
+              firstByte === 0x74 &&
+              HttpObjectDecoder.matchesAscii(
+                bytes,
+                absStart + 1,
+                'ransfer-encoding',
+              )
+                ? 'transfer-encoding'
+                : latin1Slice.call(bytes, absStart, colon)
+            break
+          default:
             name = latin1Slice.call(bytes, absStart, colon)
-            key = name.toLowerCase()
-          }
+        }
 
-          break
-        case 10:
-          if (
-            bytes[absStart] === 0x43 &&
-            bytes[absStart + 1] === 0x6f &&
-            bytes[absStart + 2] === 0x6e &&
-            bytes[absStart + 3] === 0x6e &&
-            bytes[absStart + 4] === 0x65 &&
-            bytes[absStart + 5] === 0x63 &&
-            bytes[absStart + 6] === 0x74 &&
-            bytes[absStart + 7] === 0x69 &&
-            bytes[absStart + 8] === 0x6f &&
-            bytes[absStart + 9] === 0x6e
-          ) {
-            name = 'Connection'
-            key = 'connection'
-          } else if (
-            bytes[absStart] === 0x55 &&
-            bytes[absStart + 1] === 0x73 &&
-            bytes[absStart + 2] === 0x65 &&
-            bytes[absStart + 3] === 0x72 &&
-            bytes[absStart + 4] === 0x2d &&
-            bytes[absStart + 5] === 0x41 &&
-            bytes[absStart + 6] === 0x67 &&
-            bytes[absStart + 7] === 0x65 &&
-            bytes[absStart + 8] === 0x6e &&
-            bytes[absStart + 9] === 0x74
-          ) {
-            name = 'User-Agent'
-            key = 'user-agent'
-          } else {
-            name = latin1Slice.call(bytes, absStart, colon)
-            key = name.toLowerCase()
-          }
-
-          break
-        case 12:
-          if (
-            bytes[absStart] === 0x43 &&
-            bytes[absStart + 1] === 0x6f &&
-            bytes[absStart + 2] === 0x6e &&
-            bytes[absStart + 3] === 0x74 &&
-            bytes[absStart + 4] === 0x65 &&
-            bytes[absStart + 5] === 0x6e &&
-            bytes[absStart + 6] === 0x74 &&
-            bytes[absStart + 7] === 0x2d &&
-            bytes[absStart + 8] === 0x54 &&
-            bytes[absStart + 9] === 0x79 &&
-            bytes[absStart + 10] === 0x70 &&
-            bytes[absStart + 11] === 0x65
-          ) {
-            name = 'Content-Type'
-            key = 'content-type'
-          } else {
-            name = latin1Slice.call(bytes, absStart, colon)
-            key = name.toLowerCase()
-          }
-
-          break
-        case 13:
-          if (
-            bytes[absStart] === 0x41 &&
-            bytes[absStart + 1] === 0x75 &&
-            bytes[absStart + 2] === 0x74 &&
-            bytes[absStart + 3] === 0x68 &&
-            bytes[absStart + 4] === 0x6f &&
-            bytes[absStart + 5] === 0x72 &&
-            bytes[absStart + 6] === 0x69 &&
-            bytes[absStart + 7] === 0x7a &&
-            bytes[absStart + 8] === 0x61 &&
-            bytes[absStart + 9] === 0x74 &&
-            bytes[absStart + 10] === 0x69 &&
-            bytes[absStart + 11] === 0x6f &&
-            bytes[absStart + 12] === 0x6e
-          ) {
-            name = 'Authorization'
-            key = 'authorization'
-          } else if (
-            bytes[absStart] === 0x43 &&
-            bytes[absStart + 1] === 0x61 &&
-            bytes[absStart + 2] === 0x63 &&
-            bytes[absStart + 3] === 0x68 &&
-            bytes[absStart + 4] === 0x65 &&
-            bytes[absStart + 5] === 0x2d &&
-            bytes[absStart + 6] === 0x43 &&
-            bytes[absStart + 7] === 0x6f &&
-            bytes[absStart + 8] === 0x6e &&
-            bytes[absStart + 9] === 0x74 &&
-            bytes[absStart + 10] === 0x72 &&
-            bytes[absStart + 11] === 0x6f &&
-            bytes[absStart + 12] === 0x6c
-          ) {
-            name = 'Cache-Control'
-            key = 'cache-control'
-          } else {
-            name = latin1Slice.call(bytes, absStart, colon)
-            key = name.toLowerCase()
-          }
-
-          break
-        case 14:
-          if (
-            bytes[absStart] === 0x43 &&
-            bytes[absStart + 1] === 0x6f &&
-            bytes[absStart + 2] === 0x6e &&
-            bytes[absStart + 3] === 0x74 &&
-            bytes[absStart + 4] === 0x65 &&
-            bytes[absStart + 5] === 0x6e &&
-            bytes[absStart + 6] === 0x74 &&
-            bytes[absStart + 7] === 0x2d &&
-            bytes[absStart + 8] === 0x4c &&
-            bytes[absStart + 9] === 0x65 &&
-            bytes[absStart + 10] === 0x6e &&
-            bytes[absStart + 11] === 0x67 &&
-            bytes[absStart + 12] === 0x74 &&
-            bytes[absStart + 13] === 0x68
-          ) {
-            name = 'Content-Length'
-            key = 'content-length'
-          } else {
-            name = latin1Slice.call(bytes, absStart, colon)
-            key = name.toLowerCase()
-          }
-
-          break
-        case 15:
-          if (
-            bytes[absStart] === 0x41 &&
-            bytes[absStart + 1] === 0x63 &&
-            bytes[absStart + 2] === 0x63 &&
-            bytes[absStart + 3] === 0x65 &&
-            bytes[absStart + 4] === 0x70 &&
-            bytes[absStart + 5] === 0x74 &&
-            bytes[absStart + 6] === 0x2d &&
-            bytes[absStart + 7] === 0x45 &&
-            bytes[absStart + 8] === 0x6e &&
-            bytes[absStart + 9] === 0x63 &&
-            bytes[absStart + 10] === 0x6f &&
-            bytes[absStart + 11] === 0x64 &&
-            bytes[absStart + 12] === 0x69 &&
-            bytes[absStart + 13] === 0x6e &&
-            bytes[absStart + 14] === 0x67
-          ) {
-            name = 'Accept-Encoding'
-            key = 'accept-encoding'
-          } else {
-            name = latin1Slice.call(bytes, absStart, colon)
-            key = name.toLowerCase()
-          }
-
-          break
-        default:
-          name = latin1Slice.call(bytes, absStart, colon)
-          key = name.toLowerCase()
+        key = name
       }
 
       headerCount += 1
@@ -925,6 +1069,24 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.state = 'headers'
     this.scanned = 0
     return 0
+  }
+
+  /**
+   * Checks whether raw bytes match an ASCII string starting at start
+   * @param bytes backing array
+   * @param start first byte to compare
+   * @param text expected ASCII characters
+   */
+  protected static matchesAscii(
+    bytes: Uint8Array,
+    start: number,
+    text: string,
+  ): boolean {
+    for (let index = 0; index < text.length; index++) {
+      if (bytes[start + index] !== text.charCodeAt(index)) return false
+    }
+
+    return true
   }
 
   /**
@@ -1395,8 +1557,22 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * @param lengths the header values joined by commas
    */
   private static readContentLength(lengths: string): number {
+    if (!lengths.includes(',')) {
+      const digits = HttpHeaders.trim(lengths)
+      if (!HttpObjectDecoder.isLength(digits, null)) {
+        throw new DecoderError('Content length is invalid')
+      }
+
+      const length = Number(digits)
+      if (!Number.isSafeInteger(length)) {
+        throw new DecoderError('Content length is invalid')
+      }
+
+      return length
+    }
+
     let first: string | null = null
-    for (const part of lengths.includes(',') ? lengths.split(',') : [lengths]) {
+    for (const part of lengths.split(',')) {
       const digits = HttpHeaders.trim(part)
       if (!HttpObjectDecoder.isLength(digits, first)) {
         throw new DecoderError('Content length is invalid')
@@ -1469,22 +1645,37 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     }
 
     const semi = line.indexOf(';')
-    const rawSize = semi === -1 ? line : line.slice(0, semi)
-    const first = rawSize.charCodeAt(0)
-    if (first === 0x20 || first === 0x09) {
+    let sizeEnd = semi === -1 ? line.length : semi
+    while (sizeEnd > 0) {
+      const tail = line.charCodeAt(sizeEnd - 1)
+      if (tail !== 0x20 && tail !== 0x09) break
+      sizeEnd -= 1
+    }
+
+    if (sizeEnd === 0 || sizeEnd > 13) {
       throw new DecoderError('Chunk size is invalid')
     }
 
-    const text = HttpHeaders.trim(rawSize)
-    if (!/^[0-9a-fA-F]{1,13}$/.test(text)) {
-      throw new DecoderError('Chunk size is invalid')
+    let size = 0
+    for (let index = 0; index < sizeEnd; index++) {
+      const code = line.charCodeAt(index)
+      let digit: number
+      if (code >= 0x30 && code <= 0x39) {
+        digit = code - 0x30
+      } else if (code >= 0x61 && code <= 0x66) {
+        digit = code - 0x57
+      } else if (code >= 0x41 && code <= 0x46) {
+        digit = code - 0x37
+      } else {
+        throw new DecoderError('Chunk size is invalid')
+      }
+
+      size = size * 16 + digit
     }
 
     if (semi !== -1 && !HttpObjectDecoder.isValidChunkExt(line, semi + 1)) {
       throw new DecoderError('Chunk size is invalid')
     }
-
-    const size = Number.parseInt(text, 16)
 
     if (size === 0) {
       this.begin(new HttpHeaders(), 'trailers')

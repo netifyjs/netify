@@ -57,24 +57,44 @@ export abstract class HttpMessage {
   public contentLength(): number | null {
     if (!this.headers.hasContentLength) return null
 
-    const values = this.headers.getAll('content-length')
-    if (values.length === 0) return null
+    const only = this.headers.getOnly('content-length')
+    if (only === null) return null
+    if (only !== undefined && !only.includes(',')) {
+      return HttpMessage.parseLength(only)
+    }
 
+    const values = this.headers.getAll('content-length')
     let agreed: number | null = null
     for (const raw of values) {
-      const parts = raw.includes(',') ? raw.split(',') : [raw]
-      for (const part of parts) {
-        const text = HttpHeaders.trim(part)
-        if (!HttpMessage.isDigits(text)) return null
+      if (!raw.includes(',')) {
+        const value = HttpMessage.parseLength(raw)
+        if (value === null) return null
+        if (agreed === null) agreed = value
+        else if (agreed !== value) return null
+        continue
+      }
 
-        const value = Number(text)
-        if (!Number.isSafeInteger(value)) return null
+      for (const part of raw.split(',')) {
+        const value = HttpMessage.parseLength(part)
+        if (value === null) return null
         if (agreed === null) agreed = value
         else if (agreed !== value) return null
       }
     }
 
     return agreed
+  }
+
+  /**
+   * Parses one trimmed Content-Length member into a safe integer, or null
+   * @param raw raw Content-Length member
+   */
+  private static parseLength(raw: string): number | null {
+    const text = HttpHeaders.trim(raw)
+    if (!HttpMessage.isDigits(text)) return null
+
+    const value = Number(text)
+    return Number.isSafeInteger(value) ? value : null
   }
 
   /**

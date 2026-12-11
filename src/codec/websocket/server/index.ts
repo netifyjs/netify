@@ -168,7 +168,9 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param request full request from the aggregator
    */
   private isUpgrade(request: FullHttpRequest): boolean {
-    const path = request.uri.split('?')[0]
+    const uri = request.uri
+    const query = uri.indexOf('?')
+    const path = query === -1 ? uri : uri.slice(0, query)
 
     return (
       path === this.path && request.headers.hasToken('upgrade', 'websocket')
@@ -181,16 +183,24 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param request upgrade that passed the checks
    */
   private handshake(context: HandlerContext, request: FullHttpRequest): void {
-    const versions = request.headers.getAll('sec-websocket-version')
-    const version = versions.length === 1 ? versions[0]?.trim() : undefined
+    const rawVersion = request.headers.getOnly('sec-websocket-version')
+    const version =
+      typeof rawVersion === 'string' ? rawVersion.trim() : undefined
     if (version !== WebSocketServerProtocolHandler.version) {
       this.reject(context, HttpResponseStatus.UPGRADE_REQUIRED)
       return
     }
 
-    const reason = this.refusal(request)
-    if (reason !== null) {
-      this.reject(context, HttpResponseStatus.BAD_REQUEST, reason)
+    const rawKey = request.headers.getOnly('sec-websocket-key')
+    const key =
+      typeof rawKey === 'string' ? new WebSocketKey(rawKey.trim()) : null
+    const reason = this.refusal(request, key)
+    if (reason !== null || key === null) {
+      this.reject(
+        context,
+        HttpResponseStatus.BAD_REQUEST,
+        reason ?? 'Key is invalid',
+      )
       return
     }
 
@@ -199,7 +209,6 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
       return
     }
 
-    const key = request.headers.get('sec-websocket-key')?.trim() ?? ''
     const subprotocol = this.select(request)
     const response = new FullHttpResponse(
       HttpResponseStatus.SWITCHING_PROTOCOLS,
@@ -207,7 +216,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
     response.headers
       .set('Upgrade', 'websocket')
       .set('Connection', 'Upgrade')
-      .set('Sec-WebSocket-Accept', new WebSocketKey(key).accept())
+      .set('Sec-WebSocket-Accept', key.accept())
     if (subprotocol !== null) {
       response.headers.set('Sec-WebSocket-Protocol', subprotocol)
     }
@@ -255,15 +264,17 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   /**
    * Has to be an HTTP/1.1 GET with Host, Connection upgrade and a proper key
    * @param request upgrade to check
+   * @param key parsed Sec-WebSocket-Key header, or null
    */
-  private refusal(request: FullHttpRequest): string | null {
-    const hosts = request.headers.getAll('host')
-    const keys = request.headers.getAll('sec-websocket-key')
-    const key = keys.length === 1 ? (keys[0]?.trim() ?? '') : ''
+  private refusal(
+    request: FullHttpRequest,
+    key: WebSocketKey | null,
+  ): string | null {
+    const host = request.headers.getOnly('host')
 
     if (request.method !== HttpMethod.GET) return 'Method is not allowed'
     if (!request.version.keepAliveDefault) return 'Version is unsupported'
-    if (hosts.length !== 1 || HttpHeaders.trim(hosts[0] ?? '') === '') {
+    if (typeof host !== 'string' || HttpHeaders.trim(host) === '') {
       return 'Host header is invalid'
     }
 
@@ -272,7 +283,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
       return 'Connection header is invalid'
     }
 
-    if (!new WebSocketKey(key).isValid) return 'Key is invalid'
+    if (key?.isValid !== true) return 'Key is invalid'
 
     return null
   }
@@ -284,10 +295,10 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
   private isOriginAllowed(request: FullHttpRequest): boolean {
     if (this.originMatcher === null) return true
 
-    const origins = request.headers.getAll('origin')
-    if (origins.length !== 1) return false
+    const raw = request.headers.getOnly('origin')
+    if (typeof raw !== 'string') return false
 
-    const origin = origins[0]?.trim() ?? ''
+    const origin = raw.trim()
     return origin !== '' && this.originMatcher(origin)
   }
 
@@ -296,6 +307,8 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
    * @param request upgrade asking for subprotocols
    */
   private select(request: FullHttpRequest): string | null {
+    if (this.subprotocols.length === 0) return null
+
     const requested = request.headers
       .getAll('sec-websocket-protocol')
       .flatMap((value: string): string[] => value.split(','))

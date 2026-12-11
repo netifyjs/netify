@@ -1,6 +1,7 @@
 import { ByteBuf, type Endian } from '../../buffer/index.ts'
 import type { Channel } from '../../channel/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
+import { StreamOutbound } from '../../channel/outbound/index.ts'
 import { MessageToByteEncoder } from '../encoder/index.ts'
 import { EncoderError } from '../error/index.ts'
 import type { LengthFieldLength } from '../length/index.ts'
@@ -40,22 +41,12 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
   /**
    * Bodies this big are cheaper to send as a second write than to copy
    */
-  public static readonly splitAt: number = 1024
+  public static readonly splitAt: number = StreamOutbound.stagingLimit
 
   /**
    * Width of the prefix in bytes
    */
   private readonly lengthFieldLength: LengthFieldLength
-
-  /**
-   * Added to the body length
-   */
-  private readonly lengthAdjustment: number
-
-  /**
-   * Whether the length counts the prefix too
-   */
-  private readonly includesField: boolean
 
   /**
    * Endianness used for the prefix
@@ -71,6 +62,11 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
    * Biggest length the field can hold
    */
   private readonly maxLength: number
+
+  /**
+   * Largest body copied alongside its prefix in one staging write
+   */
+  private readonly splitThreshold: number
 
   /**
    * Sets up a prepender for this field layout
@@ -89,15 +85,14 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
     }
 
     this.lengthFieldLength = options.lengthFieldLength
-    this.lengthAdjustment = adjustment
-    this.includesField = options.lengthIncludesLengthFieldLength ?? false
     this.endian = options.endian ?? 'big'
-    this.extra =
-      this.lengthAdjustment + (this.includesField ? this.lengthFieldLength : 0)
+    const includesField = options.lengthIncludesLengthFieldLength ?? false
+    this.extra = adjustment + (includesField ? this.lengthFieldLength : 0)
     this.maxLength = Math.min(
       2 ** (this.lengthFieldLength * 8) - 1,
       Number.MAX_SAFE_INTEGER,
     )
+    this.splitThreshold = LengthFieldPrepender.splitAt - this.lengthFieldLength
   }
 
   /**
@@ -134,7 +129,7 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
     const size =
       message instanceof ByteBuf ? message.readableBytes : message.length
     const length = size + this.extra
-    if (size >= LengthFieldPrepender.splitAt) return -1
+    if (size > this.splitThreshold) return -1
     if (length < 0 || length > this.maxLength) return -1
 
     return this.lengthFieldLength + size
@@ -156,17 +151,7 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
       message instanceof ByteBuf ? message.readableBytes : message.length
     const length = size + this.extra
 
-    if (field === 4 && this.endian === 'big') {
-      target[offset] = length >>> 24
-      target[offset + 1] = (length >>> 16) & 0xff
-      target[offset + 2] = (length >>> 8) & 0xff
-      target[offset + 3] = length & 0xff
-    } else if (field === 2 && this.endian === 'big') {
-      target[offset] = length >>> 8
-      target[offset + 1] = length & 0xff
-    } else {
-      LengthFieldPrepender.putLength(target, offset, field, length, this.endian)
-    }
+    this.writeField(target, offset, length)
 
     if (message instanceof ByteBuf) {
       ByteBuf.copyBytes(
@@ -194,13 +179,29 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
   ): void {
     const size =
       message instanceof ByteBuf ? message.readableBytes : message.length
-    if (size < LengthFieldPrepender.splitAt) {
+    if (size <= this.splitThreshold) {
       context.write(this.encode(context, message))
       return
     }
 
-    const header = ByteBuf.allocate(this.lengthFieldLength)
-    this.writeLength(header, this.lengthOf(size))
+    const length = size + this.extra
+    if (length < 0) throw new EncoderError('Length is negative')
+    if (length > this.maxLength) throw new EncoderError('Length is too large')
+
+    const field = this.lengthFieldLength
+    if (context.writesToSocket) {
+      const channel = context.channel
+      const offset = channel.reserve(field)
+      if (offset >= 0) {
+        this.writeField(channel.stagingBuffer, offset, length)
+        channel.commit()
+        context.write(message)
+        return
+      }
+    }
+
+    const header = ByteBuf.allocate(field)
+    this.writeLength(header, length)
     context.write(header)
     context.write(message)
   }
@@ -268,6 +269,31 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
   }
 
   /**
+   * Writes the configured length prefix straight into a byte array
+   * @param target where to write
+   * @param offset where it starts
+   * @param length adjusted length value
+   */
+  private writeField(target: Uint8Array, offset: number, length: number): void {
+    const field = this.lengthFieldLength
+    if (field === 4 && this.endian === 'big') {
+      target[offset] = length >>> 24
+      target[offset + 1] = (length >>> 16) & 0xff
+      target[offset + 2] = (length >>> 8) & 0xff
+      target[offset + 3] = length & 0xff
+      return
+    }
+
+    if (field === 2 && this.endian === 'big') {
+      target[offset] = length >>> 8
+      target[offset + 1] = length & 0xff
+      return
+    }
+
+    LengthFieldPrepender.putLength(target, offset, field, length, this.endian)
+  }
+
+  /**
    * Writes a length of any field size and byte order
    * @param target where to write
    * @param offset where it starts
@@ -295,11 +321,7 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
    * @param size bytes in the body
    */
   private lengthOf(size: number): number {
-    return (
-      size +
-      this.lengthAdjustment +
-      (this.includesField ? this.lengthFieldLength : 0)
-    )
+    return size + this.extra
   }
 
   /**
@@ -308,11 +330,8 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
    * @param length value after adjustments
    */
   private writeLength(out: ByteBuf, length: number): void {
-    const limit = 2 ** (this.lengthFieldLength * 8) - 1
     if (length < 0) throw new EncoderError('Length is negative')
-    if (length > Math.min(limit, Number.MAX_SAFE_INTEGER)) {
-      throw new EncoderError('Length is too large')
-    }
+    if (length > this.maxLength) throw new EncoderError('Length is too large')
 
     switch (this.lengthFieldLength) {
       case 1:

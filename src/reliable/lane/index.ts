@@ -132,27 +132,27 @@ class OutgoingMessage implements Outgoing {
   /**
    * Which lane it's on
    */
-  public readonly lane: number
+  public lane: number
 
   /**
    * Its id on that lane
    */
-  public readonly id: number
+  public id: number
 
   /**
    * Fragment position
    */
-  public readonly index: number
+  public index: number
 
   /**
    * Fragments in the whole message
    */
-  public readonly count: number
+  public count: number
 
   /**
    * The bytes
    */
-  public readonly payload: Uint8Array
+  public payload: Uint8Array
 
   /**
    * When it last went out, minus infinity before the first send
@@ -245,6 +245,16 @@ export class Lane {
   private static readonly trimAfter: number = 1024
 
   /**
+   * Empty payload placeholder for recycled outgoing entries
+   */
+  private static readonly empty: Uint8Array = new Uint8Array(0)
+
+  /**
+   * Maximum pooled outgoing entries kept per lane
+   */
+  private static readonly poolLimit: number = 1024
+
+  /**
    * Delivery guarantee
    */
   public readonly delivery: Delivery
@@ -318,6 +328,16 @@ export class Lane {
    * Ordered lanes, held run from nextDeliver
    */
   private ready: number
+
+  /**
+   * Ordered lanes, entries currently stored in held
+   */
+  private heldCount: number
+
+  /**
+   * Recycled outgoing message slots waiting for reuse
+   */
+  private readonly pool: OutgoingMessage[]
 
   /**
    * Unordered lanes, arrivals from floor on in a ring by id
@@ -408,6 +428,8 @@ export class Lane {
       options.delivery === 'reliable-ordered' ? Lane.ringSize(size) : 0,
     ).fill(undefined)
     this.ready = 0
+    this.heldCount = 0
+    this.pool = []
     this.seen = new Uint8Array(
       options.delivery === 'reliable-unordered' ? Lane.ringSize(size) : 0,
     )
@@ -579,12 +601,59 @@ export class Lane {
   }
 
   /**
+   * Returns a finished outgoing entry to the lane pool
+   * @param message outgoing entry no longer referenced anywhere
+   */
+  public recycle(message: Outgoing): void {
+    if (
+      !(message instanceof OutgoingMessage) ||
+      this.pool.length >= Lane.poolLimit
+    ) {
+      return
+    }
+
+    message.payload = Lane.empty
+    this.pool.push(message)
+  }
+
+  /**
+   * Takes a pooled outgoing slot or builds a fresh one
+   * @param lane this lane's number
+   * @param id its id on that lane
+   * @param index fragment position
+   * @param count fragments in the whole message
+   * @param payload the bytes
+   */
+  private acquire(
+    lane: number,
+    id: number,
+    index: number,
+    count: number,
+    payload: Uint8Array,
+  ): OutgoingMessage {
+    const pooled = this.pool.pop()
+    if (pooled !== undefined) {
+      pooled.lane = lane
+      pooled.id = id
+      pooled.index = index
+      pooled.count = count
+      pooled.payload = payload
+      pooled.lastSent = Number.NEGATIVE_INFINITY
+      pooled.sends = 0
+      pooled.acked = false
+      return pooled
+    }
+
+    return new OutgoingMessage(lane, id, index, count, payload)
+  }
+
+  /**
    * Queues a single unfragmented message
    * @param lane this lane's number
    * @param payload the message bytes
    */
   public enqueueOne(lane: number, payload: Uint8Array): void {
-    this.pushQueue(new OutgoingMessage(lane, this.nextId, 0, 1, payload))
+    this.pushQueue(this.acquire(lane, this.nextId, 0, 1, payload))
     this.nextId = (this.nextId + 1) & 0xffff
     this.queuedBytes += payload.length + Lane.messageOverhead
   }
@@ -600,7 +669,7 @@ export class Lane {
     for (let index = 0; index < count; index++) {
       const payload = pieces[index] ?? new Uint8Array(0)
       this.pushQueue(
-        new OutgoingMessage(
+        this.acquire(
           lane,
           this.nextId,
           count === 1 ? 0 : index,
@@ -876,14 +945,17 @@ export class Lane {
     if (ahead === 0 && count === 1 && index === 0) {
       deliver(payload)
       this.nextDeliver = (this.nextDeliver + 1) & 0xffff
-    } else {
-      if (this.heldBytes + payload.length > this.maxHeldBytes) return false
-
-      const slot = id & (this.held.length - 1)
-      this.held[slot] = { index, count, payload: payload.slice() }
-      this.heldBytes += payload.length
-      if (ahead !== this.ready) return true
+      if (this.heldCount > 0) this.release(deliver)
+      return true
     }
+
+    if (this.heldBytes + payload.length > this.maxHeldBytes) return false
+
+    const slot = id & (this.held.length - 1)
+    this.held[slot] = { index, count, payload: payload.slice() }
+    this.heldBytes += payload.length
+    this.heldCount += 1
+    if (ahead !== this.ready) return true
 
     this.release(deliver)
     return true
@@ -910,6 +982,7 @@ export class Lane {
       if (head === undefined) break
       if (head.index !== 0) {
         held[first & mask] = undefined
+        this.heldCount -= 1
         this.heldBytes -= head.payload.length
         this.nextDeliver = (first + 1) & 0xffff
         ready -= 1
@@ -919,6 +992,7 @@ export class Lane {
       if (head.count > ready) break
       if (head.count === 1) {
         held[first & mask] = undefined
+        this.heldCount -= 1
         this.heldBytes -= head.payload.length
         this.nextDeliver = (first + 1) & 0xffff
         ready -= 1
@@ -942,6 +1016,7 @@ export class Lane {
 
       if (!valid) {
         held[first & mask] = undefined
+        this.heldCount -= 1
         this.heldBytes -= head.payload.length
         this.nextDeliver = (first + 1) & 0xffff
         ready -= 1
@@ -952,6 +1027,7 @@ export class Lane {
         held[(first + offset) & mask] = undefined
       }
 
+      this.heldCount -= head.count
       this.heldBytes -= total
       this.nextDeliver = (first + head.count) & 0xffff
       ready -= head.count

@@ -58,6 +58,16 @@ const counterSize = 8
 const replayWindow = 2048
 
 /**
+ * Masks a counter into the replay bitset
+ */
+const replayMask = replayWindow - 1
+
+/**
+ * Number of 32-bit words in the replay bitset
+ */
+const replayWords = replayWindow >>> 5
+
+/**
  * AES-256-GCM for data packets, the header stays readable but is authenticated
  * @class
  */
@@ -66,6 +76,11 @@ export class PacketCipher {
    * Bytes each sealed packet grows by
    */
   public static readonly overhead = counterSize + tagSize
+
+  /**
+   * Shared empty payload for zero-body packets
+   */
+  private static readonly empty: Uint8Array = new Uint8Array(0)
 
   /**
    * Reusable SPKI DER buffer for importing 32 byte X25519 public keys
@@ -117,6 +132,16 @@ export class PacketCipher {
   private readonly nonce: Buffer
 
   /**
+   * Reused associated data buffer for packet headers
+   */
+  private readonly aad: Buffer
+
+  /**
+   * Reused authentication tag buffer
+   */
+  private readonly tag: Buffer
+
+  /**
    * Replayed packets refused
    */
   private refusals: number
@@ -127,9 +152,9 @@ export class PacketCipher {
   private newest: number
 
   /**
-   * Counters opened behind the newest
+   * Bitset of counters opened behind the newest
    */
-  private readonly opened: Uint8Array
+  private readonly opened: Uint32Array
 
   /**
    * Usually built by PacketCipher.derive
@@ -140,9 +165,11 @@ export class PacketCipher {
     this.receiveKey = createSecretKey(keys.receive)
     this.counter = 0
     this.nonce = Buffer.alloc(12)
+    this.aad = Buffer.alloc(dataHeaderSize)
+    this.tag = Buffer.alloc(tagSize)
     this.newest = -1
     this.refusals = 0
-    this.opened = new Uint8Array(replayWindow)
+    this.opened = new Uint32Array(replayWords)
   }
 
   /**
@@ -249,8 +276,9 @@ export class PacketCipher {
   /**
    * Encrypts everything after the header
    * @param packet a plain data packet
+   * @param length valid byte count in packet
    */
-  public seal(packet: Uint8Array): Uint8Array {
+  public seal(packet: Uint8Array, length: number = packet.length): Uint8Array {
     const counter = this.counter
     if (counter >= Number.MAX_SAFE_INTEGER) {
       throw new Error('Packet counter is exhausted')
@@ -258,19 +286,49 @@ export class PacketCipher {
 
     this.counter += 1
     const nonce = this.nonce
-    nonce.writeUInt32BE(Math.floor(counter / 0x1_0000_0000), 4)
-    nonce.writeUInt32BE(counter >>> 0, 8)
+    const high = Math.floor(counter / 0x1_0000_0000)
+    const low = counter >>> 0
+    const b0 = (high >>> 24) & 0xff
+    const b1 = (high >>> 16) & 0xff
+    const b2 = (high >>> 8) & 0xff
+    const b3 = high & 0xff
+    const b4 = (low >>> 24) & 0xff
+    const b5 = (low >>> 16) & 0xff
+    const b6 = (low >>> 8) & 0xff
+    const b7 = low & 0xff
+    nonce[4] = b0
+    nonce[5] = b1
+    nonce[6] = b2
+    nonce[7] = b3
+    nonce[8] = b4
+    nonce[9] = b5
+    nonce[10] = b6
+    nonce[11] = b7
 
-    const header = packet.subarray(0, dataHeaderSize)
+    const aad = this.aad
+    for (let index = 0; index < dataHeaderSize; index++) {
+      aad[index] = packet[index] ?? 0
+    }
+
     const cipher = createCipheriv('aes-256-gcm', this.sendKey, nonce)
-    cipher.setAAD(header)
-    const body = cipher.update(packet.subarray(dataHeaderSize))
+    cipher.setAAD(aad)
+    const body =
+      length > dataHeaderSize
+        ? cipher.update(packet.subarray(dataHeaderSize, length))
+        : null
     cipher.final()
 
-    const sealed = new Uint8Array(packet.length + PacketCipher.overhead)
-    sealed.set(header, 0)
-    sealed.set(nonce.subarray(4), dataHeaderSize)
-    sealed.set(body, dataHeaderSize + counterSize)
+    const sealed = new Uint8Array(length + PacketCipher.overhead)
+    sealed.set(aad, 0)
+    sealed[dataHeaderSize] = b0
+    sealed[dataHeaderSize + 1] = b1
+    sealed[dataHeaderSize + 2] = b2
+    sealed[dataHeaderSize + 3] = b3
+    sealed[dataHeaderSize + 4] = b4
+    sealed[dataHeaderSize + 5] = b5
+    sealed[dataHeaderSize + 6] = b6
+    sealed[dataHeaderSize + 7] = b7
+    if (body !== null) sealed.set(body, dataHeaderSize + counterSize)
     sealed.set(cipher.getAuthTag(), sealed.length - tagSize)
     return sealed
   }
@@ -282,28 +340,57 @@ export class PacketCipher {
   public open(packet: Uint8Array): Uint8Array | null {
     if (packet.length < dataHeaderSize + PacketCipher.overhead) return null
 
-    const nonce = this.nonce
-    nonce.set(packet.subarray(dataHeaderSize, dataHeaderSize + counterSize), 4)
-    const high = nonce.readUInt32BE(4)
+    const b0 = packet[dataHeaderSize] ?? 0
+    const b1 = packet[dataHeaderSize + 1] ?? 0
+    const b2 = packet[dataHeaderSize + 2] ?? 0
+    const b3 = packet[dataHeaderSize + 3] ?? 0
+    const high = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0
     if (high >= 0x20_0000) {
       this.refusals += 1
       return null
     }
 
-    const counter = high * 0x1_0000_0000 + nonce.readUInt32BE(8)
+    const b4 = packet[dataHeaderSize + 4] ?? 0
+    const b5 = packet[dataHeaderSize + 5] ?? 0
+    const b6 = packet[dataHeaderSize + 6] ?? 0
+    const b7 = packet[dataHeaderSize + 7] ?? 0
+    const low = ((b4 << 24) | (b5 << 16) | (b6 << 8) | b7) >>> 0
+    const counter = high * 0x1_0000_0000 + low
     if (!this.canAdmit(counter)) {
       this.refusals += 1
       return null
     }
 
-    const header = packet.subarray(0, dataHeaderSize)
-    const decipher = createDecipheriv('aes-256-gcm', this.receiveKey, nonce)
-    decipher.setAAD(header)
-    decipher.setAuthTag(packet.subarray(packet.length - tagSize))
+    const nonce = this.nonce
+    nonce[4] = b0
+    nonce[5] = b1
+    nonce[6] = b2
+    nonce[7] = b3
+    nonce[8] = b4
+    nonce[9] = b5
+    nonce[10] = b6
+    nonce[11] = b7
 
-    const body = decipher.update(
-      packet.subarray(dataHeaderSize + counterSize, packet.length - tagSize),
-    )
+    const aad = this.aad
+    for (let index = 0; index < dataHeaderSize; index++) {
+      aad[index] = packet[index] ?? 0
+    }
+
+    const tagOffset = packet.length - tagSize
+    const tag = this.tag
+    for (let index = 0; index < tagSize; index++) {
+      tag[index] = packet[tagOffset + index] ?? 0
+    }
+
+    const decipher = createDecipheriv('aes-256-gcm', this.receiveKey, nonce)
+    decipher.setAAD(aad)
+    decipher.setAuthTag(tag)
+
+    const bodyStart = dataHeaderSize + counterSize
+    const body =
+      tagOffset > bodyStart
+        ? decipher.update(packet.subarray(bodyStart, tagOffset))
+        : PacketCipher.empty
     try {
       decipher.final()
     } catch {
@@ -321,11 +408,10 @@ export class PacketCipher {
   private canAdmit(counter: number): boolean {
     const newest = this.newest
     if (counter > newest) return true
+    if (newest - counter >= replayWindow) return false
 
-    return (
-      newest - counter < replayWindow &&
-      this.opened[counter & (replayWindow - 1)] !== 1
-    )
+    const slot = counter & replayMask
+    return ((this.opened[slot >>> 5] ?? 0) & (1 << (slot & 31))) === 0
   }
 
   /**
@@ -335,11 +421,18 @@ export class PacketCipher {
   private admit(counter: number): boolean {
     const opened = this.opened
     const newest = this.newest
-    const slot = counter & (replayWindow - 1)
+    const slot = counter & replayMask
+    const word = slot >>> 5
+    const bit = 1 << (slot & 31)
     if (counter <= newest) {
-      if (newest - counter >= replayWindow || opened[slot] === 1) return false
+      if (
+        newest - counter >= replayWindow ||
+        ((opened[word] ?? 0) & bit) !== 0
+      ) {
+        return false
+      }
 
-      opened[slot] = 1
+      opened[word] = (opened[word] ?? 0) | bit
       return true
     }
 
@@ -347,11 +440,14 @@ export class PacketCipher {
       opened.fill(0)
     } else {
       for (let skipped = newest + 1; skipped < counter; skipped++) {
-        opened[skipped & (replayWindow - 1)] = 0
+        const skippedSlot = skipped & replayMask
+        const skippedWord = skippedSlot >>> 5
+        opened[skippedWord] =
+          (opened[skippedWord] ?? 0) & ~(1 << (skippedSlot & 31))
       }
     }
 
-    opened[slot] = 1
+    opened[word] = (opened[word] ?? 0) | bit
     this.newest = counter
     return true
   }

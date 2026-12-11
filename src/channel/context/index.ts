@@ -8,7 +8,9 @@ import type {
 import { DuplexHandlerAdapter } from '../handler/duplex/index.ts'
 import { InboundHandlerAdapter } from '../handler/inbound/index.ts'
 import { OutboundHandlerAdapter } from '../handler/outbound/index.ts'
+import { HeadHandler } from '../pipeline/head/index.ts'
 import type { Pipeline } from '../pipeline/index.ts'
+import { TailHandler } from '../pipeline/tail/index.ts'
 import type { Channel } from '../index.ts'
 
 /**
@@ -56,6 +58,20 @@ export class HandlerContext {
   )
 
   /**
+   * Fixed event mask for HeadHandler
+   */
+  private static readonly headMask: number =
+    HandlerContext.bits.write |
+    HandlerContext.bits.flush |
+    HandlerContext.bits.close
+
+  /**
+   * Fixed event mask for TailHandler
+   */
+  private static readonly tailMask: number =
+    HandlerContext.bits.channelRead | HandlerContext.bits.exceptionCaught
+
+  /**
    * Name it was added under
    */
   public readonly name: string
@@ -86,9 +102,9 @@ export class HandlerContext {
   private readonly mask: number
 
   /**
-   * Hands a rejected promise from the handler to exceptionCaught
+   * Cached callback handing a rejected promise from the handler to exceptionCaught, or null
    */
-  private readonly rejected: (error: unknown) => void
+  private onRejected: ((error: unknown) => void) | null
 
   /**
    * Pipeline version the cached targets belong to
@@ -141,9 +157,7 @@ export class HandlerContext {
     this.next = null
     this.target = handler
     this.mask = HandlerContext.maskOf(handler)
-    this.rejected = (error: unknown): void => {
-      this.fail(error)
-    }
+    this.onRejected = null
     this.cachedAt = -1
     this.reader = null
     this.completer = null
@@ -215,7 +229,7 @@ export class HandlerContext {
   public fireChannelReadComplete(): void {
     if (this.cachedAt !== this.pipeline.version) this.refresh()
 
-    this.completer?.invoke('channelReadComplete', undefined)
+    this.completer?.completeRead()
   }
 
   /**
@@ -324,6 +338,9 @@ export class HandlerContext {
    * @param handler the handler
    */
   private static maskOf(handler: DuplexHandler): number {
+    if (handler.constructor === HeadHandler) return HandlerContext.headMask
+    if (handler.constructor === TailHandler) return HandlerContext.tailMask
+
     const prototype: unknown = Object.getPrototypeOf(handler)
     const shared =
       typeof prototype === 'object' &&
@@ -429,6 +446,33 @@ export class HandlerContext {
     if (outcome !== undefined && outcome instanceof Promise) {
       outcome.then(undefined, this.rejected)
     }
+  }
+
+  /**
+   * Runs the handler's channelReadComplete
+   */
+  private completeRead(): void {
+    let outcome: Outcome
+    try {
+      outcome = this.target.channelReadComplete?.(this)
+    } catch (error) {
+      this.fail(error)
+      return
+    }
+
+    if (outcome !== undefined && outcome instanceof Promise) {
+      outcome.then(undefined, this.rejected)
+    }
+  }
+
+  /**
+   * Lazily allocates the rejection handler for async callbacks
+   */
+  private get rejected(): (error: unknown) => void {
+    this.onRejected ??= (error: unknown): void => {
+      this.fail(error)
+    }
+    return this.onRejected
   }
 
   /**

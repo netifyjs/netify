@@ -15,8 +15,9 @@ export type TopicSubscriber = {
   /**
    * Queues a published message behind whatever is waiting
    * @param message what was published
+   * @param bytes exact byte length of the message
    */
-  post(message: Uint8Array | string): void
+  post(message: Uint8Array | string, bytes?: number): void
 
   /**
    * Moves its topics off Bun for now
@@ -62,9 +63,9 @@ export class WebSocketTopics {
   private readonly parked: Map<string, Set<TopicSubscriber>>
 
   /**
-   * Runs before each publish so earlier flushed writes go first
+   * Runs before each publish for a topic
    */
-  private readonly settle: () => void
+  private readonly settle: (topic: string) => void
 
   /**
    * Topics Bun pushed back on since the last check
@@ -93,10 +94,14 @@ export class WebSocketTopics {
 
   /**
    * @param limit bytes Bun may hold for a socket before its topics are parked
-   * @param settle sends writes already flushed
+   * @param settle sends writes already flushed for a topic
    * @param ceiling bytes Bun queues per socket before it drops messages
    */
-  public constructor(limit: number, settle: () => void, ceiling = limit) {
+  public constructor(
+    limit: number,
+    settle: (topic: string) => void,
+    ceiling = limit,
+  ) {
     this.limit = limit
     this.ceiling = ceiling
     this.settle = settle
@@ -199,18 +204,34 @@ export class WebSocketTopics {
     except: TopicSubscriber | null,
     owner: TopicPublisher | null = null,
   ): number {
-    this.settle()
+    this.settle(topic)
 
-    const parked = this.parked.get(topic)
-    if (parked !== undefined && parked.size > 0) {
-      const message = typeof content === 'string' ? content : content.slice()
-      for (const subscriber of parked) {
-        if (subscriber !== except) subscriber.post(message)
+    let parked: Set<TopicSubscriber> | undefined
+    if (this.parked.size > 0) {
+      parked = this.parked.get(topic)
+      if (
+        parked !== undefined &&
+        parked.size > 0 &&
+        !(parked.size === 1 && except !== null && parked.has(except))
+      ) {
+        const message = typeof content === 'string' ? content : content.slice()
+        const bytes =
+          typeof message === 'string'
+            ? Buffer.byteLength(message, 'utf8')
+            : message.length
+        for (const subscriber of parked) {
+          if (subscriber !== except) subscriber.post(message, bytes)
+        }
       }
     }
 
     let result = publisher.publish(topic, content)
-    if (result <= 0) this.defer(topic, content)
+    if (
+      result < 0 ||
+      (result === 0 && this.shouldDefer(topic, content, except, parked))
+    ) {
+      this.defer(topic, content)
+    }
 
     if (owner !== null && this.servers.size > 1) {
       for (const server of this.servers) {
@@ -238,9 +259,52 @@ export class WebSocketTopics {
     content: Uint8Array | string,
   ): number {
     const result = publisher.publish(topic, content)
-    if (result <= 0) this.defer(topic, content)
+    if (
+      result < 0 ||
+      (result === 0 &&
+        this.shouldDefer(
+          topic,
+          content,
+          null,
+          this.parked.size > 0 ? this.parked.get(topic) : undefined,
+        ))
+    ) {
+      this.defer(topic, content)
+    }
 
     return result
+  }
+
+  /**
+   * Whether a zero publish result still has an unparked subscriber to check
+   * @param topic the topic
+   * @param content what was published
+   * @param except the publisher's own subscriber, or null
+   * @param parked parked subscribers for the topic, or undefined
+   */
+  private shouldDefer(
+    topic: string,
+    content: Uint8Array | string,
+    except: TopicSubscriber | null,
+    parked: Set<TopicSubscriber> | undefined,
+  ): boolean {
+    if (content.length === 0) return false
+
+    const members = this.members.get(topic)
+    if (members === undefined || members.size === 0) return false
+
+    const unparked = members.size - (parked?.size ?? 0)
+    if (unparked <= 0) return false
+    if (
+      unparked === 1 &&
+      except !== null &&
+      members.has(except) &&
+      !(parked?.has(except) ?? false)
+    ) {
+      return false
+    }
+
+    return true
   }
 
   /**

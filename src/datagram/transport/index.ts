@@ -169,25 +169,27 @@ export class DatagramTransport implements Transport {
 
   /**
    * Sends queued packets with one system call and says how many went, or -1 once closed
-   * @param packets payloads, read from start onwards
-   * @param recipients targets lined up with packets
-   * @param start first one to send
+   * @param packets ring buffer of payloads
+   * @param recipients ring buffer of targets lined up with packets
+   * @param head ring index of the first packet to send
+   * @param mask bitmask for wrapping ring indices
    * @param count how many to send
    */
   public sendBatch(
     packets: readonly Uint8Array[],
     recipients: readonly (PacketAddress | null)[],
-    start: number,
+    head: number,
+    mask: number,
     count: number,
   ): number {
     const handle = this.handle
     if (handle.socket.closed) return -1
     if (count === 1) {
-      const bytes = packets[start]
+      const bytes = packets[head]
       if (bytes === undefined) return 0
 
       try {
-        return this.sendOne(bytes, recipients[start] ?? null) ? 1 : 0
+        return this.sendOne(bytes, recipients[head] ?? null) ? 1 : 0
       } catch (cause) {
         this.lose(1)
         this.channel?.failed(new Error('Packet was not sent', { cause }))
@@ -199,12 +201,12 @@ export class DatagramTransport implements Transport {
     try {
       sent =
         handle.kind === 'connected'
-          ? handle.socket.sendMany(this.framesOf(packets, start, count))
+          ? handle.socket.sendMany(this.framesOf(packets, head, mask, count))
           : handle.socket.sendMany(
-              this.batchOf(packets, recipients, start, count),
+              this.batchOf(packets, recipients, head, mask, count),
             )
     } catch {
-      return this.sendEach(packets, recipients, start, count)
+      return this.sendEach(packets, recipients, head, mask, count)
     } finally {
       this.frames.length = 0
       this.batch.length = 0
@@ -212,7 +214,16 @@ export class DatagramTransport implements Transport {
 
     if (sent >= count) return sent
 
-    return sent + this.sendEach(packets, recipients, start + sent, count - sent)
+    return (
+      sent +
+      this.sendEach(
+        packets,
+        recipients,
+        (head + sent) & mask,
+        mask,
+        count - sent,
+      )
+    )
   }
 
   /**
@@ -293,21 +304,31 @@ export class DatagramTransport implements Transport {
 
   /**
    * Payloads for a connected socket's sendMany
-   * @param packets payloads
-   * @param start first one
+   * @param packets ring buffer of payloads
+   * @param head first ring index
+   * @param mask bitmask for wrapping ring indices
    * @param count how many
    */
   private framesOf(
     packets: readonly Uint8Array[],
-    start: number,
+    head: number,
+    mask: number,
     count: number,
   ): readonly Uint8Array[] {
-    if (start === 0 && count === packets.length) return packets
+    if (head === 0 && count === packets.length) return packets
 
     const frames = this.frames
-    for (let index = start; index < start + count; index++) {
-      const bytes = packets[index]
-      if (bytes !== undefined) frames.push(bytes)
+    frames.length = count
+    let slot = head
+    for (let index = 0; index < count; index++) {
+      const bytes = packets[slot]
+      if (bytes === undefined) {
+        frames.length = index
+        break
+      }
+
+      frames[index] = bytes
+      slot = (slot + 1) & mask
     }
 
     return frames
@@ -315,26 +336,35 @@ export class DatagramTransport implements Transport {
 
   /**
    * Payload, port and host triples for a bound socket's sendMany
-   * @param packets payloads
-   * @param recipients targets lined up with packets
-   * @param start first one
+   * @param packets ring buffer of payloads
+   * @param recipients ring buffer of targets lined up with packets
+   * @param head first ring index
+   * @param mask bitmask for wrapping ring indices
    * @param count how many
    */
   private batchOf(
     packets: readonly Uint8Array[],
     recipients: readonly (PacketAddress | null)[],
-    start: number,
+    head: number,
+    mask: number,
     count: number,
   ): (Uint8Array | number | string)[] {
     const batch = this.batch
-    for (let index = start; index < start + count; index++) {
-      const bytes = packets[index]
-      const recipient = recipients[index] ?? null
+    batch.length = count * 3
+    let slot = head
+    let cursor = 0
+    for (let index = 0; index < count; index++) {
+      const bytes = packets[slot]
+      const recipient = recipients[slot] ?? null
       if (bytes === undefined || recipient === null) {
         throw new Error('Recipient is missing')
       }
 
-      batch.push(bytes, recipient.port, recipient.hostname)
+      batch[cursor] = bytes
+      batch[cursor + 1] = recipient.port
+      batch[cursor + 2] = recipient.hostname
+      cursor += 3
+      slot = (slot + 1) & mask
     }
 
     return batch
@@ -342,31 +372,34 @@ export class DatagramTransport implements Transport {
 
   /**
    * Sends packets one by one and says how many are done with, stopping where Bun pushes back
-   * @param packets payloads
-   * @param recipients targets lined up with packets
-   * @param start first one
+   * @param packets ring buffer of payloads
+   * @param recipients ring buffer of targets lined up with packets
+   * @param head first ring index
+   * @param mask bitmask for wrapping ring indices
    * @param count how many
    */
   private sendEach(
     packets: readonly Uint8Array[],
     recipients: readonly (PacketAddress | null)[],
-    start: number,
+    head: number,
+    mask: number,
     count: number,
   ): number {
     let done = 0
+    let slot = head
     while (done < count) {
-      const index = start + done
-      const bytes = packets[index]
+      const bytes = packets[slot]
       if (bytes === undefined) break
 
       try {
-        if (!this.sendOne(bytes, recipients[index] ?? null)) return done
+        if (!this.sendOne(bytes, recipients[slot] ?? null)) return done
       } catch (cause) {
         this.lose(1)
         this.channel?.failed(new Error('Packet was not sent', { cause }))
       }
 
       done += 1
+      slot = (slot + 1) & mask
     }
 
     return done

@@ -495,6 +495,26 @@ export class ReliablePeer {
   private unacked: number
 
   /**
+   * Whether an ack has been processed from the remote peer
+   */
+  private hasAck: boolean
+
+  /**
+   * Newest ack sequence seen from the remote peer
+   */
+  private lastAck: number
+
+  /**
+   * Combined ack bitmask seen at lastAck
+   */
+  private lastAckBits: number
+
+  /**
+   * Lost reliable messages queued for immediate resend
+   */
+  private readonly urgent: Outgoing[]
+
+  /**
    * Reliable messages allowed in flight right now
    */
   private congestionWindow: number
@@ -816,6 +836,10 @@ export class ReliablePeer {
     this.hasRemote = false
     this.ackPending = false
     this.unacked = 0
+    this.hasAck = false
+    this.lastAck = 0
+    this.lastAckBits = 0
+    this.urgent = []
     this.congestionWindow = options.congestion
       ? Math.min(options.window, 64)
       : options.window
@@ -1125,7 +1149,11 @@ export class ReliablePeer {
    * Whether it owes two acks, has a resend due or has messages it could send now
    */
   public get hasWork(): boolean {
-    if (this.unacked >= 2 || this.nextResendAt <= this.lastReceivedAt) {
+    if (
+      this.unacked >= 2 ||
+      this.urgent.length > 0 ||
+      this.nextResendAt <= this.lastReceivedAt
+    ) {
       return true
     }
 
@@ -1143,7 +1171,14 @@ export class ReliablePeer {
    * When a tick next has something to do for it, 0 if that's now
    */
   public get quietUntil(): number {
-    if (this.ackPending || this.failed || this.closing) return 0
+    if (
+      this.ackPending ||
+      this.failed ||
+      this.closing ||
+      this.urgent.length > 0
+    ) {
+      return 0
+    }
 
     for (const lane of this.lanes) if (lane.waiting > 0) return 0
 
@@ -1155,7 +1190,10 @@ export class ReliablePeer {
    * @param now current time in ms
    */
   public isDue(now: number): boolean {
-    if (this.ackPending || now >= this.nextResendAt) return true
+    if (this.ackPending || this.urgent.length > 0 || now >= this.nextResendAt) {
+      return true
+    }
+
     if (now - this.lastSentAt >= this.options.keepalive) return true
 
     for (const lane of this.lanes) if (lane.waiting > 0) return true
@@ -1264,16 +1302,57 @@ export class ReliablePeer {
    * @param now current time in ms
    */
   private acknowledgePackets(ack: number, bits: number, now: number): void {
-    this.acknowledgePacket(ack, now)
+    let remaining: number
+    let missing: number
 
-    let remaining = bits
+    if (!this.hasAck) {
+      this.acknowledgePacket(ack, now)
+      remaining = bits
+      missing = (bits | 0) === -1 ? 0 : ~bits & ~3
+      this.hasAck = true
+      this.lastAck = ack
+      this.lastAckBits = bits >>> 0
+    } else if (ack === this.lastAck) {
+      const prior = this.lastAckBits
+      remaining = bits & ~prior
+      missing = 0
+      this.lastAckBits = (prior | bits) >>> 0
+    } else if (isNewer(ack, this.lastAck)) {
+      this.acknowledgePacket(ack, now)
+      const shift = (ack - this.lastAck) & 0xffff
+      if (shift <= 32) {
+        const priorAcked =
+          shift === 32
+            ? 0x80000000
+            : (this.lastAckBits << shift) | (1 << (shift - 1))
+        remaining = bits & ~priorAcked
+        if ((bits | 0) === -1) {
+          missing = 0
+        } else {
+          const priorLost = shift === 32 ? 0 : (~this.lastAckBits & ~3) << shift
+          missing = ~bits & ~3 & ~(priorAcked | priorLost)
+        }
+
+        this.lastAck = ack
+        this.lastAckBits = (bits | priorAcked) >>> 0
+      } else {
+        remaining = bits
+        missing = (bits | 0) === -1 ? 0 : ~bits & ~3
+        this.lastAck = ack
+        this.lastAckBits = bits >>> 0
+      }
+    } else {
+      this.acknowledgePacket(ack, now)
+      remaining = bits
+      missing = (bits | 0) === -1 ? 0 : ~bits & ~3
+    }
+
     while (remaining !== 0) {
       const lowest = remaining & -remaining
       this.acknowledgePacket((ack - 32 + Math.clz32(lowest)) & 0xffff, now)
       remaining ^= lowest
     }
 
-    let missing = ~bits & ~3
     while (missing !== 0) {
       const lowest = missing & -missing
       this.lose((ack - 32 + Math.clz32(lowest)) & 0xffff, now)
@@ -1331,7 +1410,7 @@ export class ReliablePeer {
   }
 
   /**
-   * Fast resend after three newer acks
+   * Marks unacked messages from a dropped packet for immediate resend
    * @param sequence the packet's sequence
    * @param now current time in ms
    */
@@ -1341,10 +1420,19 @@ export class ReliablePeer {
     if (this.lostBytes[slot] !== 0) return
 
     const messages = this.sentMessages[slot]
+    if (messages === null || messages === undefined) {
+      this.sentSequences[slot] = -1
+      return
+    }
+
     let lost = 0
-    for (const message of messages ?? []) {
+    for (const message of messages) {
       if (message.acked) continue
-      message.lastSent = Number.NEGATIVE_INFINITY
+      if (Number.isFinite(message.lastSent)) {
+        message.lastSent = Number.NEGATIVE_INFINITY
+        this.urgent.push(message)
+      }
+
       lost += message.payload.length + messageHeaderSize
     }
 
@@ -1355,7 +1443,6 @@ export class ReliablePeer {
     }
 
     this.lostBytes[slot] = lost
-    this.nextResendAt = 0
     this.cut(now)
     this.blame(this.sentRounds[slot] ?? 0, lost)
   }
@@ -1685,13 +1772,21 @@ export class ReliablePeer {
     this.sample(rtt)
     const messages = this.sentMessages[slot]
     if (messages === null || messages === undefined) return
+    const previousWait = this.backoff > 0 ? this.wait() : 0
     this.sentMessages[slot] = null
     this.backoff = 0
+    if (previousWait > 0 && Number.isFinite(this.nextResendAt)) {
+      this.nextResendAt -= previousWait - this.timeout
+    }
 
     let landed = 0
     for (const message of messages) {
-      if (this.lanes[message.lane]?.acknowledge(message) === true) {
+      const lane = this.lanes[message.lane]
+      if (lane?.acknowledge(message) === true) {
         landed += message.payload.length + messageHeaderSize
+        if (message.sends === 1 && Number.isFinite(message.lastSent)) {
+          lane.recycle(message)
+        }
       }
     }
 
@@ -1739,10 +1834,14 @@ export class ReliablePeer {
     this.roundRtt += rtt
     this.roundSamples += 1
 
+    const previous = this.timeout
     this.timeout = Math.min(
       maxTimeout,
       Math.max(30, this.smoothed + 4 * this.variation),
     )
+    if (this.timeout < previous && Number.isFinite(this.nextResendAt)) {
+      this.nextResendAt -= previous - this.timeout
+    }
   }
 
   /**
@@ -1855,6 +1954,7 @@ export class ReliablePeer {
       this.rest()
     }
 
+    if (this.urgent.length > 0) this.resendUrgent(now, out)
     if (now >= this.nextResendAt) this.resend(now, out)
     for (const lane of this.sendOrder) this.fresh(lane, now, out)
     this.seal(now, out)
@@ -1866,6 +1966,59 @@ export class ReliablePeer {
     }
 
     if (this.strays.length > 0) this.vouch(now, out)
+  }
+
+  /**
+   * Resends reliable messages queued by packet loss
+   * @param now current time in ms
+   * @param out gets each finished packet
+   */
+  private resendUrgent(now: number, out: Uint8Array[]): void {
+    const urgent = this.urgent
+    const limited = this.options.maxSendRate !== 0
+    let sent = false
+
+    for (let index = 0; index < urgent.length; index++) {
+      const message = urgent[index]
+      if (
+        message === undefined ||
+        message.acked ||
+        Number.isFinite(message.lastSent)
+      ) {
+        continue
+      }
+
+      if (limited && this.tokens <= 0) {
+        let write = 0
+        for (let remain = index; remain < urgent.length; remain++) {
+          const pending = urgent[remain]
+          if (
+            pending !== undefined &&
+            !pending.acked &&
+            !Number.isFinite(pending.lastSent)
+          ) {
+            urgent[write] = pending
+            write += 1
+          }
+        }
+
+        urgent.length = write
+        if (sent) {
+          this.nextResendAt = Math.min(this.nextResendAt, now + this.wait())
+        }
+
+        return
+      }
+
+      this.append(message, true, now, out)
+      this.stats.resends += 1
+      sent = true
+    }
+
+    urgent.length = 0
+    if (sent) {
+      this.nextResendAt = Math.min(this.nextResendAt, now + this.wait())
+    }
   }
 
   /**
@@ -1897,6 +2050,8 @@ export class ReliablePeer {
     let expired = false
 
     for (const lane of this.sendOrder) {
+      if (lane.flights === 0) continue
+
       const end = lane.flightEnd
       for (let id = lane.flightStart; id !== end; id = (id + 1) & 0xffff) {
         const message = lane.flying(id)
@@ -1980,6 +2135,7 @@ export class ReliablePeer {
 
       lane.dequeue()
       this.append(message, lane.reliable, now, out)
+      if (!lane.reliable) lane.recycle(message)
       taken += 1
     }
 
@@ -2071,7 +2227,7 @@ export class ReliablePeer {
     const packet =
       cipher === null
         ? scratch.slice(0, this.cursor)
-        : cipher.seal(scratch.subarray(0, this.cursor))
+        : cipher.seal(scratch, this.cursor)
     out.push(packet)
     this.stats.bytesSent += packet.length
 

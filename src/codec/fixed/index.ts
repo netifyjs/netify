@@ -45,6 +45,15 @@ export class FixedLengthFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     while (input.isReadable(this.frameLength)) {
       out.push(this.takeFrame(input, this.frameLength))
     }
+
+    this.markExhausted()
+  }
+
+  /**
+   * Fixed byte size of every frame
+   */
+  protected override nextFrameLength(): number {
+    return this.frameLength
   }
 
   /**

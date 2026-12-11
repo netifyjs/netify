@@ -30,6 +30,30 @@ import type { Discovery, ShardMember, ShardPeer } from '../member/index.ts'
 import { ShardStoppedError } from './error/index.ts'
 
 /**
+ * Native UTF-8 slice method on Bun's Buffer prototype
+ */
+const utf8Slice = (
+  Buffer.prototype as unknown as {
+    readonly utf8Slice: (this: Uint8Array, start: number, end: number) => string
+  }
+).utf8Slice
+
+/**
+ * Cached UTF-8 topic bytes and decoded name
+ */
+type HeardTopic = {
+  /**
+   * Raw UTF-8 bytes of the topic
+   */
+  readonly bytes: Uint8Array
+
+  /**
+   * Decoded topic name
+   */
+  readonly name: string
+}
+
+/**
  * Called with a message from another shard
  */
 export type ShardListener = (data: unknown, from: number) => void
@@ -348,6 +372,16 @@ type Peer = {
    * Relayed records waiting to go out together, or null
    */
   relayed: ByteBuf | null
+
+  /**
+   * Recently sent relay buffer waiting for pending bytes to clear, or null
+   */
+  spareRelayed: ByteBuf | null
+
+  /**
+   * Target capacity for the next relay buffer
+   */
+  relayCapacity: number
 
   /**
    * Finished frames waiting for the connection
@@ -1012,11 +1046,6 @@ export class ShardLink {
   private static readonly encoder: TextEncoder = new TextEncoder()
 
   /**
-   * Turns topic bytes back into text
-   */
-  private static readonly decoder: TextDecoder = new TextDecoder()
-
-  /**
    * Bytes kept free for the envelope around a handed off player
    */
   private static readonly envelopeSize: number = 512
@@ -1134,7 +1163,12 @@ export class ShardLink {
   /**
    * Connections with messages waiting to go out
    */
-  private readonly dirty: Set<Peer>
+  private dirty: Set<Peer>
+
+  /**
+   * Spare set swapped with dirty during flushes
+   */
+  private flushing: Set<Peer>
 
   /**
    * Earliest next dial for each shard that failed lately
@@ -1155,6 +1189,11 @@ export class ShardLink {
    * Who hears raw bytes, by topic
    */
   private readonly routes: Map<string, BytesRoute>
+
+  /**
+   * Flat snapshot of raw bytes routes for indexed lookup
+   */
+  private routeList: BytesRoute[]
 
   /**
    * Record heads of the topics raw bytes were sent on
@@ -1185,6 +1224,11 @@ export class ShardLink {
    * The last topic that came in
    */
   private heardTopic: string
+
+  /**
+   * Bounded hash-to-string cache of recently received relay topics
+   */
+  private readonly heardCache: Map<number, HeardTopic>
 
   /**
    * Fails requests that waited too long, or null
@@ -1293,16 +1337,19 @@ export class ShardLink {
     this.departures = new Map<string, Departure>()
     this.connections = new Map<number, Peer>()
     this.dirty = new Set<Peer>()
+    this.flushing = new Set<Peer>()
     this.retries = new Map<number, Retry>()
     this.watchers = new Set<ShardWatcher>()
     this.maxBacklog = options.maxBacklog ?? 16 * 1024 * 1024
     this.routes = new Map<string, BytesRoute>()
+    this.routeList = []
     this.heads = new Map<string, Uint8Array>()
     this.relayer = null
     this.relayTopic = ''
     this.relayHead = new Uint8Array(0)
     this.heardBytes = new Uint8Array(0)
     this.heardTopic = ''
+    this.heardCache = new Map<number, HeardTopic>()
     this.sweeper = null
     this.server = null
     this.socket = null
@@ -1332,9 +1379,13 @@ export class ShardLink {
     this.idle = null
     this.closed = false
     this.flusher = (): void => {
-      const peers = [...this.dirty]
-      this.dirty.clear()
+      const peers = this.dirty
+      if (peers.size === 0) return
+
+      this.dirty = this.flushing
+      this.flushing = peers
       for (const peer of peers) this.transmit(peer)
+      peers.clear()
     }
 
     this.responders.set(
@@ -1645,6 +1696,7 @@ export class ShardLink {
       name: ShardLink.encoder.encode(topic),
       listener,
     })
+    this.routeList = [...this.routes.values()]
     return this
   }
 
@@ -1653,7 +1705,10 @@ export class ShardLink {
    * @param topic the topic
    */
   public offBytes(topic: string): this {
-    this.routes.delete(topic)
+    if (this.routes.delete(topic)) {
+      this.routeList = [...this.routes.values()]
+    }
+
     return this
   }
 
@@ -1782,7 +1837,7 @@ export class ShardLink {
   public sendBytes(shard: number, topic: string, bytes: Uint8Array): boolean {
     this.check(shard)
 
-    const head = this.pipeHead(topic, bytes.length)
+    const head = this.headFor(topic, bytes.length)
     const size = head.length + bytes.length
     if (size + 2 > this.maxMessageSize) {
       throw new RangeError('Message is too large')
@@ -1968,10 +2023,13 @@ export class ShardLink {
    * @param value what came out of the frame
    */
   private static isBatch(value: unknown): value is ShardMessage[] {
-    return (
-      Array.isArray(value) &&
-      value.every((item: unknown): boolean => ShardLink.isMessage(item))
-    )
+    if (!Array.isArray(value)) return false
+
+    for (const item of value) {
+      if (!ShardLink.isMessage(item)) return false
+    }
+
+    return true
   }
 
   /**
@@ -2035,6 +2093,7 @@ export class ShardLink {
     this.sweeper = null
     this.relayer = null
     this.routes.clear()
+    this.routeList = []
     this.watchers.clear()
 
     const peers = [...this.connections.values()]
@@ -2377,19 +2436,28 @@ export class ShardLink {
    * @param size payload bytes
    */
   private headFor(topic: string, size: number): Uint8Array {
-    if (topic !== this.relayTopic || this.relayHead.length === 0) {
-      const name = ShardLink.encoder.encode(topic)
-      if (name.length > 0xffff) throw new RangeError('Topic is too long')
+    let head: Uint8Array | undefined
+    if (topic === this.relayTopic && this.relayHead.length > 0) {
+      head = this.relayHead
+    } else {
+      head = this.heads.get(topic)
+      if (head === undefined) {
+        const name = ShardLink.encoder.encode(topic)
+        if (name.length > 0xffff) throw new RangeError('Topic is too long')
 
-      const fresh = new Uint8Array(name.length + 6)
-      fresh[0] = name.length >>> 8
-      fresh[1] = name.length & 0xff
-      fresh.set(name, 2)
+        head = new Uint8Array(name.length + 6)
+        head[0] = name.length >>> 8
+        head[1] = name.length & 0xff
+        head.set(name, 2)
+        if (this.heads.size >= ShardLink.headLimit) this.heads.clear()
+
+        this.heads.set(topic, head)
+      }
+
       this.relayTopic = topic
-      this.relayHead = fresh
+      this.relayHead = head
     }
 
-    const head = this.relayHead
     const at = head.length - 4
     head[at] = size >>> 24
     head[at + 1] = (size >>> 16) & 0xff
@@ -2399,31 +2467,23 @@ export class ShardLink {
   }
 
   /**
-   * The head of a raw bytes record, kept per topic
-   * @param topic the topic
-   * @param size payload bytes
+   * Whether a slice of bytes matches a cached byte array
+   * @param expected cached bytes
+   * @param body source buffer
+   * @param start offset in body
+   * @param size bytes to compare
    */
-  private pipeHead(topic: string, size: number): Uint8Array {
-    let head = this.heads.get(topic)
-    if (head === undefined) {
-      const name = ShardLink.encoder.encode(topic)
-      if (name.length > 0xffff) throw new RangeError('Topic is too long')
-
-      head = new Uint8Array(name.length + 6)
-      head[0] = name.length >>> 8
-      head[1] = name.length & 0xff
-      head.set(name, 2)
-      if (this.heads.size >= ShardLink.headLimit) this.heads.clear()
-
-      this.heads.set(topic, head)
+  private static matches(
+    expected: Uint8Array,
+    body: Uint8Array,
+    start: number,
+    size: number,
+  ): boolean {
+    for (let index = 0; index < size; index++) {
+      if (expected[index] !== body[start + index]) return false
     }
 
-    const at = head.length - 4
-    head[at] = size >>> 24
-    head[at + 1] = (size >>> 16) & 0xff
-    head[at + 2] = (size >>> 8) & 0xff
-    head[at + 3] = size & 0xff
-    return head
+    return true
   }
 
   /**
@@ -2437,14 +2497,11 @@ export class ShardLink {
     start: number,
     size: number,
   ): BytesRoute | null {
-    for (const route of this.routes.values()) {
+    for (const route of this.routeList) {
       const name = route.name
-      let same = name.length === size
-      for (let index = 0; same && index < size; index++) {
-        same = name[index] === body[start + index]
+      if (name.length === size && ShardLink.matches(name, body, start, size)) {
+        return route
       }
-
-      if (same) return route
     }
 
     return null
@@ -2464,18 +2521,40 @@ export class ShardLink {
     size: number,
   ): void {
     this.frameMessages(peer)
-    if ((peer.relayed?.readableBytes ?? 0) + size > ShardLink.relayLimit) {
+    if ((peer.relayed?.readableBytes ?? 0) + size > ShardLink.relayLimit + 1) {
       this.frameRelay(peer)
     }
 
-    const relayed =
-      peer.relayed ??
-      ByteBuf.allocate(
-        Math.max(ShardLink.relayStart, size + 2),
-        Math.max(ByteBuf.defaultMaxCapacity, size + 2),
-      )
-    peer.relayed = relayed
-    if (relayed.readableBytes === 0) relayed.writeUint16(this.id)
+    let relayed = peer.relayed
+    if (relayed === null) {
+      const spare = peer.spareRelayed
+      if (spare !== null) {
+        peer.spareRelayed = null
+        if (
+          peer.channel !== null &&
+          peer.channel.pendingBytes === 0 &&
+          spare.capacity >= size + 3
+        ) {
+          spare.clear()
+          relayed = spare
+        }
+      }
+
+      if (relayed === null) {
+        const capacity = Math.max(peer.relayCapacity, size + 3)
+        relayed = ByteBuf.allocate(
+          capacity,
+          Math.max(ByteBuf.defaultMaxCapacity, size + 3),
+        )
+      }
+
+      peer.relayed = relayed
+    }
+
+    if (relayed.readableBytes === 0) {
+      relayed.writeUint8(ShardLink.relayKind)
+      relayed.writeUint16(this.id)
+    }
 
     relayed.writeBytes(head).writeBytes(bytes)
     this.mark(peer)
@@ -2574,22 +2653,39 @@ export class ShardLink {
   }
 
   /**
-   * Turns a connection's relayed records into a frame
+   * Turns a connection's relayed records into a frame, returning an uncopied buffer eligible for reuse
    * @param peer the connection
    */
-  private frameRelay(peer: Peer): void {
+  private frameRelay(peer: Peer): ByteBuf | null {
     const relayed = peer.relayed
-    if (relayed === null || relayed.readableBytes === 0) return
+    if (relayed === null || relayed.readableBytes === 0) return null
 
-    const copied = this.emit(peer, ShardLink.relayKind, relayed.toUint8Array())
-    if (copied) relayed.clear()
-    else peer.relayed = null
+    const used = relayed.readableBytes
+    if (used > peer.relayCapacity) {
+      peer.relayCapacity = Math.min(ShardLink.relayLimit + 1, used)
+    } else if (used * 4 < peer.relayCapacity) {
+      peer.relayCapacity = Math.max(
+        ShardLink.relayStart,
+        peer.relayCapacity >>> 1,
+      )
+    }
+
+    const copied = this.emit(peer, -1, relayed.toUint8Array())
+    if (copied) {
+      relayed.clear()
+      return null
+    }
+
+    peer.relayed = null
+    return peer.channel !== null && relayed.capacity <= ShardLink.relayLimit + 1
+      ? relayed
+      : null
   }
 
   /**
    * Writes a frame or parks it, true if the body can be reused
    * @param peer the connection
-   * @param kind messages or relayed records
+   * @param kind messages, relayed records or -1 if already in body
    * @param body what the frame carries
    */
   private emit(peer: Peer, kind: number, body: Uint8Array): boolean {
@@ -2599,7 +2695,7 @@ export class ShardLink {
     }
 
     peer.parked.push({ kind, body })
-    peer.parkedBytes += body.length
+    peer.parkedBytes += kind < 0 ? body.length - 1 : body.length
     return false
   }
 
@@ -2607,7 +2703,7 @@ export class ShardLink {
    * Queues one frame on a channel, returning true if the caller may reuse body
    * @param channel where it goes
    * @param cipher seals the frame, or null
-   * @param kind messages or relayed records
+   * @param kind messages, relayed records or -1 if already in body
    * @param body what the frame carries
    */
   private static write(
@@ -2618,17 +2714,50 @@ export class ShardLink {
   ): boolean {
     if (cipher !== null) {
       const lead =
-        kind === ShardLink.relayKind
-          ? ShardLink.relayLead
-          : ShardLink.messageLead
-      const frame = cipher.seal(body, lead, 4)
-      const size = frame.length - 4
-      frame[0] = size >>> 24
-      frame[1] = (size >>> 16) & 0xff
-      frame[2] = (size >>> 8) & 0xff
-      frame[3] = size & 0xff
-      channel.send(frame)
+        kind < 0
+          ? null
+          : kind === ShardLink.relayKind
+            ? ShardLink.relayLead
+            : ShardLink.messageLead
+      cipher.sealTo(channel, body, lead)
       return true
+    }
+
+    if (kind < 0) {
+      const size = body.length
+      if (size <= ShardLink.stagedBelow) {
+        const offset = channel.reserve(size + 4)
+        if (offset >= 0) {
+          const target = channel.stagingBuffer
+          target[offset] = size >>> 24
+          target[offset + 1] = (size >>> 16) & 0xff
+          target[offset + 2] = (size >>> 8) & 0xff
+          target[offset + 3] = size & 0xff
+          ByteBuf.copyBytes(body, 0, target, offset + 4, size)
+          channel.commit()
+          return true
+        }
+      }
+
+      const headOffset = channel.reserve(4)
+      if (headOffset >= 0) {
+        const target = channel.stagingBuffer
+        target[headOffset] = size >>> 24
+        target[headOffset + 1] = (size >>> 16) & 0xff
+        target[headOffset + 2] = (size >>> 8) & 0xff
+        target[headOffset + 3] = size & 0xff
+        channel.commit()
+      } else {
+        const head = new Uint8Array(4)
+        head[0] = size >>> 24
+        head[1] = (size >>> 16) & 0xff
+        head[2] = (size >>> 8) & 0xff
+        head[3] = size & 0xff
+        channel.queueOutbound(head)
+      }
+
+      channel.send(body)
+      return false
     }
 
     const size = body.length + 1
@@ -2696,7 +2825,7 @@ export class ShardLink {
 
       this.tally.received += 1
       const route =
-        this.routes.size === 0 ? null : this.routeAt(body, at + 2, named)
+        this.routeList.length === 0 ? null : this.routeAt(body, at + 2, named)
       const payload = body.slice(start, start + size)
       try {
         if (route !== null) route.listener(payload, from)
@@ -2717,16 +2846,33 @@ export class ShardLink {
    */
   private topicAt(body: Uint8Array, start: number, size: number): string {
     const known = this.heardBytes
-    let same = known.length === size
-    for (let index = 0; same && index < size; index++) {
-      same = known[index] === body[start + index]
+    if (known.length === size && ShardLink.matches(known, body, start, size)) {
+      return this.heardTopic
     }
 
-    if (same) return this.heardTopic
+    let hash = 0x811c9dc5
+    for (let index = 0; index < size; index++) {
+      hash = Math.imul(hash ^ (body[start + index] ?? 0), 0x01000193)
+    }
 
-    this.heardBytes = body.slice(start, start + size)
-    this.heardTopic = ShardLink.decoder.decode(this.heardBytes)
-    return this.heardTopic
+    const cached = this.heardCache.get(hash)
+    if (
+      cached?.bytes.length === size &&
+      ShardLink.matches(cached.bytes, body, start, size)
+    ) {
+      this.heardBytes = cached.bytes
+      this.heardTopic = cached.name
+      return cached.name
+    }
+
+    const name = utf8Slice.call(body, start, start + size)
+    const copy = body.slice(start, start + size)
+    if (this.heardCache.size >= ShardLink.headLimit) this.heardCache.clear()
+
+    this.heardCache.set(hash, { bytes: copy, name })
+    this.heardBytes = copy
+    this.heardTopic = name
+    return name
   }
 
   /**
@@ -2747,8 +2893,16 @@ export class ShardLink {
     }
 
     this.frameMessages(peer)
-    this.frameRelay(peer)
+    const sent = this.frameRelay(peer)
     channel.flush()
+    if (sent !== null && peer.relayed === null) {
+      if (channel.pendingBytes === 0) {
+        sent.clear()
+        peer.relayed = sent
+      } else {
+        peer.spareRelayed = sent
+      }
+    }
   }
 
   /**
@@ -2770,6 +2924,8 @@ export class ShardLink {
       dialling: null,
       queue: [],
       relayed: null,
+      spareRelayed: null,
+      relayCapacity: ShardLink.relayStart,
       parked: [],
       parkedBytes: 0,
       cipher: null,
@@ -2910,7 +3066,9 @@ export class ShardLink {
     peer.parked = []
     peer.parkedBytes = 0
     peer.relayed = null
+    peer.spareRelayed = null
     this.dirty.delete(peer)
+    this.flushing.delete(peer)
 
     for (const [id, waiting] of this.waiting) {
       if (waiting.shard === shard) this.settle(id, null, reason)

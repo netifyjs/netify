@@ -94,12 +94,14 @@ export class ChannelGroup implements Iterable<Channel> {
     message: unknown,
     matcher: ChannelMatcher | null = null,
   ): void {
-    for (const channel of this.channels) {
+    if (this.channels.size === 0) return
+
+    const list = this.snapshot()
+    const isBuf = message instanceof ByteBuf
+    for (const channel of list) {
       if (matcher !== null && !matcher(channel)) continue
 
-      channel.writeAndFlush(
-        message instanceof ByteBuf ? message.duplicate() : message,
-      )
+      channel.writeAndFlush(isBuf ? message.duplicate() : message)
     }
   }
 
@@ -117,7 +119,7 @@ export class ChannelGroup implements Iterable<Channel> {
     const list = this.snapshot()
     if (matcher === null) {
       const shared = ChannelGroup.bytesOf(bytes)
-      for (const channel of list) channel.send(shared)
+      for (const channel of list) channel.sendShared(shared)
       return list.length
     }
 
@@ -127,7 +129,7 @@ export class ChannelGroup implements Iterable<Channel> {
       if (!matcher(channel)) continue
 
       shared ??= ChannelGroup.bytesOf(bytes)
-      channel.send(shared)
+      channel.sendShared(shared)
       count += 1
     }
 
@@ -152,7 +154,7 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (channel === excluded) continue
 
-      channel.send(shared)
+      channel.sendShared(shared)
       count += 1
     }
 
@@ -177,7 +179,7 @@ export class ChannelGroup implements Iterable<Channel> {
       if (!channel.isActive || !predicate(channel)) continue
 
       shared ??= ChannelGroup.bytesOf(bytes)
-      channel.send(shared)
+      channel.sendShared(shared)
       count += 1
     }
 

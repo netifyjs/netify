@@ -152,12 +152,36 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   }
 
   /**
-   * Sends every flush that's due right now
+   * Sends due flushes for subscribers of a topic, or all due flushes
+   * @param topic target topic to scope flushes to
    */
-  public static readonly settle = (): void => {
-    WebSocketOutbound.active?.send()
-    for (const outbound of WebSocketOutbound.due) outbound.send()
+  public static readonly settle = (topic?: string): void => {
+    const active = WebSocketOutbound.active
+    if (
+      active !== null &&
+      (topic === undefined || active.subscribed.has(topic))
+    ) {
+      active.send()
+    }
+
+    if (WebSocketOutbound.due.size === 0) return
+
+    for (const outbound of WebSocketOutbound.due) {
+      if (topic === undefined || outbound.subscribed.has(topic)) {
+        outbound.send()
+      }
+    }
   }
+
+  /**
+   * Last string measured across outbounds for shared text broadcasts
+   */
+  private static lastText = ''
+
+  /**
+   * UTF-8 byte length of lastText
+   */
+  private static lastTextBytes = 0
 
   /**
    * The native socket
@@ -396,18 +420,25 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * @param message a frame, a ByteBuf, bytes or a string
    */
   public write(message: unknown): void {
-    if (message instanceof ByteBuf) {
-      this.addBuffer(message)
+    if (typeof message === 'string') {
+      let bytes: number
+      if (message === WebSocketOutbound.lastText) {
+        bytes = WebSocketOutbound.lastTextBytes
+      } else if (message === this.notedText) {
+        bytes = this.notedTextBytes
+      } else {
+        bytes = Buffer.byteLength(message, 'utf8')
+        WebSocketOutbound.lastText = message
+        WebSocketOutbound.lastTextBytes = bytes
+      }
+
+      this.add(message, bytes, false)
     } else if (message instanceof Uint8Array) {
       this.add(message, message.length, false)
+    } else if (message instanceof ByteBuf) {
+      this.addBuffer(message)
     } else if (message instanceof BinaryWebSocketFrame) {
       this.addBuffer(message.content)
-    } else if (typeof message === 'string') {
-      const bytes =
-        message === this.notedText
-          ? this.notedTextBytes
-          : Buffer.byteLength(message, 'utf8')
-      this.add(message, bytes, false)
     } else if (message instanceof TextWebSocketFrame) {
       const text = message.text()
       const known = message.textByteLength
@@ -576,13 +607,15 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   /**
    * Queues a published message and sends it with the next flush
    * @param message what was published, never changed afterwards
+   * @param bytes precomputed byte length of the message
    */
-  public post(message: Uint8Array | string): void {
-    const bytes =
-      typeof message === 'string'
+  public post(message: Uint8Array | string, bytes?: number): void {
+    const length =
+      bytes ??
+      (typeof message === 'string'
         ? Buffer.byteLength(message, 'utf8')
-        : message.length
-    this.add(message, bytes, false)
+        : message.length)
+    this.add(message, length, false)
     this.flush()
   }
 
@@ -711,7 +744,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     sizes.push(bytes)
     if (lent) this.lending += 1
     this.size += weight
-    this.refresh()
+    if (this.writable && this.size > this.limits.highWaterMark) this.refresh()
   }
 
   /**

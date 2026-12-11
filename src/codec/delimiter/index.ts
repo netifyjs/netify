@@ -89,6 +89,11 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
   private searched: number
 
   /**
+   * Single reusable pooled frame wrapper for direct delivery, or null
+   */
+  private spare: ByteBuf | null
+
+  /**
    * Sets up a decoder for the given delimiters
    * @param options delimiters and length cap
    */
@@ -124,6 +129,7 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     this.matched = first ?? Uint8Array.of(0)
     this.lead = 0
     this.searched = 0
+    this.spare = null
   }
 
   /**
@@ -131,6 +137,9 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
    * @param delimiters the ones to look for
    */
   private static longest(delimiters: readonly Uint8Array[]): number {
+    if (delimiters === DelimiterBasedFrameDecoder.lineDelimiter) return 2
+    if (delimiters === DelimiterBasedFrameDecoder.nulDelimiter) return 1
+
     let longest = 0
     for (const delimiter of delimiters) {
       if (delimiter.length > longest) longest = delimiter.length
@@ -171,13 +180,21 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     if (options.maxFrameLength <= 0) return 'Frame length is invalid'
     if (options.delimiters.length === 0) return 'Delimiter is missing'
     if (
-      options.delimiters.some((value: Uint8Array): boolean => !value.length)
+      options.delimiters !== DelimiterBasedFrameDecoder.lineDelimiter &&
+      options.delimiters !== DelimiterBasedFrameDecoder.nulDelimiter
     ) {
-      return 'Delimiter is empty'
-    }
+      if (
+        options.delimiters.some((value: Uint8Array): boolean => !value.length)
+      ) {
+        return 'Delimiter is empty'
+      }
 
-    if (DelimiterBasedFrameDecoder.overlapping(options.delimiters)) {
-      return 'Delimiters overlap'
+      if (
+        options.delimiters.length > 1 &&
+        DelimiterBasedFrameDecoder.overlapping(options.delimiters)
+      ) {
+        return 'Delimiters overlap'
+      }
     }
 
     if (
@@ -202,11 +219,21 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
   ): void {
     const singleByte = this.singleByte
     if (singleByte >= 0) {
+      if (this.isPooled && this.isOutermost) {
+        this.decodeByteDirect(context, input, singleByte)
+        return
+      }
+
       this.decodeByte(input, out, singleByte)
       return
     }
 
     if (this.lineMode) {
+      if (this.isPooled && this.isOutermost) {
+        this.decodeLinesDirect(context, input)
+        return
+      }
+
       this.decodeLines(input, out)
       return
     }
@@ -236,6 +263,170 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
         out.push(this.takeFrame(input, frameLength + delimiterLength))
       }
     }
+  }
+
+  /**
+   * Total byte length of the next straddling frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  protected override nextFrameLength(
+    prefix: ByteBuf,
+    incoming: ByteBuf,
+  ): number {
+    const delimiter =
+      this.singleByte >= 0 ? this.singleByte : this.lineMode ? 10 : -1
+    if (delimiter === -1) return -1
+
+    const prefixLength = prefix.readableBytes
+    if (this.searched < prefixLength) return -1
+
+    const found = incoming.indexOf(delimiter)
+    if (found === -1) return -1
+
+    const frameLength = prefixLength + (found - incoming.readerIndex) + 1
+    if (frameLength > this.maxFrameLength + this.tail + 1) return -1
+
+    return frameLength
+  }
+
+  /**
+   * Delivers every complete single-byte framed slice through one reused wrapper
+   * @param context pipeline slot
+   * @param input bytes gathered so far
+   * @param byte delimiter byte
+   */
+  private decodeByteDirect(
+    context: HandlerContext,
+    input: ByteBuf,
+    byte: number,
+  ): void {
+    const max = this.maxFrameLength
+    const strip = this.stripDelimiter
+    const channel = context.channel
+    const bytes = input.array
+    const limit = input.writerIndex
+
+    let frame = this.spare
+    this.spare = null
+
+    for (;;) {
+      const start = input.readerIndex
+      const readable = limit - start
+      if (readable === 0) {
+        this.park(frame)
+        return
+      }
+
+      const from = start + Math.min(this.searched, readable)
+      const index = input.indexOf(byte, from)
+      if (index === -1) {
+        this.park(frame)
+        this.overflow(input)
+        return
+      }
+
+      this.searched = 0
+      const frameLength = index - start
+      if (frameLength > max) {
+        this.park(frame)
+        throw new DecoderError('Frame is too large')
+      }
+
+      const sliceLength = strip ? frameLength : frameLength + 1
+      const next = index + 1
+      input.readerIndex = next
+
+      const slice = frame ?? this.createPooledFrame(sliceLength)
+      frame = null
+      input.sliceInto(start, sliceLength, slice)
+      context.fireChannelRead(slice)
+      if (slice.releaseInline()) frame = slice
+
+      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+        this.park(frame)
+        return
+      }
+
+      if (next < limit && channel.isReadPaused && channel.isActive) {
+        this.park(frame)
+        return
+      }
+    }
+  }
+
+  /**
+   * Delivers every complete CRLF or LF line through one reused wrapper
+   * @param context pipeline slot
+   * @param input bytes gathered so far
+   */
+  private decodeLinesDirect(context: HandlerContext, input: ByteBuf): void {
+    const max = this.maxFrameLength
+    const strip = this.stripDelimiter
+    const channel = context.channel
+    const bytes = input.array
+    const base = input.arrayOffset
+    const limit = input.writerIndex
+
+    let frame = this.spare
+    this.spare = null
+
+    for (;;) {
+      const start = input.readerIndex
+      const readable = limit - start
+      if (readable === 0) {
+        this.park(frame)
+        return
+      }
+
+      const from = start + Math.min(this.searched, readable)
+      const lf = input.indexOf(10, from)
+      if (lf === -1) {
+        this.park(frame)
+        this.overflow(input)
+        return
+      }
+
+      this.searched = 0
+      const crlf = lf > start && bytes[base + lf - 1] === 13
+      const frameLength = (crlf ? lf - 1 : lf) - start
+      const delimiterLength = crlf ? 2 : 1
+      if (frameLength > max) {
+        this.park(frame)
+        throw new DecoderError('Frame is too large')
+      }
+
+      const sliceLength = strip ? frameLength : frameLength + delimiterLength
+      const next = lf + 1
+      input.readerIndex = next
+
+      const slice = frame ?? this.createPooledFrame(sliceLength)
+      frame = null
+      input.sliceInto(start, sliceLength, slice)
+      context.fireChannelRead(slice)
+      if (slice.releaseInline()) frame = slice
+
+      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+        this.park(frame)
+        return
+      }
+
+      if (next < limit && channel.isReadPaused && channel.isActive) {
+        this.park(frame)
+        return
+      }
+    }
+  }
+
+  /**
+   * Drops backing references and caches a released frame wrapper for later reads
+   * @param frame released frame wrapper, or null
+   */
+  private park(frame: ByteBuf | null): void {
+    if (frame === null) return
+
+    frame.clearBacking()
+    this.spare = frame
   }
 
   /**
@@ -366,5 +557,7 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     if (input.readableBytes - this.tail > this.maxFrameLength) {
       throw new DecoderError('Frame is too large')
     }
+
+    this.markExhausted()
   }
 }

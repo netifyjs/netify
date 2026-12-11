@@ -192,9 +192,11 @@ export class Dispatcher {
     if (this.options.keepAlive === true) socket.setKeepAlive(true)
     const idle = this.options.idleTimeout ?? 0
     if (idle > 0) socket.timeout(Math.max(1, Math.ceil(idle / 1000)))
-    void channel.closed.then((): void => {
-      this.events.release?.(address)
-    })
+    if (this.events.release !== undefined) {
+      void channel.closed.then((): void => {
+        this.events.release?.(address)
+      })
+    }
 
     channel.activate(this.initializer)
     if (channel.isActive) this.events.opened(channel)

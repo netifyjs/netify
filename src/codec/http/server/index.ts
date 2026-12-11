@@ -49,22 +49,22 @@ class ServerRequestDecoder extends HttpRequestDecoder {
   private readonly answerBadRequests: boolean
 
   /**
-   * Called once for each decoded request head
+   * Called once for each decoded request head, or null
    */
-  private readonly onRequest: () => void
+  private readonly onRequest: (() => void) | null
 
   /**
    * Shares the codec's encoder and request counter
    * @param options size limits for incoming requests
    * @param encoder the codec's outbound half
    * @param answerBadRequests whether bad requests get a reply
-   * @param onRequest called for each decoded request
+   * @param onRequest called for each decoded request, or null
    */
   public constructor(
     options: HttpDecoderOptions,
     encoder: HttpResponseEncoder,
     answerBadRequests: boolean,
-    onRequest: () => void,
+    onRequest: (() => void) | null,
   ) {
     super(options)
 
@@ -102,26 +102,43 @@ class ServerRequestDecoder extends HttpRequestDecoder {
     input: ByteBuf,
     out: HttpObject[],
   ): void {
+    const onRequest = this.onRequest
+    if (onRequest === null) {
+      try {
+        super.decode(context, input, out)
+      } catch (error) {
+        if (this.answerBadRequests) this.refuse(context, error)
+        throw error
+      }
+
+      return
+    }
+
     const start = out.length
     try {
       super.decode(context, input, out)
     } catch (error) {
-      this.countRequests(out, start)
+      this.countRequests(out, start, onRequest)
       if (this.answerBadRequests) this.refuse(context, error)
       throw error
     }
 
-    this.countRequests(out, start)
+    this.countRequests(out, start, onRequest)
   }
 
   /**
    * Reports every newly decoded request head
    * @param out decoded HTTP objects
    * @param start first index added during this decode
+   * @param onRequest callback notified per request head
    */
-  private countRequests(out: readonly HttpObject[], start: number): void {
+  private countRequests(
+    out: readonly HttpObject[],
+    start: number,
+    onRequest: () => void,
+  ): void {
     for (let index = start; index < out.length; index++) {
-      if (out[index] instanceof HttpRequest) this.onRequest()
+      if (out[index] instanceof HttpRequest) onRequest()
     }
   }
 
@@ -217,6 +234,16 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   private idleTimer: Timer | null
 
   /**
+   * Timestamp from performance.now at which the connection became idle, or -1
+   */
+  private idleSince: number
+
+  /**
+   * Channel context saved for closing after keep-alive expiry, or null
+   */
+  private idleContext: HandlerContext | null
+
+  /**
    * Sets up both halves
    * @param options limits for incoming requests
    */
@@ -234,23 +261,28 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
       headerTimeout:
         options.headerTimeout ?? HttpServerCodec.defaultHeaderTimeout,
     }
+    const keepAliveTimeout = options.keepAliveTimeout ?? 0
 
     this.encoder = new HttpResponseEncoder()
     this.decoder = new ServerRequestDecoder(
       limits,
       this.encoder,
       options.answerBadRequests !== false,
-      (): void => {
-        this.inFlight += 1
-      },
+      keepAliveTimeout > 0
+        ? (): void => {
+            this.inFlight += 1
+          }
+        : null,
     )
-    this.keepAliveTimeout = options.keepAliveTimeout ?? 0
+    this.keepAliveTimeout = keepAliveTimeout
     this.maxRequestsPerConnection = options.maxRequestsPerConnection ?? 0
     this.completedResponses = 0
     this.inFlight = 0
     this.informational = false
     this.closeAfterFlush = false
     this.idleTimer = null
+    this.idleSince = -1
+    this.idleContext = null
   }
 
   /**
@@ -277,7 +309,7 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param message raw bytes, usually
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
-    if (this.idleTimer !== null) this.disarmIdle()
+    this.idleSince = -1
 
     this.decoder.channelRead(context, message)
   }
@@ -388,15 +420,38 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   }
 
   /**
-   * Starts the keep-alive idle timer for the next request
+   * Marks the connection idle and starts the single rescheduling timer if needed
    * @param context channel slot to close on expiry
    */
   private armIdle(context: HandlerContext): void {
-    this.disarmIdle()
+    this.idleSince = performance.now()
+    this.idleContext = context
+    if (this.idleTimer !== null) return
+
+    this.scheduleIdle(this.keepAliveTimeout)
+  }
+
+  /**
+   * Schedules the idle check and re-arms if activity moved the deadline forward
+   * @param delay milliseconds to wait before checking idle duration
+   */
+  private scheduleIdle(delay: number): void {
     const timer = setTimeout((): void => {
       this.idleTimer = null
-      if (context.channel.isActive) void context.close()
-    }, this.keepAliveTimeout)
+      const since = this.idleSince
+      const context = this.idleContext
+      if (since < 0 || context?.channel.isActive !== true) return
+
+      const remaining = this.keepAliveTimeout - (performance.now() - since)
+      if (remaining > 1) {
+        this.scheduleIdle(Math.ceil(remaining))
+        return
+      }
+
+      this.idleSince = -1
+      this.idleContext = null
+      void context.close()
+    }, delay)
     timer.unref()
     this.idleTimer = timer
   }
@@ -405,6 +460,8 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * Clears any pending keep-alive idle timer
    */
   private disarmIdle(): void {
+    this.idleSince = -1
+    this.idleContext = null
     if (this.idleTimer === null) return
 
     clearTimeout(this.idleTimer)

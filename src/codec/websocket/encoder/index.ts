@@ -92,7 +92,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     const fourth = key[start + 3] ?? 0
     const whole = length - (length & 3)
 
-    if (length >= 32) {
+    if (length >= 256) {
       const absSrc = source.byteOffset + from
       const absDst = target.byteOffset + offset
       if ((absSrc & 3) === (absDst & 3)) {
@@ -238,6 +238,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     const text = message.rawText
     const length =
       text !== null ? this.measuredLength : message.content.readableBytes
+    this.measuredLength = -1
     const extended = length < 126 ? 0 : 2
     const mask = this.maskPayload ? 0x80 : 0
 
@@ -257,6 +258,52 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     }
 
     return 2 + extended + (this.maskPayload ? 4 : 0) + length
+  }
+
+  /**
+   * Stages the header for large unmasked binary frames and forwards their payload untouched
+   * @param context where bytes go
+   * @param message frame going out
+   */
+  protected override encodeTo(
+    context: HandlerContext,
+    message: WebSocketFrame,
+  ): void {
+    const measured = this.measuredLength
+    this.measuredLength = -1
+
+    if (
+      !this.maskPayload &&
+      message.rawText === null &&
+      context.writesToSocket
+    ) {
+      const content = message.content
+      const length = content.readableBytes
+      if (message.isControl && (length > 125 || !message.finalFragment)) {
+        throw new EncoderError('Control frame is invalid')
+      }
+
+      const extended = length < 126 ? 0 : length <= 0xffff ? 2 : 8
+      const headerLength = 2 + extended
+      const channel = context.channel
+      const offset = channel.reserve(headerLength)
+      if (offset >= 0) {
+        WebSocketFrameEncoder.writeHeader(
+          channel.stagingBuffer,
+          offset,
+          message.finalFragment,
+          message.opcode,
+          false,
+          length,
+          extended,
+        )
+        channel.commit()
+        if (length > 0) context.write(content)
+        return
+      }
+    }
+
+    context.write(this.encodeFrame(message, measured))
   }
 
   /**
@@ -334,17 +381,28 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
 
   /**
    * Writes the header, the mask key if any and the payload in one buffer
-   * @param context unused here
+   * @param _context unused here
    * @param frame frame to send, control frames must be final and 125 bytes or less
    */
-  protected encode(context: HandlerContext, frame: WebSocketFrame): ByteBuf {
+  protected encode(_context: HandlerContext, frame: WebSocketFrame): ByteBuf {
+    return this.encodeFrame(frame, -1)
+  }
+
+  /**
+   * Encodes a frame into a single ByteBuf, reusing a pre-measured text byte length
+   * @param frame frame to send
+   * @param measured pre-computed UTF-8 byte length, or -1
+   */
+  private encodeFrame(frame: WebSocketFrame, measured: number): ByteBuf {
     const text = frame.rawText
     const payload = text === null ? frame.content.toUint8Array() : null
     const length =
       text !== null
-        ? frame.textByteLength >= 0
-          ? frame.textByteLength
-          : Buffer.byteLength(text, 'utf8')
+        ? measured >= 0
+          ? measured
+          : frame.textByteLength >= 0
+            ? frame.textByteLength
+            : Buffer.byteLength(text, 'utf8')
         : (payload?.length ?? 0)
     if (frame.isControl && (length > 125 || !frame.finalFragment)) {
       throw new EncoderError('Control frame is invalid')
@@ -354,18 +412,15 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     const header = 2 + extended + (this.maskPayload ? 4 : 0)
     const bytes = new Uint8Array(header + length)
 
-    bytes[0] = (frame.finalFragment ? 0x80 : 0) | frame.opcode
-    const mask = this.maskPayload ? 0x80 : 0
-    if (extended === 0) {
-      bytes[1] = mask | length
-    } else if (extended === 2) {
-      bytes[1] = mask | 126
-      bytes[2] = length >>> 8
-      bytes[3] = length & 0xff
-    } else {
-      bytes[1] = mask | 127
-      new DataView(bytes.buffer).setBigUint64(2, BigInt(length))
-    }
+    WebSocketFrameEncoder.writeHeader(
+      bytes,
+      0,
+      frame.finalFragment,
+      frame.opcode,
+      this.maskPayload,
+      length,
+      extended,
+    )
 
     if (!this.maskPayload) {
       if (text !== null) ByteBuf.writeUtf8(text, bytes, header, length)
@@ -401,5 +456,51 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     }
 
     return ByteBuf.wrap(bytes)
+  }
+
+  /**
+   * Writes the 2, 4 or 10 byte RFC 6455 frame header into target
+   * @param target buffer receiving the header
+   * @param offset first header byte in target
+   * @param finalFragment FIN bit
+   * @param opcode four-bit opcode
+   * @param masked MASK bit
+   * @param length payload byte count
+   * @param extended extended length width, 0, 2 or 8
+   */
+  private static writeHeader(
+    target: Uint8Array,
+    offset: number,
+    finalFragment: boolean,
+    opcode: number,
+    masked: boolean,
+    length: number,
+    extended: 0 | 2 | 8,
+  ): void {
+    const mask = masked ? 0x80 : 0
+    target[offset] = (finalFragment ? 0x80 : 0) | opcode
+    if (extended === 0) {
+      target[offset + 1] = mask | length
+      return
+    }
+
+    if (extended === 2) {
+      target[offset + 1] = mask | 126
+      target[offset + 2] = length >>> 8
+      target[offset + 3] = length & 0xff
+      return
+    }
+
+    target[offset + 1] = mask | 127
+    const high = Math.floor(length / 0x100000000)
+    const low = length >>> 0
+    target[offset + 2] = (high >>> 24) & 0xff
+    target[offset + 3] = (high >>> 16) & 0xff
+    target[offset + 4] = (high >>> 8) & 0xff
+    target[offset + 5] = high & 0xff
+    target[offset + 6] = (low >>> 24) & 0xff
+    target[offset + 7] = (low >>> 16) & 0xff
+    target[offset + 8] = (low >>> 8) & 0xff
+    target[offset + 9] = low & 0xff
   }
 }

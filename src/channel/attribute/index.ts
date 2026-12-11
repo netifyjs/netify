@@ -28,15 +28,15 @@ export class AttributeKey<T> {
  */
 export class AttributeMap {
   /**
-   * Backing store, keyed by AttributeKey instance
+   * Backing store, created lazily on the first write, or null
    */
-  private readonly values: Map<AttributeKey<unknown>, unknown>
+  private values: Map<AttributeKey<unknown>, unknown> | null
 
   /**
    * Starts out empty
    */
   public constructor() {
-    this.values = new Map<AttributeKey<unknown>, unknown>()
+    this.values = null
   }
 
   /**
@@ -44,8 +44,11 @@ export class AttributeMap {
    * @param key which attribute to look up
    */
   public get<T>(key: AttributeKey<T>): T | null {
-    const value = this.values.get(key)
-    if (value === undefined && !this.values.has(key)) return null
+    const values = this.values
+    if (values === null) return null
+
+    const value = values.get(key)
+    if (value === undefined && !values.has(key)) return null
 
     return value as T
   }
@@ -56,6 +59,7 @@ export class AttributeMap {
    * @param value new value
    */
   public set<T>(key: AttributeKey<T>, value: T): this {
+    this.values ??= new Map<AttributeKey<unknown>, unknown>()
     this.values.set(key, value)
     return this
   }
@@ -66,6 +70,7 @@ export class AttributeMap {
    * @param value used only if nothing's there yet
    */
   public setIfAbsent<T>(key: AttributeKey<T>, value: T): T {
+    this.values ??= new Map<AttributeKey<unknown>, unknown>()
     if (this.values.has(key)) return this.values.get(key) as T
 
     this.values.set(key, value)
@@ -77,7 +82,7 @@ export class AttributeMap {
    * @param key which attribute to check
    */
   public has<T>(key: AttributeKey<T>): boolean {
-    return this.values.has(key)
+    return this.values?.has(key) ?? false
   }
 
   /**
@@ -85,6 +90,6 @@ export class AttributeMap {
    * @param key which attribute to clear
    */
   public delete<T>(key: AttributeKey<T>): boolean {
-    return this.values.delete(key)
+    return this.values?.delete(key) ?? false
   }
 }

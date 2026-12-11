@@ -99,14 +99,14 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
   private readonly fast: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7
 
   /**
+   * Shared staging bytes for reading a length field split across two chunks
+   */
+  private static readonly splitScratch: Uint8Array = new Uint8Array(4)
+
+  /**
    * Single reusable pooled frame wrapper for direct delivery, or null
    */
   private spare: ByteBuf | null
-
-  /**
-   * Tiny staging bytes for reading a length field split across two chunks
-   */
-  private readonly splitScratch: Uint8Array
 
   /**
    * Sets up a decoder for length prefixed frames
@@ -136,7 +136,6 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
       this.endian,
     )
     this.spare = null
-    this.splitScratch = new Uint8Array(4)
   }
 
   /**
@@ -397,7 +396,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     const prefixStart = prefix.arrayOffset + prefix.readerIndex
     const incomingBytes = incoming.array
     const incomingStart = incoming.arrayOffset + incoming.readerIndex
-    const scratch = this.splitScratch
+    const scratch = LengthFieldBasedFrameDecoder.splitScratch
     const width = this.lengthFieldLength
     const offset = this.lengthFieldOffset
 

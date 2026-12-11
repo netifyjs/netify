@@ -73,6 +73,11 @@ export class Gateway {
   private readonly topics: Map<string, Set<Channel>>
 
   /**
+   * Cached flat local subscriber snapshots, by topic
+   */
+  private readonly topicSnapshots: Map<string, Channel[]>
+
+  /**
    * Topics each open channel is on
    */
   private readonly channels: Map<Channel, Set<string>>
@@ -81,6 +86,16 @@ export class Gateway {
    * Topics each other shard has subscribers on
    */
   private readonly remote: Map<number, Set<string>>
+
+  /**
+   * Remote shards subscribed to each topic
+   */
+  private readonly remoteByTopic: Map<string, Set<number>>
+
+  /**
+   * Remote shards whose topic list hasn't arrived yet
+   */
+  private readonly unsyncedShards: Set<number>
 
   /**
    * Shards still owed this shard's topic list
@@ -136,20 +151,32 @@ export class Gateway {
 
     this.link = link
     this.topics = new Map<string, Set<Channel>>()
+    this.topicSnapshots = new Map<string, Channel[]>()
     this.channels = new Map<Channel, Set<string>>()
     this.remote = new Map<number, Set<string>>()
+    this.remoteByTopic = new Map<string, Set<number>>()
+    this.unsyncedShards = new Set<number>()
     this.owed = new Set<number>()
     this.targets = []
     this.timer = null
     this.lost = (shard: number): void => {
-      this.remote.delete(shard)
+      this.clearRemote(shard)
+      if (shard !== this.link.id && this.link.has(shard)) {
+        this.unsyncedShards.add(shard)
+      }
+
       this.owe(shard)
     }
     this.joined = (shard: number): void => {
+      if (shard !== this.link.id && !this.remote.has(shard)) {
+        this.unsyncedShards.add(shard)
+      }
+
       this.sync(shard)
     }
     this.left = (shard: number): void => {
-      this.remote.delete(shard)
+      this.clearRemote(shard)
+      this.unsyncedShards.delete(shard)
       this.owed.delete(shard)
     }
 
@@ -161,18 +188,16 @@ export class Gateway {
         this.deliver(topic, bytes)
       })
       .on(Gateway.topicsTopic, (data: unknown, from: number): void => {
-        this.remote.set(from, new Set<string>(data as string[]))
+        this.setRemoteTopics(from, data as string[])
       })
       .on(Gateway.changeTopic, (data: unknown, from: number): void => {
         const [topic, joined] = data as Change
-        const wanted = this.remote.get(from)
-        if (joined) wanted?.add(topic)
-        else wanted?.delete(topic)
+        this.updateRemoteTopic(from, topic, joined)
       })
       .handle(Gateway.syncTopic, (data: unknown, from: number): boolean => {
         if (this.closed) return false
 
-        this.remote.set(from, new Set<string>(data as string[]))
+        this.setRemoteTopics(from, data as string[])
         link.send(from, Gateway.topicsTopic, [...this.topics.keys()])
         return true
       })
@@ -181,7 +206,10 @@ export class Gateway {
       .onLeave(this.left)
 
     for (const shard of link.members) {
-      if (shard !== link.id) this.sync(shard)
+      if (shard !== link.id) {
+        this.unsyncedShards.add(shard)
+        this.sync(shard)
+      }
     }
   }
 
@@ -199,11 +227,13 @@ export class Gateway {
     const members = this.topics.get(topic)
     if (members === undefined) {
       this.topics.set(topic, new Set<Channel>([channel]))
+      this.topicSnapshots.delete(topic)
       this.announce(topic, true)
       return
     }
 
     members.add(channel)
+    this.topicSnapshots.delete(topic)
   }
 
   /**
@@ -262,19 +292,21 @@ export class Gateway {
   public publish(topic: string, bytes: Uint8Array | ByteBuf): number {
     this.published += 1
 
-    const members = this.topics.get(topic)
+    const members = this.snapshotOf(topic)
     const targets = this.targets
     targets.length = 0
     if (this.link.isOpen) {
-      for (const shard of this.link.members) {
-        if (shard === this.link.id) continue
+      const subscribers = this.remoteByTopic.get(topic)
+      if (subscribers !== undefined) {
+        for (const shard of subscribers) targets.push(shard)
+      }
 
-        const wanted = this.remote.get(shard)
-        if (wanted === undefined || wanted.has(topic)) targets.push(shard)
+      if (this.unsyncedShards.size > 0) {
+        for (const shard of this.unsyncedShards) targets.push(shard)
       }
     }
 
-    if (members === undefined && targets.length === 0) return 0
+    if (members === null && targets.length === 0) return 0
 
     const payload =
       bytes instanceof ByteBuf
@@ -284,12 +316,12 @@ export class Gateway {
         : bytes
 
     if (targets.length > 0) this.link.relay(targets, topic, payload)
-    if (members === undefined) return 0
+    if (members === null) return 0
 
     for (const channel of members) channel.send(payload)
 
-    this.delivered += members.size
-    return members.size
+    this.delivered += members.length
+    return members.length
   }
 
   /**
@@ -310,8 +342,11 @@ export class Gateway {
       .offJoin(this.joined)
       .offLeave(this.left)
     this.topics.clear()
+    this.topicSnapshots.clear()
     this.channels.clear()
     this.remote.clear()
+    this.remoteByTopic.clear()
+    this.unsyncedShards.clear()
     this.owed.clear()
   }
 
@@ -404,10 +439,107 @@ export class Gateway {
     if (members === undefined) return
 
     members.delete(channel)
+    this.topicSnapshots.delete(topic)
     if (members.size > 0) return
 
     this.topics.delete(topic)
     this.announce(topic, false)
+  }
+
+  /**
+   * Flat local subscriber snapshot for a topic, or null
+   * @param topic the topic
+   */
+  private snapshotOf(topic: string): readonly Channel[] | null {
+    const cached = this.topicSnapshots.get(topic)
+    if (cached !== undefined) return cached
+
+    const members = this.topics.get(topic)
+    if (members === undefined) return null
+
+    const snapshot = [...members]
+    this.topicSnapshots.set(topic, snapshot)
+    return snapshot
+  }
+
+  /**
+   * Replaces a remote shard's topic set and reverse index entries
+   * @param shard the remote shard
+   * @param topics topics it currently subscribes to
+   */
+  private setRemoteTopics(shard: number, topics: readonly string[]): void {
+    if (shard === this.link.id || !this.link.has(shard)) return
+
+    this.clearRemote(shard)
+    this.unsyncedShards.delete(shard)
+
+    const next = new Set<string>(topics)
+    this.remote.set(shard, next)
+    for (const topic of next) {
+      let shards = this.remoteByTopic.get(topic)
+      if (shards === undefined) {
+        shards = new Set<number>()
+        this.remoteByTopic.set(topic, shards)
+      }
+
+      shards.add(shard)
+    }
+  }
+
+  /**
+   * Removes a remote shard from its forward and reverse topic indexes
+   * @param shard the remote shard
+   */
+  private clearRemote(shard: number): void {
+    const existing = this.remote.get(shard)
+    if (existing === undefined) return
+
+    for (const topic of existing) {
+      const shards = this.remoteByTopic.get(topic)
+      if (shards !== undefined) {
+        shards.delete(shard)
+        if (shards.size === 0) this.remoteByTopic.delete(topic)
+      }
+    }
+
+    this.remote.delete(shard)
+  }
+
+  /**
+   * Applies a single remote topic join or leave to both indexes
+   * @param shard the remote shard
+   * @param topic the topic
+   * @param joined whether the shard gained subscribers
+   */
+  private updateRemoteTopic(
+    shard: number,
+    topic: string,
+    joined: boolean,
+  ): void {
+    const wanted = this.remote.get(shard)
+    if (wanted === undefined) return
+
+    if (joined) {
+      if (wanted.has(topic)) return
+
+      wanted.add(topic)
+      let shards = this.remoteByTopic.get(topic)
+      if (shards === undefined) {
+        shards = new Set<number>()
+        this.remoteByTopic.set(topic, shards)
+      }
+
+      shards.add(shard)
+      return
+    }
+
+    if (!wanted.delete(topic)) return
+
+    const shards = this.remoteByTopic.get(topic)
+    if (shards !== undefined) {
+      shards.delete(shard)
+      if (shards.size === 0) this.remoteByTopic.delete(topic)
+    }
   }
 
   /**
@@ -416,12 +548,12 @@ export class Gateway {
    * @param bytes the frame
    */
   private deliver(topic: string, bytes: Uint8Array): number {
-    const members = this.topics.get(topic)
-    if (members === undefined) return 0
+    const members = this.snapshotOf(topic)
+    if (members === null) return 0
 
     for (const channel of members) channel.send(bytes)
 
-    this.delivered += members.size
-    return members.size
+    this.delivered += members.length
+    return members.length
   }
 }

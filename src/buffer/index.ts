@@ -99,6 +99,16 @@ export class ByteBuf {
   private static readonly scanAt: number = 64
 
   /**
+   * Minimum trailing slack allowed for a direct native byte search
+   */
+  private static readonly indexWindow: number = 4096
+
+  /**
+   * Skips redundant bounds validation inside pre-validated builders
+   */
+  private static trusted = false
+
+  /**
    * Reads UTF-8 out of part of any byte array
    */
   private static readonly utf8Slice: Utf8Slice = (
@@ -184,7 +194,11 @@ export class ByteBuf {
     base = 0,
     end: number = storage.length,
   ) {
-    ByteBuf.check(storage, writerIndex, maxCapacity, base, end)
+    if (ByteBuf.trusted) {
+      ByteBuf.trusted = false
+    } else {
+      ByteBuf.check(storage, writerIndex, maxCapacity, base, end)
+    }
 
     this.storage = storage
     this.view = null
@@ -199,11 +213,30 @@ export class ByteBuf {
   }
 
   /**
+   * Builds a buffer from arguments that are already validated
+   * @param storage bytes to sit on top of
+   * @param writerIndex readable byte count
+   * @param maxCapacity growth cap
+   * @param base start in storage
+   * @param end end in storage
+   */
+  private static create(
+    storage: Uint8Array,
+    writerIndex: number,
+    maxCapacity: number,
+    base: number,
+    end: number,
+  ): ByteBuf {
+    ByteBuf.trusted = true
+    return new ByteBuf(storage, writerIndex, maxCapacity, base, end)
+  }
+
+  /**
    * Empty buffer that belongs to a pool, for sliceInto to fill
    * @param pool where release hands it back
    */
   public static forPool(pool: ByteBufPool): ByteBuf {
-    const buffer = new ByteBuf(ByteBuf.empty, 0, 0)
+    const buffer = ByteBuf.create(ByteBuf.empty, 0, 0, 0, 0)
 
     buffer.home = pool
     buffer.refs = 0
@@ -311,7 +344,16 @@ export class ByteBuf {
     capacity: number = ByteBuf.defaultCapacity,
     maxCapacity: number = ByteBuf.defaultMaxCapacity,
   ): ByteBuf {
-    return new ByteBuf(new Uint8Array(capacity), 0, maxCapacity)
+    if (
+      (capacity | 0) !== capacity ||
+      capacity < 0 ||
+      (maxCapacity | 0) !== maxCapacity ||
+      maxCapacity < capacity
+    ) {
+      return new ByteBuf(new Uint8Array(capacity), 0, maxCapacity)
+    }
+
+    return ByteBuf.create(new Uint8Array(capacity), 0, maxCapacity, 0, capacity)
   }
 
   /**
@@ -319,7 +361,12 @@ export class ByteBuf {
    * @param bytes all of it counts as readable
    */
   public static wrap(bytes: Uint8Array): ByteBuf {
-    return new ByteBuf(bytes, bytes.length, ByteBuf.defaultMaxCapacity)
+    const length = bytes.length
+    if (length > ByteBuf.defaultMaxCapacity) {
+      throw new RangeError('Capacity is exceeded')
+    }
+
+    return ByteBuf.create(bytes, length, ByteBuf.defaultMaxCapacity, 0, length)
   }
 
   /**
@@ -351,7 +398,7 @@ export class ByteBuf {
    */
   public static fromString(value: string): ByteBuf {
     const length = value.length
-    if (length === 0) return ByteBuf.wrap(new Uint8Array(0))
+    if (length === 0) return ByteBuf.wrap(ByteBuf.empty)
 
     if (length <= 128) {
       const bytes = new Uint8Array(length)
@@ -567,9 +614,15 @@ export class ByteBuf {
       Math.max(required, current * 2, ByteBuf.defaultCapacity),
     )
     const storage = new Uint8Array(capacity)
-    storage.set(
-      this.storage.subarray(this.base, this.base + this.writerPosition),
-    )
+    if (this.writerPosition > 0) {
+      ByteBuf.copyBytes(
+        this.storage,
+        this.base,
+        storage,
+        0,
+        this.writerPosition,
+      )
+    }
 
     this.storage = storage
     this.view = null
@@ -1001,7 +1054,7 @@ export class ByteBuf {
   public slice(index: number, size: number): ByteBuf {
     const start = this.checkIndex(index, size)
 
-    return new ByteBuf(this.storage, size, size, start, start + size)
+    return ByteBuf.create(this.storage, size, size, start, start + size)
   }
 
   /**
@@ -1011,7 +1064,7 @@ export class ByteBuf {
   public readSlice(size: number): ByteBuf {
     const start = this.base + this.advanceReader(size)
 
-    return new ByteBuf(this.storage, size, size, start, start + size)
+    return ByteBuf.create(this.storage, size, size, start, start + size)
   }
 
   /**
@@ -1477,7 +1530,7 @@ export class ByteBuf {
    * Same memory, own indexes, so two readers don't trip over each other
    */
   public duplicate(): ByteBuf {
-    const duplicate = new ByteBuf(
+    const duplicate = ByteBuf.create(
       this.storage,
       this.writerPosition,
       this.limit,
@@ -1485,7 +1538,7 @@ export class ByteBuf {
       this.end,
     )
 
-    duplicate.readerIndex = this.readerPosition
+    duplicate.readerPosition = this.readerPosition
     return duplicate
   }
 
@@ -1678,7 +1731,7 @@ export class ByteBuf {
   private seek(value: number, start: number, end: number): number {
     const storage = this.storage
     const size = end - start
-    if (storage.length - end <= size) {
+    if (storage.length - end <= Math.max(size, ByteBuf.indexWindow)) {
       const index = storage.indexOf(value, start)
       return index < end ? index : -1
     }

@@ -101,9 +101,34 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   private readonly maxCompressionRatio: number
 
   /**
-   * Optional compression level, or null
+   * Pre-allocated zstd compression level options, or null
    */
-  private readonly level: number | null
+  private readonly zstdLevelOption: {
+    /**
+     * Compression effort level
+     */
+    readonly level: number
+  } | null
+
+  /**
+   * Pre-allocated gzip compression level options, or null
+   */
+  private readonly gzipLevelOption: {
+    /**
+     * Compression effort level
+     */
+    readonly level: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
+  } | null
+
+  /**
+   * Reusable options object passed to native decompression calls
+   */
+  private readonly decompressOptions: {
+    /**
+     * Hard output cap for native decompression
+     */
+    maxOutputLength: number
+  }
 
   /**
    * Validates compression settings
@@ -122,7 +147,31 @@ export class CompressionCodec extends DuplexHandlerAdapter {
       CompressionCodec.defaultMaxDecompressedBytes
     this.maxCompressionRatio =
       options.maxCompressionRatio ?? CompressionCodec.defaultMaxCompressionRatio
-    this.level = options.level ?? null
+    const level = options.level ?? null
+    this.zstdLevelOption =
+      level === null || this.algorithm !== 'zstd'
+        ? null
+        : {
+            /**
+             * Compression effort level
+             */
+            level,
+          }
+    this.gzipLevelOption =
+      level === null || this.algorithm !== 'gzip'
+        ? null
+        : {
+            /**
+             * Compression effort level
+             */
+            level: level as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
+          }
+    this.decompressOptions = {
+      /**
+       * Hard output cap for native decompression
+       */
+      maxOutputLength: this.maxDecompressedBytes,
+    }
   }
 
   /**
@@ -262,14 +311,11 @@ export class CompressionCodec extends DuplexHandlerAdapter {
       }
     }
 
-    const out = ByteBuf.allocate(length + 1)
-    out.writeUint8(flag)
-    if (length > 0) {
-      if (from === 0 && length === source.length) out.writeBytes(source)
-      else out.writeBytes(source.subarray(from, from + length))
-    }
+    const bytes = new Uint8Array(length + 1)
+    bytes[0] = flag
+    if (length > 0) ByteBuf.copyBytes(source, from, bytes, 1, length)
 
-    context.write(out)
+    context.write(ByteBuf.wrap(bytes))
   }
 
   /**
@@ -329,11 +375,15 @@ export class CompressionCodec extends DuplexHandlerAdapter {
     const backing = buffer.array
     const start = buffer.arrayOffset + offset
     if (backing.buffer instanceof ArrayBuffer) {
+      if (start === 0 && length === backing.length) {
+        return backing as Uint8Array<ArrayBuffer>
+      }
+
       return new Uint8Array(backing.buffer, backing.byteOffset + start, length)
     }
 
     const copy = new Uint8Array(length)
-    copy.set(backing.subarray(start, start + length))
+    ByteBuf.copyBytes(backing, start, copy, 0, length)
     return copy
   }
 
@@ -465,22 +515,12 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   private compress(raw: Uint8Array<ArrayBuffer>): Uint8Array {
     try {
       if (this.algorithm === 'zstd') {
-        if (this.level === null) return Bun.zstdCompressSync(raw)
-        return Bun.zstdCompressSync(raw, {
-          /**
-           * Compression effort level
-           */
-          level: this.level,
-        })
+        if (this.zstdLevelOption === null) return Bun.zstdCompressSync(raw)
+        return Bun.zstdCompressSync(raw, this.zstdLevelOption)
       }
 
-      if (this.level === null) return Bun.gzipSync(raw)
-      return Bun.gzipSync(raw, {
-        /**
-         * Compression effort level
-         */
-        level: this.level as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
-      })
+      if (this.gzipLevelOption === null) return Bun.gzipSync(raw)
+      return Bun.gzipSync(raw, this.gzipLevelOption)
     } catch (cause) {
       throw new EncoderError('Compression failed', { cause })
     }
@@ -499,22 +539,13 @@ export class CompressionCodec extends DuplexHandlerAdapter {
     limit: number,
     ratioLimit: number,
   ): Uint8Array {
+    this.decompressOptions.maxOutputLength = limit
     try {
       if (this.algorithm === 'zstd') {
-        return zstdDecompressSync(compressed, {
-          /**
-           * Hard output cap for native decompression
-           */
-          maxOutputLength: limit,
-        })
+        return zstdDecompressSync(compressed, this.decompressOptions)
       }
 
-      return gunzipSync(compressed, {
-        /**
-         * Hard output cap for native decompression
-         */
-        maxOutputLength: limit,
-      })
+      return gunzipSync(compressed, this.decompressOptions)
     } catch (cause) {
       if (CompressionCodec.isOutputOverflow(cause)) {
         const message =

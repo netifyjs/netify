@@ -46,6 +46,14 @@ export class HttpResponseStatus {
   ])
 
   /**
+   * Cached instances for standard status codes and phrases
+   */
+  private static readonly cached: Map<number, HttpResponseStatus> = new Map<
+    number,
+    HttpResponseStatus
+  >()
+
+  /**
    * 100 Continue
    */
   public static readonly CONTINUE: HttpResponseStatus =
@@ -181,9 +189,21 @@ export class HttpResponseStatus {
     code: number,
     reasonPhrase?: string,
   ): HttpResponseStatus {
-    const phrase =
-      reasonPhrase ?? HttpResponseStatus.phrases.get(code) ?? 'Unknown'
+    const standard = HttpResponseStatus.phrases.get(code)
+    if (
+      standard !== undefined &&
+      (reasonPhrase === undefined || reasonPhrase === standard)
+    ) {
+      let status = HttpResponseStatus.cached.get(code)
+      if (status === undefined) {
+        status = new HttpResponseStatus(code, standard)
+        HttpResponseStatus.cached.set(code, status)
+      }
 
+      return status
+    }
+
+    const phrase = reasonPhrase ?? standard ?? 'Unknown'
     return new HttpResponseStatus(code, phrase)
   }
 

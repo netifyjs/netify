@@ -76,6 +76,14 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   private static readonly maxCachedLength: number = 64
 
   /**
+   * Shared negotiation caches keyed by algorithm preference order
+   */
+  private static readonly caches: Map<
+    string,
+    Map<string, CompressionAlgorithm | null>
+  > = new Map<string, Map<string, CompressionAlgorithm | null>>()
+
+  /**
    * Configured algorithms in server preference order
    */
   private readonly algorithms: readonly CompressionAlgorithm[]
@@ -86,9 +94,24 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   private readonly minBytes: number
 
   /**
-   * Optional compression effort level, or null
+   * Pre-allocated zstd compression level options, or null
    */
-  private readonly level: number | null
+  private readonly zstdLevelOption: {
+    /**
+     * Compression effort level
+     */
+    readonly level: number
+  } | null
+
+  /**
+   * Pre-allocated gzip compression level options, or null
+   */
+  private readonly gzipLevelOption: {
+    /**
+     * Compression effort level
+     */
+    readonly level: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
+  } | null
 
   /**
    * Optional predicate controlling compression per exchange, or null
@@ -150,17 +173,52 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
 
     this.algorithms = unique
     this.minBytes = options.minBytes ?? HttpCompressionHandler.defaultMinBytes
-    this.level = options.level ?? null
+    const level = options.level ?? null
+    this.zstdLevelOption =
+      level === null
+        ? null
+        : {
+            /**
+             * Compression effort level
+             */
+            level,
+          }
+    this.gzipLevelOption =
+      level === null
+        ? null
+        : {
+            /**
+             * Compression effort level
+             */
+            level: level as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
+          }
     this.filter = options.filter ?? null
     this.maxPending =
       options.maxPending ?? HttpCompressionHandler.defaultMaxPending
     this.pending = new RingQueue<CompressionAlgorithm | null>()
     this.pendingRequests =
       this.filter === null ? null : new RingQueue<HttpRequest>()
-    this.cache = new Map<string, CompressionAlgorithm | null>()
+    this.cache = HttpCompressionHandler.cacheFor(unique)
     this.zstdWeight = -1
     this.gzipWeight = -1
     this.wildcardWeight = -1
+  }
+
+  /**
+   * Shared negotiation cache for an algorithm preference order
+   * @param algorithms deduplicated algorithm list
+   */
+  private static cacheFor(
+    algorithms: readonly CompressionAlgorithm[],
+  ): Map<string, CompressionAlgorithm | null> {
+    const key = algorithms.join(',')
+    let cache = HttpCompressionHandler.caches.get(key)
+    if (cache === undefined) {
+      cache = new Map<string, CompressionAlgorithm | null>()
+      HttpCompressionHandler.caches.set(key, cache)
+    }
+
+    return cache
   }
 
   /**
@@ -243,22 +301,24 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
     }
 
     const headers = message.headers
-    if (
-      headers.has('content-encoding') ||
-      headers.has('content-range') ||
-      headers.hasToken('cache-control', 'no-transform')
-    ) {
-      context.write(message)
-      return
-    }
+    if (headers.size > 0) {
+      if (
+        headers.has('content-encoding') ||
+        headers.has('content-range') ||
+        headers.hasToken('cache-control', 'no-transform')
+      ) {
+        context.write(message)
+        return
+      }
 
-    const contentType = headers.get('content-type')
-    if (
-      contentType !== null &&
-      HttpCompressionHandler.isIncompressibleType(contentType)
-    ) {
-      context.write(message)
-      return
+      const contentType = headers.get('content-type')
+      if (
+        contentType !== null &&
+        HttpCompressionHandler.isIncompressibleType(contentType)
+      ) {
+        context.write(message)
+        return
+      }
     }
 
     if (
@@ -451,22 +511,12 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   ): Uint8Array {
     try {
       if (algorithm === 'zstd') {
-        if (this.level === null) return Bun.zstdCompressSync(raw)
-        return Bun.zstdCompressSync(raw, {
-          /**
-           * Compression effort level
-           */
-          level: this.level,
-        })
+        if (this.zstdLevelOption === null) return Bun.zstdCompressSync(raw)
+        return Bun.zstdCompressSync(raw, this.zstdLevelOption)
       }
 
-      if (this.level === null) return Bun.gzipSync(raw)
-      return Bun.gzipSync(raw, {
-        /**
-         * Compression effort level
-         */
-        level: this.level as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
-      })
+      if (this.gzipLevelOption === null) return Bun.gzipSync(raw)
+      return Bun.gzipSync(raw, this.gzipLevelOption)
     } catch (cause) {
       throw new EncoderError('Compression failed', { cause })
     }
@@ -737,15 +787,19 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
    */
   private static withVary(response: FullHttpResponse): FullHttpResponse {
     const headers = response.headers
+    const vary = headers.get('vary')
     if (
-      headers.hasToken('vary', 'accept-encoding') ||
-      headers.hasToken('vary', '*')
+      vary !== null &&
+      (headers.hasToken('vary', 'accept-encoding') ||
+        headers.hasToken('vary', '*'))
     ) {
       return response
     }
 
     const nextHeaders = headers.copy()
-    HttpCompressionHandler.addVary(nextHeaders)
+    if (vary === null) nextHeaders.set('Vary', 'Accept-Encoding')
+    else HttpCompressionHandler.appendVary(nextHeaders)
+
     return new FullHttpResponse(
       response.status,
       response.content,
@@ -774,6 +828,11 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
    * @param headers mutable response headers
    */
   private static addVary(headers: HttpHeaders): void {
+    if (headers.get('vary') === null) {
+      headers.set('Vary', 'Accept-Encoding')
+      return
+    }
+
     if (
       headers.hasToken('vary', 'accept-encoding') ||
       headers.hasToken('vary', '*')
@@ -781,6 +840,14 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
       return
     }
 
+    HttpCompressionHandler.appendVary(headers)
+  }
+
+  /**
+   * Appends Accept-Encoding to existing Vary header values
+   * @param headers mutable response headers that already contain Vary
+   */
+  private static appendVary(headers: HttpHeaders): void {
     const existing = headers
       .getAll('vary')
       .map((value: string): string => HttpHeaders.trim(value))
@@ -807,6 +874,10 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
     const backing = buffer.array
     const start = buffer.arrayOffset + offset
     if (backing.buffer instanceof ArrayBuffer) {
+      if (start === 0 && length === backing.length) {
+        return backing as Uint8Array<ArrayBuffer>
+      }
+
       return new Uint8Array(backing.buffer, backing.byteOffset + start, length)
     }
 

@@ -169,7 +169,17 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       throw new RangeError('Message limit is invalid')
     }
 
-    super(ByteToMessageDecoder.sized({}, limit + 14))
+    super(
+      ByteToMessageDecoder.sized(
+        {
+          /**
+           * WebSocket frames carry their own slices and do not use the frame pool
+           */
+          pooled: false,
+        },
+        limit + 14,
+      ),
+    )
 
     this.expectMaskedFrames = options.expectMaskedFrames
     this.maxFramePayloadLength = limit
@@ -209,7 +219,10 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     try {
       for (;;) {
         const frame = this.readFrame(input)
-        if (frame === null) return
+        if (frame === null) {
+          this.markExhausted()
+          return
+        }
 
         out.push(frame)
         if (frame.opcode === WebSocketOpcode.CLOSE) {
@@ -222,6 +235,169 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       input.skipBytes(input.readableBytes)
       throw error
     }
+  }
+
+  /**
+   * Total byte size of the next WebSocket frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  protected override nextFrameLength(
+    prefix: ByteBuf,
+    incoming: ByteBuf,
+  ): number {
+    if (this.failed || this.closed) return -1
+
+    const prefixLength = prefix.readableBytes
+    const total = prefixLength + incoming.readableBytes
+    if (total < 2) return -1
+
+    const prefixBytes = prefix.array
+    const prefixStart = prefix.arrayOffset + prefix.readerIndex
+    const incomingBytes = incoming.array
+    const incomingStart = incoming.arrayOffset + incoming.readerIndex
+
+    const second = WebSocketFrameDecoder.byteAcross(
+      prefixBytes,
+      prefixStart,
+      prefixLength,
+      incomingBytes,
+      incomingStart,
+      1,
+    )
+    const masked = (second & 0x80) !== 0
+    if (masked !== this.expectMaskedFrames) return -1
+
+    const shortLength = second & 0x7f
+    const extended = shortLength === 126 ? 2 : shortLength === 127 ? 8 : 0
+    const headerLength = 2 + extended + (masked ? 4 : 0)
+    if (total < headerLength) return -1
+
+    let payloadLength: number
+    if (shortLength < 126) {
+      payloadLength = shortLength
+    } else if (shortLength === 126) {
+      const b2 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        2,
+      )
+      const b3 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        3,
+      )
+      payloadLength = (b2 << 8) | b3
+      if (payloadLength < 126) return -1
+    } else {
+      const b2 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        2,
+      )
+      if ((b2 & 0x80) !== 0) return -1
+
+      const b3 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        3,
+      )
+      const b4 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        4,
+      )
+      const b5 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        5,
+      )
+      const high = ((b2 << 24) | (b3 << 16) | (b4 << 8) | b5) >>> 0
+      if (high > 0x1fffff) return -1
+
+      const b6 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        6,
+      )
+      const b7 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        7,
+      )
+      const b8 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        8,
+      )
+      const b9 = WebSocketFrameDecoder.byteAcross(
+        prefixBytes,
+        prefixStart,
+        prefixLength,
+        incomingBytes,
+        incomingStart,
+        9,
+      )
+      const low = ((b6 << 24) | (b7 << 16) | (b8 << 8) | b9) >>> 0
+      payloadLength = high * 0x100000000 + low
+      if (payloadLength <= 0xffff) return -1
+    }
+
+    if (payloadLength > this.maxFramePayloadLength) return -1
+
+    const frameLength = headerLength + payloadLength
+    if (total < frameLength) return -1
+
+    return frameLength
+  }
+
+  /**
+   * Reads one byte at a logical offset spanning prefix and incoming
+   * @param prefixBytes backing array for prefix
+   * @param prefixStart readable start in prefixBytes
+   * @param prefixLength readable bytes in prefix
+   * @param incomingBytes backing array for incoming
+   * @param incomingStart readable start in incomingBytes
+   * @param offset logical byte offset from the start of prefix
+   */
+  private static byteAcross(
+    prefixBytes: Uint8Array,
+    prefixStart: number,
+    prefixLength: number,
+    incomingBytes: Uint8Array,
+    incomingStart: number,
+    offset: number,
+  ): number {
+    return offset < prefixLength
+      ? (prefixBytes[prefixStart + offset] ?? 0)
+      : (incomingBytes[incomingStart + (offset - prefixLength)] ?? 0)
   }
 
   /**
@@ -293,7 +469,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     if (this.inPlace) return this.sliceFrame(head, input, length)
     if (!head.masked) {
       const payload = input.readBytes(length)
-      return this.createFrame(head, ByteBuf.wrap(payload), payload)
+      return this.createFrame(head, ByteBuf.wrap(payload), payload, false)
     }
 
     const payload = WebSocketFrameDecoder.unmask(
@@ -302,7 +478,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       length,
     )
     input.readerIndex = start + headerLength + length
-    return this.createFrame(head, ByteBuf.wrap(payload), payload)
+    return this.createFrame(head, ByteBuf.wrap(payload), payload, false)
   }
 
   /**
@@ -316,8 +492,9 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     input: ByteBuf,
     length: number,
   ): WebSocketFrame {
+    let ascii = length === 0
     if (head.masked) {
-      WebSocketFrameDecoder.unmaskInPlace(
+      ascii = WebSocketFrameDecoder.unmaskInPlace(
         input.array,
         input.arrayOffset + input.readerIndex,
         length,
@@ -325,11 +502,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       input.skipBytes(4)
     }
 
-    return this.createFrame(head, input.readSlice(length), null)
+    return this.createFrame(head, input.readSlice(length), null, ascii)
   }
 
   /**
-   * Unmasks a payload without copying it
+   * Unmasks a payload without copying it and reports whether every byte is 7-bit ASCII
    * @param bytes the input's backing bytes
    * @param keyAt where the masking key starts
    * @param length payload bytes after the key
@@ -338,19 +515,22 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     bytes: Uint8Array,
     keyAt: number,
     length: number,
-  ): void {
+  ): boolean {
     const first = bytes[keyAt] ?? 0
     const second = bytes[keyAt + 1] ?? 0
     const third = bytes[keyAt + 2] ?? 0
     const fourth = bytes[keyAt + 3] ?? 0
     const start = keyAt + 4
+    let high = 0
 
-    if (length >= 32) {
+    if (length >= 256) {
       const absStart = bytes.byteOffset + start
       const head = (4 - (absStart & 3)) & 3
       for (let index = 0; index < head; index++) {
         const part = index === 0 ? first : index === 1 ? second : third
-        bytes[start + index] = (bytes[start + index] ?? 0) ^ part
+        const out = (bytes[start + index] ?? 0) ^ part
+        bytes[start + index] = out
+        high |= out
       }
 
       const r0 =
@@ -366,18 +546,23 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
         : ((r0 << 24) | (r1 << 16) | (r2 << 8) | r3) >>> 0
       const words = (length - head) >>> 2
       const view = new Uint32Array(bytes.buffer, absStart + head, words)
+      let wordHigh = 0
       for (let index = 0; index < words; index++) {
-        view[index] = (view[index] ?? 0) ^ word
+        const out = (view[index] ?? 0) ^ word
+        view[index] = out
+        wordHigh |= out
       }
 
       for (let index = head + (words << 2); index < length; index++) {
         const byte = index & 3
         const part =
           byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
-        bytes[start + index] = (bytes[start + index] ?? 0) ^ part
+        const out = (bytes[start + index] ?? 0) ^ part
+        bytes[start + index] = out
+        high |= out
       }
 
-      return
+      return (high & 0x80) === 0 && (wordHigh & 0x80808080) === 0
     }
 
     const whole = length - (length & 3)
@@ -385,18 +570,27 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     let index = 0
     for (; index < whole; index += 4) {
       const at = start + index
-      bytes[at] = (bytes[at] ?? 0) ^ first
-      bytes[at + 1] = (bytes[at + 1] ?? 0) ^ second
-      bytes[at + 2] = (bytes[at + 2] ?? 0) ^ third
-      bytes[at + 3] = (bytes[at + 3] ?? 0) ^ fourth
+      const b0 = (bytes[at] ?? 0) ^ first
+      const b1 = (bytes[at + 1] ?? 0) ^ second
+      const b2 = (bytes[at + 2] ?? 0) ^ third
+      const b3 = (bytes[at + 3] ?? 0) ^ fourth
+      bytes[at] = b0
+      bytes[at + 1] = b1
+      bytes[at + 2] = b2
+      bytes[at + 3] = b3
+      high |= b0 | b1 | b2 | b3
     }
 
     for (; index < length; index++) {
       const byte = index & 3
       const part =
         byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
-      bytes[start + index] = (bytes[start + index] ?? 0) ^ part
+      const out = (bytes[start + index] ?? 0) ^ part
+      bytes[start + index] = out
+      high |= out
     }
+
+    return (high & 0x80) === 0
   }
 
   /**
@@ -418,7 +612,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     const payload = new Uint8Array(length)
     const whole = length - (length & 3)
 
-    if (length >= 32) {
+    if (length >= 256) {
       const absStart = bytes.byteOffset + start
       if ((absStart & 3) === 0) {
         const words = length >>> 2
@@ -586,11 +780,13 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
    * @param head unpacked header bits
    * @param content payload, already unmasked
    * @param bytes the same payload as an array, or null
+   * @param ascii true if every payload byte is already proven to be 7-bit ASCII
    */
   private createFrame(
     head: FrameHead,
     content: ByteBuf,
     bytes: Uint8Array | null,
+    ascii: boolean,
   ): WebSocketFrame {
     const final = head.finalFragment
 
@@ -603,7 +799,10 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
 
     switch (head.opcode) {
       case WebSocketOpcode.TEXT:
-        this.checkText(bytes ?? content.toUint8Array(), final)
+        if (!(ascii && final && !this.textual)) {
+          this.checkText(bytes ?? content.toUint8Array(), final)
+        }
+
         this.textual = !final
         return new TextWebSocketFrame(content, final)
       case WebSocketOpcode.BINARY:

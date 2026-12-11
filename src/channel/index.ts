@@ -167,6 +167,11 @@ export class Channel {
   private static readonly inboundPool: ByteBufPool = new ByteBufPool(0)
 
   /**
+   * Shared console logger used if no logger is supplied
+   */
+  private static readonly defaultLogger: Logger = new ConsoleLogger()
+
+  /**
    * Unique within the process, handy in logs
    */
   public readonly id: number
@@ -287,6 +292,16 @@ export class Channel {
   private reported: boolean
 
   /**
+   * Whether a writability notification microtask is already queued
+   */
+  private writabilityQueued: boolean
+
+  /**
+   * Bound callback delivering queued writability changes, or null
+   */
+  private writabilityCallback: (() => void) | null
+
+  /**
    * Whether reads are paused for backed up writes
    */
   private choked: boolean
@@ -311,7 +326,7 @@ export class Channel {
    * @param options limits, logger and outbound side
    */
   public constructor(transport: Transport, options: ChannelOptions = {}) {
-    const logger = options.logger ?? new ConsoleLogger()
+    const logger = options.logger ?? Channel.defaultLogger
     const build = options.outbound ?? StreamOutbound.of
 
     this.id = Channel.nextId++
@@ -335,6 +350,8 @@ export class Channel {
     this.shutting = false
     this.finished = false
     this.reported = true
+    this.writabilityQueued = false
+    this.writabilityCallback = null
     this.choked = false
     this.inbound = null
     this.readEnd = null
@@ -558,6 +575,28 @@ export class Channel {
 
     try {
       this.outbound.write(bytes)
+    } catch (error) {
+      this.pipeline.fireExceptionCaught(error)
+      return
+    }
+
+    this.outbound.flush()
+  }
+
+  /**
+   * Sends immutable bytes encoded once straight to the socket without staging
+   * @param bytes whole frames, never changed afterwards
+   */
+  public sendShared(bytes: Uint8Array): void {
+    if (this.finished) return
+
+    if (this.outbound.writeShared === undefined) {
+      this.send(bytes)
+      return
+    }
+
+    try {
+      this.outbound.writeShared(bytes)
     } catch (error) {
       this.pipeline.fireExceptionCaught(error)
       return
@@ -940,7 +979,11 @@ export class Channel {
    * Tells the pipeline and anyone waiting that writability changed
    */
   private writabilityChanged(): void {
-    queueMicrotask((): void => {
+    if (this.writabilityQueued) return
+
+    this.writabilityQueued = true
+    this.writabilityCallback ??= (): void => {
+      this.writabilityQueued = false
       if (this.finished) return
 
       const writable = this.outbound.isWritable
@@ -954,7 +997,8 @@ export class Channel {
       for (const waiter of this.writableWaiters.splice(0)) {
         waiter.resolve(undefined)
       }
-    })
+    }
+    queueMicrotask(this.writabilityCallback)
   }
 
   /**

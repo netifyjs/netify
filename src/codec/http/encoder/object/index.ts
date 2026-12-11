@@ -22,6 +22,22 @@ export abstract class HttpObjectEncoder<
   M extends HttpMessage,
 > extends MessageToByteEncoder<M | HttpContent> {
   /**
+   * Wire CRLF terminator for chunk frames
+   */
+  private static readonly crlf: Uint8Array = Uint8Array.of(0x0d, 0x0a)
+
+  /**
+   * Wire final empty chunk without trailers
+   */
+  private static readonly finalChunk: Uint8Array = Uint8Array.of(
+    0x30,
+    0x0d,
+    0x0a,
+    0x0d,
+    0x0a,
+  )
+
+  /**
    * Whether a message is half written
    */
   private state: EncoderState
@@ -102,6 +118,11 @@ export abstract class HttpObjectEncoder<
     this.head = null
     this.headersLength = -1
 
+    if (message instanceof HttpContent) {
+      this.encodeContentTo(context, message)
+      return
+    }
+
     if (
       context.writesToSocket &&
       this.state === 'initial' &&
@@ -137,6 +158,95 @@ export abstract class HttpObjectEncoder<
     }
 
     context.write(this.encode(context, message))
+  }
+
+  /**
+   * Forwards plain or chunked content buffers without copying payload bytes
+   * @param context where bytes go
+   * @param message content chunk or last content chunk
+   */
+  private encodeContentTo(context: HandlerContext, message: HttpContent): void {
+    if (this.state === 'initial') {
+      throw new EncoderError('Content is unexpected')
+    }
+
+    const content = message.content
+    const size = content.readableBytes
+    const ending = message instanceof LastHttpContent
+
+    if (this.state === 'plain') {
+      if (size > 0) context.write(content)
+      if (ending) this.state = 'initial'
+      return
+    }
+
+    if (size > 0) {
+      this.writeChunkHeader(context, size)
+      context.write(content)
+      this.writeStatic(context, HttpObjectEncoder.crlf)
+    }
+
+    if (ending) {
+      const trailers = message.rawTrailers
+      if (trailers !== null && trailers.size > 0) {
+        const out = ByteBuf.allocate(trailers.size * 32 + 8)
+        out.writeString('0\r\n')
+        this.writeHeaders(out, trailers)
+        context.write(out)
+      } else {
+        this.writeStatic(context, HttpObjectEncoder.finalChunk)
+      }
+
+      this.state = 'initial'
+    }
+  }
+
+  /**
+   * Stages a chunk size header directly onto the socket or writes a small buffer
+   * @param context where bytes go
+   * @param size chunk payload byte count
+   */
+  private writeChunkHeader(context: HandlerContext, size: number): void {
+    const hex = size.toString(16)
+    const total = hex.length + 2
+    if (context.writesToSocket) {
+      const channel = context.channel
+      const offset = channel.reserve(total)
+      if (offset >= 0) {
+        const target = channel.stagingBuffer
+        for (let index = 0; index < hex.length; index++) {
+          target[offset + index] = hex.charCodeAt(index)
+        }
+
+        target[offset + hex.length] = 0x0d
+        target[offset + hex.length + 1] = 0x0a
+        channel.commit()
+        return
+      }
+    }
+
+    const out = ByteBuf.allocate(total)
+    out.writeString(`${hex}\r\n`)
+    context.write(out)
+  }
+
+  /**
+   * Stages fixed wire bytes directly onto the socket or wraps them in a buffer
+   * @param context where bytes go
+   * @param bytes immutable ASCII wire bytes
+   */
+  private writeStatic(context: HandlerContext, bytes: Uint8Array): void {
+    if (context.writesToSocket) {
+      const channel = context.channel
+      const offset = channel.reserve(bytes.length)
+      if (offset >= 0) {
+        ByteBuf.copyBytes(bytes, 0, channel.stagingBuffer, offset, bytes.length)
+        channel.commit()
+        return
+      }
+    }
+
+    context.write(ByteBuf.wrap(bytes))
   }
 
   /**

@@ -450,16 +450,12 @@ export class DatagramOutbound implements Outbound, Flushable {
    */
   private push(): void {
     while (this.count > 0 && this.failure === null) {
-      const contiguous = this.packets.length - this.head
-      const count = Math.min(
-        this.count,
-        contiguous,
-        DatagramOutbound.batchLimit,
-      )
+      const count = Math.min(this.count, DatagramOutbound.batchLimit)
       const sent = this.transport.sendBatch(
         this.packets,
         this.recipients,
         this.head,
+        this.mask,
         count,
       )
       if (sent < 0) {

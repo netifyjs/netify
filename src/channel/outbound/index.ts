@@ -86,6 +86,12 @@ export type Outbound = {
   writeBorrowedRange?(source: Uint8Array, start: number, length: number): void
 
   /**
+   * Queues an immutable byte array by reference without staging
+   * @param bytes shared frame bytes
+   */
+  writeShared?(bytes: Uint8Array): void
+
+  /**
    * Makes room to write into directly and says where it starts, or -1
    * @param size bytes wanted
    */
@@ -164,6 +170,19 @@ type Waiter = {
 }
 
 /**
+ * Transport guaranteed to expose writeRange
+ */
+type RangeTransport = Transport & {
+  /**
+   * Sends part of an array without making a view of it
+   * @param bytes the array
+   * @param offset where to start
+   * @param length how many bytes
+   */
+  writeRange(bytes: Uint8Array, offset: number, length: number): number
+}
+
+/**
  * Outgoing bytes of a stream socket, sent in as few writes as it can
  * @class
  */
@@ -204,6 +223,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Socket the bytes go to
    */
   private readonly transport: Transport
+
+  /**
+   * Transport cast to RangeTransport if writeRange is present, or null
+   */
+  private readonly rangeTransport: RangeTransport | null
 
   /**
    * Water marks, cap and delay
@@ -361,6 +385,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     events: OutboundEvents,
   ) {
     this.transport = transport
+    this.rangeTransport =
+      transport.writeRange !== undefined ? (transport as RangeTransport) : null
     this.limits = limits
     this.events = events
     this.entryBytes = []
@@ -481,6 +507,23 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     }
 
     this.add(source, start, length, true)
+  }
+
+  /**
+   * Queues an immutable byte array by reference without staging
+   * @param bytes shared frame bytes
+   */
+  public writeShared(bytes: Uint8Array): void {
+    const length = bytes.length
+    if (this.failure !== null || length === 0) return
+    if (this.size + length > this.limits.maxPendingBytes) {
+      this.events.failed(new QueueFullError())
+      return
+    }
+
+    this.seal()
+    this.enqueue(bytes, null, false)
+    this.resize(length)
   }
 
   /**
@@ -672,7 +715,10 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     }
 
     this.seal()
-    const view = source.subarray(start, start + length)
+    const view =
+      start === 0 && length === source.length
+        ? source
+        : source.subarray(start, start + length)
     this.enqueue(borrowed ? view.slice() : view, null, false)
     this.resize(length)
   }
@@ -775,11 +821,16 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private attempt(bytes: Uint8Array, offset: number, length: number): number {
     let taken: number
     try {
-      const transport = this.transport
-      taken =
-        transport.writeRange === undefined
-          ? transport.write(bytes.subarray(offset, offset + length))
-          : transport.writeRange(bytes, offset, length)
+      const rangeTransport = this.rangeTransport
+      if (rangeTransport !== null) {
+        taken = rangeTransport.writeRange(bytes, offset, length)
+      } else {
+        const slice =
+          offset === 0 && length === bytes.length
+            ? bytes
+            : bytes.subarray(offset, offset + length)
+        taken = this.transport.write(slice)
+      }
     } catch (cause) {
       this.events.failed(new Error('Write was refused', { cause }))
       return -1
@@ -1079,6 +1130,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.recent = true
     if (this.own === null && alone) {
       this.own = StagingArena.solo(StreamOutbound.stagingLimit)
+      this.watch()
     }
 
     this.seal()

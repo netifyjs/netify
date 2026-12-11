@@ -9,26 +9,6 @@ export type HeaderEntry = readonly [name: string, value: string]
 export type HeaderValue = string | number
 
 /**
- * One header as kept internally
- */
-type StoredHeader = {
-  /**
-   * Lowercased name used for lookups
-   */
-  readonly key: string
-
-  /**
-   * Original spelling, kept for writing out
-   */
-  readonly name: string
-
-  /**
-   * Value as a string
-   */
-  readonly value: string
-}
-
-/**
  * HTTP headers that keep their order, ignore case and allow repeats
  * @class
  */
@@ -86,6 +66,18 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
     ['upgrade', 'upgrade'],
     ['Authorization', 'authorization'],
     ['authorization', 'authorization'],
+    ['Content-Encoding', 'content-encoding'],
+    ['content-encoding', 'content-encoding'],
+    ['Content-Range', 'content-range'],
+    ['content-range', 'content-range'],
+    ['Vary', 'vary'],
+    ['vary', 'vary'],
+    ['ETag', 'etag'],
+    ['etag', 'etag'],
+    ['Cookie', 'cookie'],
+    ['cookie', 'cookie'],
+    ['Set-Cookie', 'set-cookie'],
+    ['set-cookie', 'set-cookie'],
   ])
 
   /**
@@ -109,12 +101,52 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   private static readonly bitConnection: number = 8
 
   /**
-   * Every header in the order it was added
+   * Bit for Content-Encoding in the special header mask
    */
-  private readonly list: StoredHeader[]
+  private static readonly bitContentEncoding: number = 16
 
   /**
-   * Bitmask tracking Content-Length, Transfer-Encoding, Expect and Connection
+   * Bit for Content-Range in the special header mask
+   */
+  private static readonly bitContentRange: number = 32
+
+  /**
+   * Bit for Cache-Control in the special header mask
+   */
+  private static readonly bitCacheControl: number = 64
+
+  /**
+   * Bit for Content-Type in the special header mask
+   */
+  private static readonly bitContentType: number = 128
+
+  /**
+   * Bit for Vary in the special header mask
+   */
+  private static readonly bitVary: number = 256
+
+  /**
+   * Bit for ETag in the special header mask
+   */
+  private static readonly bitEtag: number = 512
+
+  /**
+   * Lowercased header names in insertion order
+   */
+  private readonly keys: string[]
+
+  /**
+   * Original header spellings lined up with keys
+   */
+  private readonly headerNames: string[]
+
+  /**
+   * Header values lined up with keys
+   */
+  private readonly values: string[]
+
+  /**
+   * Bitmask tracking presence of common lookup headers
    */
   private special: number
 
@@ -128,7 +160,9 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param entries headers to start with
    */
   public constructor(entries?: Iterable<HeaderEntry>) {
-    this.list = []
+    this.keys = []
+    this.headerNames = []
+    this.values = []
     this.special = 0
     this.wireSize = 0
 
@@ -198,7 +232,7 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * How many entries there are, repeats included
    */
   public get size(): number {
-    return this.list.length
+    return this.keys.length
   }
 
   /**
@@ -234,15 +268,17 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name any case works
    */
   public get(name: string): string | null {
-    const list = this.list
-    if (list.length === 0) return null
+    const keys = this.keys
+    const length = keys.length
+    if (length === 0) return null
 
     const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
     const bit = HttpHeaders.bitOf(key)
     if (bit !== 0 && (this.special & bit) === 0) return null
 
-    for (const header of list) {
-      if (header.key === key) return header.value
+    const values = this.values
+    for (let index = 0; index < length; index++) {
+      if (keys[index] === key) return values[index] ?? null
     }
 
     return null
@@ -253,19 +289,21 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name any case works
    */
   public getOnly(name: string): string | null | undefined {
-    const list = this.list
-    if (list.length === 0) return null
+    const keys = this.keys
+    const length = keys.length
+    if (length === 0) return null
 
     const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
     const bit = HttpHeaders.bitOf(key)
     if (bit !== 0 && (this.special & bit) === 0) return null
 
+    const values = this.values
     let found: string | null = null
-    for (const header of list) {
-      if (header.key !== key) continue
+    for (let index = 0; index < length; index++) {
+      if (keys[index] !== key) continue
       if (found !== null) return undefined
 
-      found = header.value
+      found = values[index] ?? ''
     }
 
     return found
@@ -276,14 +314,21 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name any case works
    */
   public getAll(name: string): string[] {
-    const key = name.toLowerCase()
-    const values: string[] = []
+    const keys = this.keys
+    const length = keys.length
+    if (length === 0) return []
 
-    for (const header of this.list) {
-      if (header.key === key) values.push(header.value)
+    const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
+    const bit = HttpHeaders.bitOf(key)
+    if (bit !== 0 && (this.special & bit) === 0) return []
+
+    const values = this.values
+    const matched: string[] = []
+    for (let index = 0; index < length; index++) {
+      if (keys[index] === key) matched.push(values[index] ?? '')
     }
 
-    return values
+    return matched
   }
 
   /**
@@ -300,24 +345,29 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param token what to look for, such as close
    */
   public hasToken(name: string, token: string): boolean {
-    const list = this.list
-    if (list.length === 0) return false
+    const keys = this.keys
+    const length = keys.length
+    if (length === 0) return false
 
     const key = HttpHeaders.knownNames.get(name) ?? name.toLowerCase()
     const bit = HttpHeaders.bitOf(key)
     if (bit !== 0 && (this.special & bit) === 0) return false
 
-    const wanted = token.toLowerCase()
+    const values = this.values
+    const tokenLength = token.length
+    for (let index = 0; index < length; index++) {
+      if (keys[index] !== key) continue
 
-    for (const header of list) {
-      if (header.key !== key) continue
-      const value = header.value
-      if (value.length === wanted.length) {
-        if (value.toLowerCase() === wanted) return true
+      const value = values[index] ?? ''
+      if (value.length === tokenLength) {
+        if (HttpHeaders.equalsIgnoreCase(value, 0, tokenLength, token)) {
+          return true
+        }
+
         continue
       }
 
-      if (HttpHeaders.listHas(value, wanted)) return true
+      if (HttpHeaders.listHas(value, token)) return true
     }
 
     return false
@@ -326,15 +376,33 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
   /**
    * Whether a comma separated value holds a token, ignoring case and spaces
    * @param value the header value
-   * @param wanted a lowercase token
+   * @param token target token to match
    */
-  private static listHas(value: string, wanted: string): boolean {
+  private static listHas(value: string, token: string): boolean {
+    const total = value.length
     let start = 0
 
-    while (start <= value.length) {
+    while (start <= total) {
       let end = value.indexOf(',', start)
-      if (end === -1) end = value.length
-      if (HttpHeaders.trim(value.slice(start, end)).toLowerCase() === wanted) {
+      if (end === -1) end = total
+
+      let tokenStart = start
+      let tokenEnd = end
+      while (
+        tokenStart < tokenEnd &&
+        HttpHeaders.isBlank(value.charCodeAt(tokenStart))
+      ) {
+        tokenStart += 1
+      }
+
+      while (
+        tokenEnd > tokenStart &&
+        HttpHeaders.isBlank(value.charCodeAt(tokenEnd - 1))
+      ) {
+        tokenEnd -= 1
+      }
+
+      if (HttpHeaders.equalsIgnoreCase(value, tokenStart, tokenEnd, token)) {
         return true
       }
 
@@ -342,6 +410,34 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
     }
 
     return false
+  }
+
+  /**
+   * Compares a slice of text against a target token ignoring ASCII case
+   * @param text full string to read from
+   * @param start slice start offset
+   * @param end slice end offset
+   * @param target token to compare against
+   */
+  private static equalsIgnoreCase(
+    text: string,
+    start: number,
+    end: number,
+    target: string,
+  ): boolean {
+    const length = target.length
+    if (end - start !== length) return false
+
+    for (let index = 0; index < length; index++) {
+      let left = text.charCodeAt(start + index)
+      let right = target.charCodeAt(index)
+      if (left === right) continue
+      if (left >= 0x41 && left <= 0x5a) left |= 0x20
+      if (right >= 0x41 && right <= 0x5a) right |= 0x20
+      if (left !== right) return false
+    }
+
+    return true
   }
 
   /**
@@ -418,24 +514,28 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
       const kind = HttpHeaders.classifyValue(text)
       if (kind === 0) throw new TypeError('Header value is invalid')
 
-      const list = this.list
+      const keys = this.keys
+      const headerNames = this.headerNames
+      const values = this.values
       const bit = HttpHeaders.bitOf(key)
       if (bit === 0 || (this.special & bit) !== 0) {
         let replaced = false
         let delta = 0
-        for (let index = 0; index < list.length; index++) {
-          const entry = list[index]
-          if (entry?.key !== key) continue
+        for (let index = 0; index < keys.length; index++) {
+          if (keys[index] !== key) continue
+          const oldName = headerNames[index] ?? ''
+          const oldValue = values[index] ?? ''
           if (!replaced) {
             delta =
-              name.length +
-              text.length -
-              (entry.name.length + entry.value.length)
-            list[index] = { key, name, value: text }
+              name.length + text.length - (oldName.length + oldValue.length)
+            headerNames[index] = name
+            values[index] = text
             replaced = true
           } else {
-            delta -= entry.name.length + entry.value.length + 4
-            list.splice(index, 1)
+            delta -= oldName.length + oldValue.length + 4
+            keys.splice(index, 1)
+            headerNames.splice(index, 1)
+            values.splice(index, 1)
             index -= 1
           }
         }
@@ -471,9 +571,14 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
     if (bit !== 0 && (this.special & bit) === 0) return this
 
     let removed = false
-    for (let index = this.list.length - 1; index >= 0; index--) {
-      if (this.list[index]?.key === key) {
-        this.list.splice(index, 1)
+    const keys = this.keys
+    const headerNames = this.headerNames
+    const values = this.values
+    for (let index = keys.length - 1; index >= 0; index--) {
+      if (keys[index] === key) {
+        keys.splice(index, 1)
+        headerNames.splice(index, 1)
+        values.splice(index, 1)
         removed = true
       }
     }
@@ -490,7 +595,9 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * Empties the lot
    */
   public clear(): this {
-    this.list.length = 0
+    this.keys.length = 0
+    this.headerNames.length = 0
+    this.values.length = 0
     this.special = 0
     this.wireSize = 0
     return this
@@ -501,9 +608,12 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    */
   public names(): string[] {
     const seen = new Map<string, string>()
+    const keys = this.keys
+    const headerNames = this.headerNames
 
-    for (const header of this.list) {
-      if (!seen.has(header.key)) seen.set(header.key, header.name)
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index] ?? ''
+      if (!seen.has(key)) seen.set(key, headerNames[index] ?? '')
     }
 
     return [...seen.values()]
@@ -513,10 +623,16 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * Every name and value pair, repeats included
    */
   public entries(): HeaderEntry[] {
-    return this.list.map((header: StoredHeader): HeaderEntry => [
-      header.name,
-      header.value,
-    ])
+    const length = this.keys.length
+    const headerNames = this.headerNames
+    const values = this.values
+    const result = new Array<HeaderEntry>(length)
+
+    for (let index = 0; index < length; index++) {
+      result[index] = [headerNames[index] ?? '', values[index] ?? '']
+    }
+
+    return result
   }
 
   /**
@@ -524,9 +640,12 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    */
   public serialize(): string {
     let text = ''
+    const length = this.keys.length
+    const headerNames = this.headerNames
+    const values = this.values
 
-    for (const header of this.list) {
-      text += `${header.name}: ${header.value}\r\n`
+    for (let index = 0; index < length; index++) {
+      text += `${headerNames[index] ?? ''}: ${values[index] ?? ''}\r\n`
     }
 
     return text
@@ -546,9 +665,12 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    */
   public writeWire(target: Uint8Array, offset: number): number {
     let cursor = offset
+    const length = this.keys.length
+    const headerNames = this.headerNames
+    const values = this.values
 
-    for (const header of this.list) {
-      const name = header.name
+    for (let index = 0; index < length; index++) {
+      const name = headerNames[index] ?? ''
       for (let char = 0; char < name.length; char++) {
         target[cursor++] = name.charCodeAt(char)
       }
@@ -556,7 +678,7 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
       target[cursor++] = 0x3a
       target[cursor++] = 0x20
 
-      const value = header.value
+      const value = values[index] ?? ''
       for (let char = 0; char < value.length; char++) {
         target[cursor++] = value.charCodeAt(char)
       }
@@ -573,8 +695,12 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    */
   public copy(): HttpHeaders {
     const clone = new HttpHeaders()
-    const target = clone.list
-    for (const entry of this.list) target.push(entry)
+    const length = this.keys.length
+    for (let index = 0; index < length; index++) {
+      clone.keys.push(this.keys[index] ?? '')
+      clone.headerNames.push(this.headerNames[index] ?? '')
+      clone.values.push(this.values[index] ?? '')
+    }
 
     clone.special = this.special
     clone.wireSize = this.wireSize
@@ -601,7 +727,9 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
     value: string,
     ascii: boolean,
   ): void {
-    this.list.push({ key, name, value })
+    this.keys.push(key)
+    this.headerNames.push(name)
+    this.values.push(value)
     this.special |= HttpHeaders.bitOf(key)
     if (this.wireSize >= 0) {
       this.wireSize = ascii
@@ -615,16 +743,19 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    */
   private recomputeWire(): void {
     let total = 0
-    for (const header of this.list) {
-      const value = header.value
-      for (let index = 0; index < value.length; index++) {
-        if (value.charCodeAt(index) > 0x7f) {
+    const length = this.keys.length
+    const headerNames = this.headerNames
+    const values = this.values
+    for (let index = 0; index < length; index++) {
+      const value = values[index] ?? ''
+      for (let char = 0; char < value.length; char++) {
+        if (value.charCodeAt(char) > 0x7f) {
           this.wireSize = -1
           return
         }
       }
 
-      total += header.name.length + value.length + 4
+      total += (headerNames[index]?.length ?? 0) + value.length + 4
     }
 
     this.wireSize = total
@@ -673,6 +804,18 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
         return HttpHeaders.bitExpect
       case 'connection':
         return HttpHeaders.bitConnection
+      case 'content-encoding':
+        return HttpHeaders.bitContentEncoding
+      case 'content-range':
+        return HttpHeaders.bitContentRange
+      case 'cache-control':
+        return HttpHeaders.bitCacheControl
+      case 'content-type':
+        return HttpHeaders.bitContentType
+      case 'vary':
+        return HttpHeaders.bitVary
+      case 'etag':
+        return HttpHeaders.bitEtag
       default:
         return 0
     }

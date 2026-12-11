@@ -69,7 +69,7 @@ export class DatagramChannel extends Channel {
     this.sender = outbound
     this.pooled = pooled
     this.spare = null
-    this.senders = new Array<PacketAddress | undefined>(256)
+    this.senders = new Array<PacketAddress | undefined>(4096)
     this.bursting = false
     this.burstEnd = (): void => {
       this.bursting = false
@@ -240,7 +240,7 @@ export class DatagramChannel extends Channel {
    * @param port the sender's port
    */
   private senderOf(hostname: string, port: number): PacketAddress {
-    const slot = port & 255
+    const slot = port & 4095
     const cached = this.senders[slot]
     if (cached?.port === port && cached.hostname === hostname) return cached
 
