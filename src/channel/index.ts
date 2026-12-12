@@ -23,8 +23,13 @@ export {
   OutboundHandlerAdapter,
 } from './handler/index.ts'
 export type { ChannelSetup } from './setup/index.ts'
-export { ChannelGroup } from './group/index.ts'
-export type { ChannelMatcher } from './group/index.ts'
+export { ChannelGroup, SlowConsumerGuard } from './group/index.ts'
+export type {
+  ChannelGroupOptions,
+  ChannelMatcher,
+  SlowConsumerOptions,
+  SlowConsumerPolicy,
+} from './group/index.ts'
 export type {
   ChannelHandler,
   DuplexHandler,

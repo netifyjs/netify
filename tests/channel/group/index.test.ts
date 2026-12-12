@@ -16,12 +16,34 @@ import { FakeTransport } from '../../fixtures/transport/index.ts'
  */
 const createChannel = (
   transport: FakeTransport = new FakeTransport(),
+  highWaterMark?: number,
+  lowWaterMark?: number,
 ): Channel => {
   const channel = new Channel(transport, {
     /**
      * No log noise in the output
      */
     logger: new MemoryLogger(),
+    ...(highWaterMark !== undefined
+      ? {
+          /**
+           * Low ceiling so tests can back it up easily
+           */
+          highWaterMark,
+          /**
+           * Short drain wait on stalled test sockets
+           */
+          closeTimeout: 10,
+        }
+      : {}),
+    ...(lowWaterMark !== undefined
+      ? {
+          /**
+           * Floor below the high water mark
+           */
+          lowWaterMark,
+        }
+      : {}),
   })
 
   channel.activate()
@@ -188,5 +210,147 @@ describe('ChannelGroup', (): void => {
 
     expect<number[]>(firstTransport.written()).toEqual([1, 2, 3, 4, 3, 4])
     expect<number[]>(secondTransport.written()).toEqual([1, 2, 3, 4, 2, 3])
+  })
+
+  test('drops frames for unwritable members, resets after draining and closes at maxDrops', async (): Promise<void> => {
+    const fastTransport = new FakeTransport()
+    const slowTransport = new FakeTransport(0)
+    const fast = createChannel(fastTransport)
+    const slow = createChannel(slowTransport, 4, 2)
+    const events: string[] = []
+    const group = new ChannelGroup({
+      /**
+       * Drop frames while backed up and close after three in a row
+       */
+      slowConsumer: {
+        /**
+         * Skip unwritable channels
+         */
+        policy: 'drop',
+        /**
+         * Close on the third consecutive drop
+         */
+        maxDrops: 3,
+        /**
+         * Record every slow action
+         */
+        onSlow: (
+          channel: Channel,
+          action: 'drop' | 'close',
+          drops: number,
+        ): void => {
+          events.push(`${String(channel.id)}:${action}:${String(drops)}`)
+        },
+      },
+    })
+      .add(fast)
+      .add(slow)
+
+    slow.send(new TextEncoder().encode('full!'))
+    await Bun.sleep(0)
+    expect<boolean>(slow.isWritable).toBe(false)
+
+    expect<number>(group.broadcast(ByteBuf.fromString('a'))).toBe(1)
+    expect<number>(group.broadcastExcept(ByteBuf.fromString('b'), fast)).toBe(0)
+    expect<number>(group.dropped).toBe(2)
+
+    slowTransport.budget = Number.POSITIVE_INFINITY
+    slow.drained()
+    await slow.flushed()
+    expect<boolean>(slow.isWritable).toBe(true)
+
+    expect<number>(group.broadcast(ByteBuf.fromString('c'))).toBe(2)
+    await slow.flushed()
+
+    slowTransport.budget = 0
+    slow.send(new TextEncoder().encode('back!'))
+    await Bun.sleep(0)
+    expect<boolean>(slow.isWritable).toBe(false)
+
+    group.writeAndFlush(ByteBuf.fromString('d'))
+    expect<number>(
+      group.broadcastWhere(ByteBuf.fromString('e'), (): boolean => true),
+    ).toBe(1)
+    expect<number>(group.broadcast(ByteBuf.fromString('f'))).toBe(1)
+    await slow.closed
+    await fast.flushed()
+
+    expect<string>(fastTransport.text()).toBe('acdef')
+    expect<number>(group.dropped).toBe(5)
+    expect<number>(group.closedSlow).toBe(1)
+    expect<boolean>(group.has(slow)).toBe(false)
+    expect<boolean>(slowTransport.ended).toBe(true)
+    expect<string[]>(events).toEqual([
+      `${String(slow.id)}:drop:1`,
+      `${String(slow.id)}:drop:2`,
+      `${String(slow.id)}:drop:1`,
+      `${String(slow.id)}:drop:2`,
+      `${String(slow.id)}:close:3`,
+    ])
+  })
+
+  test('closes unwritable members immediately under the close policy and checks options', async (): Promise<void> => {
+    const fastTransport = new FakeTransport()
+    const slowTransport = new FakeTransport(0)
+    const fast = createChannel(fastTransport)
+    const slow = createChannel(slowTransport, 4, 2)
+    const events: string[] = []
+    const group = new ChannelGroup({
+      /**
+       * Close backed-up channels on the first blocked send
+       */
+      slowConsumer: {
+        /**
+         * Disconnect unwritable members right away
+         */
+        policy: 'close',
+        /**
+         * Record the close and throw to verify isolation
+         */
+        onSlow: (
+          channel: Channel,
+          action: 'drop' | 'close',
+          drops: number,
+        ): void => {
+          events.push(`${String(channel.id)}:${action}:${String(drops)}`)
+          throw new Error('Hook failed')
+        },
+      },
+    })
+      .add(fast)
+      .add(slow)
+
+    slow.send(new TextEncoder().encode('full!'))
+    expect<boolean>(slow.isWritable).toBe(false)
+
+    expect<number>(group.broadcast(ByteBuf.fromString('hi'))).toBe(1)
+    await slow.closed
+    await fast.flushed()
+
+    expect<string>(fastTransport.text()).toBe('hi')
+    expect<number>(group.dropped).toBe(0)
+    expect<number>(group.closedSlow).toBe(1)
+    expect<boolean>(group.has(slow)).toBe(false)
+    expect<boolean>(slowTransport.ended).toBe(true)
+    expect<string[]>(events).toEqual([`${String(slow.id)}:close:1`])
+
+    expect<() => ChannelGroup>(
+      (): ChannelGroup =>
+        new ChannelGroup({
+          /**
+           * Reject negative drop limits
+           */
+          slowConsumer: {
+            /**
+             * Drop policy with bad cap
+             */
+            policy: 'drop',
+            /**
+             * Negative cap
+             */
+            maxDrops: -1,
+          },
+        }),
+    ).toThrow('Drop limit is invalid')
   })
 })

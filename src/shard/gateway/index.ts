@@ -1,11 +1,25 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import type { Channel } from '../../channel/index.ts'
+import {
+  SlowConsumerGuard,
+  type SlowConsumerOptions,
+} from '../../channel/group/slow/index.ts'
 import type { ShardLink } from '../link/index.ts'
 
 /**
  * A shard joining or leaving a topic, as it crosses the link
  */
 type Change = readonly [topic: string, joined: boolean]
+
+/**
+ * Settings for a shard gateway
+ */
+export type GatewayOptions = {
+  /**
+   * Backpressure policy for unwritable local channels
+   */
+  readonly slowConsumer?: SlowConsumerOptions
+}
 
 /**
  * Counts since the gateway was made
@@ -30,6 +44,11 @@ export type GatewayStats = {
    * Frames written to local channels
    */
   readonly delivered: number
+
+  /**
+   * Frames dropped for unwritable local channels
+   */
+  readonly dropped: number
 }
 
 /**
@@ -123,6 +142,16 @@ export class Gateway {
   private readonly left: (shard: number) => void
 
   /**
+   * Policy guard for unwritable local channels, or null
+   */
+  private readonly slow: SlowConsumerGuard | null
+
+  /**
+   * Bound eviction callback for slow closes
+   */
+  private readonly evict: (channel: Channel) => void
+
+  /**
    * Tries the owed shards again, or null
    */
   private timer: Timer | null
@@ -145,9 +174,12 @@ export class Gateway {
   /**
    * Listens for publishes from other shards
    * @param link the shard's link
+   * @param options gateway settings
    */
-  public constructor(link: ShardLink) {
+  public constructor(link: ShardLink, options: GatewayOptions = {}) {
     if (link.relays) throw new Error('Link already has a gateway')
+
+    const slow = SlowConsumerGuard.from(options.slowConsumer)
 
     this.link = link
     this.topics = new Map<string, Set<Channel>>()
@@ -158,6 +190,10 @@ export class Gateway {
     this.unsyncedShards = new Set<number>()
     this.owed = new Set<number>()
     this.targets = []
+    this.slow = slow
+    this.evict = (channel: Channel): void => {
+      this.forget(channel)
+    }
     this.timer = null
     this.lost = (shard: number): void => {
       this.clearRemote(shard)
@@ -242,10 +278,12 @@ export class Gateway {
    * @param topic the topic
    */
   public unsubscribe(channel: Channel, topic: string): boolean {
-    const removed = this.channels.get(channel)?.delete(topic) ?? false
-    if (removed) this.leave(channel, topic)
+    const joined = this.channels.get(channel)
+    if (!joined?.delete(topic)) return false
 
-    return removed
+    this.leave(channel, topic)
+    if (joined.size === 0) this.slow?.forget(channel)
+    return true
   }
 
   /**
@@ -281,6 +319,7 @@ export class Gateway {
       channels: this.channels.size,
       published: this.published,
       delivered: this.delivered,
+      dropped: this.slow?.dropped ?? 0,
     }
   }
 
@@ -308,20 +347,42 @@ export class Gateway {
 
     if (members === null && targets.length === 0) return 0
 
-    const payload =
-      bytes instanceof ByteBuf
-        ? bytes.sharesBacking
-          ? bytes.toUint8Array().slice()
-          : bytes.toUint8Array()
-        : bytes
+    if (targets.length > 0) {
+      const payload = Gateway.bytesOf(bytes)
+      this.link.relay(targets, topic, payload)
+      if (members === null) return 0
 
-    if (targets.length > 0) this.link.relay(targets, topic, payload)
+      return this.deliverTo(members, payload)
+    }
+
     if (members === null) return 0
 
-    for (const channel of members) channel.send(payload)
+    const slow = this.slow
+    if (slow === null) {
+      const payload = Gateway.bytesOf(bytes)
+      for (const channel of members) channel.send(payload)
 
-    this.delivered += members.length
-    return members.length
+      this.delivered += members.length
+      return members.length
+    }
+
+    let payload: Uint8Array | null = null
+    let count = 0
+    for (const channel of members) {
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.evict)
+      ) {
+        continue
+      }
+
+      payload ??= Gateway.bytesOf(bytes)
+      channel.send(payload)
+      count += 1
+    }
+
+    this.delivered += count
+    return count
   }
 
   /**
@@ -348,6 +409,7 @@ export class Gateway {
     this.remoteByTopic.clear()
     this.unsyncedShards.clear()
     this.owed.clear()
+    this.slow?.clear()
   }
 
   /**
@@ -422,6 +484,8 @@ export class Gateway {
    * @param channel just closed
    */
   private forget(channel: Channel): void {
+    this.slow?.forget(channel)
+
     const joined = this.channels.get(channel)
     if (joined === undefined) return
 
@@ -551,9 +615,48 @@ export class Gateway {
     const members = this.snapshotOf(topic)
     if (members === null) return 0
 
-    for (const channel of members) channel.send(bytes)
+    return this.deliverTo(members, bytes)
+  }
 
-    this.delivered += members.length
-    return members.length
+  /**
+   * Sends a ready payload to local subscribers
+   * @param members snapshot of local channels
+   * @param bytes frame payload
+   */
+  private deliverTo(members: readonly Channel[], bytes: Uint8Array): number {
+    const slow = this.slow
+    if (slow === null) {
+      for (const channel of members) channel.send(bytes)
+
+      this.delivered += members.length
+      return members.length
+    }
+
+    let count = 0
+    for (const channel of members) {
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.evict)
+      ) {
+        continue
+      }
+
+      channel.send(bytes)
+      count += 1
+    }
+
+    this.delivered += count
+    return count
+  }
+
+  /**
+   * Extracts raw bytes from a frame, copying pooled backing memory
+   * @param bytes whole frame
+   */
+  private static bytesOf(bytes: Uint8Array | ByteBuf): Uint8Array {
+    if (!(bytes instanceof ByteBuf)) return bytes
+
+    const view = bytes.toUint8Array()
+    return bytes.sharesBacking ? view.slice() : view
   }
 }

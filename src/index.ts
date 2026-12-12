@@ -46,10 +46,12 @@ export {
   QueueFullError,
   ShutdownEvent,
   SimpleInboundHandler,
+  SlowConsumerGuard,
   SocketTransport,
   StreamOutbound,
 } from './channel/index.ts'
 export type {
+  ChannelGroupOptions,
   ChannelHandler,
   DuplexHandler,
   InboundHandler,
@@ -65,6 +67,8 @@ export type {
   OutboundHandler,
   OutboundLimits,
   Outcome,
+  SlowConsumerOptions,
+  SlowConsumerPolicy,
   Transport,
 } from './channel/index.ts'
 export {
@@ -245,6 +249,7 @@ export type {
   Discovery,
   DnsDiscoveryOptions,
   FileDiscoveryOptions,
+  GatewayOptions,
   GatewayStats,
   ListedShard,
   RedisDiscoveryOptions,
@@ -314,3 +319,16 @@ export type {
 } from './serve/index.ts'
 export { Shutdown } from './shutdown/index.ts'
 export type { ShutdownOptions, ShutdownTarget } from './shutdown/index.ts'
+export { EventLoopMonitor, OverloadHandler } from './overload/index.ts'
+export type {
+  EventLoopMonitorOptions,
+  OverloadAction,
+  OverloadHandlerOptions,
+  OverloadSnapshot,
+} from './overload/index.ts'
+export { ChannelPool } from './pool/index.ts'
+export type {
+  ChannelPoolOptions,
+  ChannelPoolStats,
+  PoolAcquireOptions,
+} from './pool/index.ts'

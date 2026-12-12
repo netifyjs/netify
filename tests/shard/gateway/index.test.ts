@@ -1,9 +1,53 @@
 import { describe, expect, test } from 'bun:test'
 
 import { ServerBootstrap } from '../../../src/bootstrap/index.ts'
-import type { Channel } from '../../../src/channel/index.ts'
+import { Channel } from '../../../src/channel/index.ts'
 import { Gateway, ShardLink } from '../../../src/shard/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
+import { MemoryLogger } from '../../fixtures/logger/index.ts'
+import { FakeTransport } from '../../fixtures/transport/index.ts'
+
+/**
+ * Active channel with optional water marks for backpressure tests
+ * @param transport fake socket underneath
+ * @param highWaterMark queued bytes that flip writability off
+ * @param lowWaterMark queued bytes that flip writability back on
+ */
+const createChannel = (
+  transport: FakeTransport,
+  highWaterMark?: number,
+  lowWaterMark?: number,
+): Channel => {
+  const channel = new Channel(transport, {
+    /**
+     * Keeps test output quiet
+     */
+    logger: new MemoryLogger(),
+    ...(highWaterMark !== undefined
+      ? {
+          /**
+           * Low ceiling so tests can fill the queue
+           */
+          highWaterMark,
+          /**
+           * Short drain wait on stalled test sockets
+           */
+          closeTimeout: 10,
+        }
+      : {}),
+    ...(lowWaterMark !== undefined
+      ? {
+          /**
+           * Low mark below the ceiling
+           */
+          lowWaterMark,
+        }
+      : {}),
+  })
+
+  channel.activate()
+  return channel
+}
 
 /**
  * Connects a raw client and resolves with the first bytes it reads
@@ -135,5 +179,129 @@ describe('Gateway', (): void => {
     client.close()
     await server.close()
     await link.close()
+  })
+
+  test('applies drop and close slow consumer policies on local and relayed publishes', async (): Promise<void> => {
+    const base = 24000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const links = [
+      await ShardLink.open({
+        /**
+         * Publishing shard id
+         */
+        id: 0,
+        /**
+         * Cluster peers
+         */
+        peers,
+      }),
+      await ShardLink.open({
+        /**
+         * Receiving shard id
+         */
+        id: 1,
+        /**
+         * Cluster peers
+         */
+        peers,
+      }),
+    ] as const
+    const events: string[] = []
+    const world = new Gateway(links[0])
+    const gateway = new Gateway(links[1], {
+      /**
+       * Drop backed-up frames and close on the second drop
+       */
+      slowConsumer: {
+        /**
+         * Drop frames for unwritable channels
+         */
+        policy: 'drop',
+        /**
+         * Evict on the second consecutive drop
+         */
+        maxDrops: 2,
+        /**
+         * Track slow events
+         */
+        onSlow: (
+          channel: Channel,
+          action: 'drop' | 'close',
+          drops: number,
+        ): void => {
+          events.push(`${String(channel.id)}:${action}:${String(drops)}`)
+        },
+      },
+    })
+    const fastTransport = new FakeTransport()
+    const slowTransport = new FakeTransport(0)
+    const fast = createChannel(fastTransport)
+    const slow = createChannel(slowTransport, 4, 2)
+
+    gateway.subscribe(fast, 'forest')
+    gateway.subscribe(slow, 'forest')
+    gateway.subscribe(slow, 'lobby')
+    slow.send(new TextEncoder().encode('full!'))
+    expect<boolean>(slow.isWritable).toBe(false)
+
+    expect<number>(
+      gateway.publish('forest', new TextEncoder().encode('local:')),
+    ).toBe(1)
+    expect<number>(gateway.stats.dropped).toBe(1)
+
+    await Bun.sleep(50)
+    world.publish('forest', new TextEncoder().encode('remote'))
+    while (fastTransport.text() !== 'local:remote') await Bun.sleep(5)
+    await slow.closed
+
+    expect<number>(gateway.stats.dropped).toBe(2)
+    expect<number>(gateway.subscriberCount('forest')).toBe(1)
+    expect<number>(gateway.subscriberCount('lobby')).toBe(0)
+    expect<boolean>(gateway.isSubscribed(slow, 'forest')).toBe(false)
+    expect<boolean>(gateway.isSubscribed(slow, 'lobby')).toBe(false)
+    expect<boolean>(slowTransport.ended).toBe(true)
+    expect<string[]>(events).toEqual([
+      `${String(slow.id)}:drop:1`,
+      `${String(slow.id)}:close:2`,
+    ])
+
+    gateway.close()
+    world.close()
+    await Promise.all(
+      links.map((link: ShardLink): Promise<void> => link.close()),
+    )
+
+    const soloLink = await ShardLink.open()
+    const strict = new Gateway(soloLink, {
+      /**
+       * Close unwritable subscribers straight away
+       */
+      slowConsumer: {
+        /**
+         * Immediate close on backpressure
+         */
+        policy: 'close',
+      },
+    })
+    const chokedTransport = new FakeTransport(0)
+    const choked = createChannel(chokedTransport, 4, 2)
+
+    strict.subscribe(choked, 'arena')
+    choked.send(new TextEncoder().encode('full!'))
+    expect<number>(
+      strict.publish('arena', new TextEncoder().encode('tick')),
+    ).toBe(0)
+    await choked.closed
+
+    expect<number>(strict.stats.dropped).toBe(0)
+    expect<number>(strict.stats.channels).toBe(0)
+    expect<number>(strict.subscriberCount('arena')).toBe(0)
+    expect<boolean>(chokedTransport.ended).toBe(true)
+
+    strict.close()
+    await soloLink.close()
   })
 })

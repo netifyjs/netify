@@ -1,10 +1,24 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import type { Channel } from '../index.ts'
+import { SlowConsumerGuard, type SlowConsumerOptions } from './slow/index.ts'
+
+export { SlowConsumerGuard } from './slow/index.ts'
+export type { SlowConsumerOptions, SlowConsumerPolicy } from './slow/index.ts'
 
 /**
  * Picks which channels in a group something goes to
  */
 export type ChannelMatcher = (channel: Channel) => boolean
+
+/**
+ * Settings for a channel group
+ */
+export type ChannelGroupOptions = {
+  /**
+   * Backpressure policy for unwritable members
+   */
+  readonly slowConsumer?: SlowConsumerOptions
+}
 
 /**
  * A set of channels you can write to, broadcast to or close together
@@ -17,15 +31,30 @@ export class ChannelGroup implements Iterable<Channel> {
   private readonly channels: Set<Channel>
 
   /**
+   * Policy guard for unwritable members, or null
+   */
+  private readonly slow: SlowConsumerGuard | null
+
+  /**
+   * Bound removal callback for slow closes
+   */
+  private readonly detach: (channel: Channel) => void
+
+  /**
    * Flat member snapshot rebuilt after changes, or null
    */
   private list: Channel[] | null
 
   /**
    * Starts empty
+   * @param options group settings
    */
-  public constructor() {
+  public constructor(options: ChannelGroupOptions = {}) {
     this.channels = new Set<Channel>()
+    this.slow = SlowConsumerGuard.from(options.slowConsumer)
+    this.detach = (channel: Channel): void => {
+      this.remove(channel)
+    }
     this.list = null
   }
 
@@ -42,6 +71,20 @@ export class ChannelGroup implements Iterable<Channel> {
    */
   public get size(): number {
     return this.channels.size
+  }
+
+  /**
+   * Frames dropped for unwritable members
+   */
+  public get dropped(): number {
+    return this.slow?.dropped ?? 0
+  }
+
+  /**
+   * Members closed for being unwritable
+   */
+  public get closedSlow(): number {
+    return this.slow?.closed ?? 0
   }
 
   /**
@@ -62,6 +105,7 @@ export class ChannelGroup implements Iterable<Channel> {
     this.list = null
     void channel.closed.then((): void => {
       if (this.channels.delete(channel)) this.list = null
+      this.slow?.forget(channel)
     })
     return this
   }
@@ -74,6 +118,7 @@ export class ChannelGroup implements Iterable<Channel> {
     if (!this.channels.delete(channel)) return false
 
     this.list = null
+    this.slow?.forget(channel)
     return true
   }
 
@@ -98,8 +143,25 @@ export class ChannelGroup implements Iterable<Channel> {
 
     const list = this.snapshot()
     const isBuf = message instanceof ByteBuf
+    const slow = this.slow
+    if (slow === null) {
+      for (const channel of list) {
+        if (matcher !== null && !matcher(channel)) continue
+
+        channel.writeAndFlush(isBuf ? message.duplicate() : message)
+      }
+
+      return
+    }
+
     for (const channel of list) {
       if (matcher !== null && !matcher(channel)) continue
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.detach)
+      ) {
+        continue
+      }
 
       channel.writeAndFlush(isBuf ? message.duplicate() : message)
     }
@@ -117,16 +179,37 @@ export class ChannelGroup implements Iterable<Channel> {
     if (this.channels.size === 0) return 0
 
     const list = this.snapshot()
-    if (matcher === null) {
-      const shared = ChannelGroup.bytesOf(bytes)
-      for (const channel of list) channel.sendShared(shared)
-      return list.length
+    const slow = this.slow
+    if (slow === null) {
+      if (matcher === null) {
+        const shared = ChannelGroup.bytesOf(bytes)
+        for (const channel of list) channel.sendShared(shared)
+        return list.length
+      }
+
+      let shared: Uint8Array | null = null
+      let count = 0
+      for (const channel of list) {
+        if (!matcher(channel)) continue
+
+        shared ??= ChannelGroup.bytesOf(bytes)
+        channel.sendShared(shared)
+        count += 1
+      }
+
+      return count
     }
 
     let shared: Uint8Array | null = null
     let count = 0
     for (const channel of list) {
-      if (!matcher(channel)) continue
+      if (matcher !== null && !matcher(channel)) continue
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.detach)
+      ) {
+        continue
+      }
 
       shared ??= ChannelGroup.bytesOf(bytes)
       channel.sendShared(shared)
@@ -148,12 +231,33 @@ export class ChannelGroup implements Iterable<Channel> {
     if (this.channels.size === 0) return 0
     if (this.channels.size === 1 && this.channels.has(excluded)) return 0
 
-    const shared = ChannelGroup.bytesOf(bytes)
     const list = this.snapshot()
+    const slow = this.slow
+    if (slow === null) {
+      const shared = ChannelGroup.bytesOf(bytes)
+      let count = 0
+      for (const channel of list) {
+        if (channel === excluded) continue
+
+        channel.sendShared(shared)
+        count += 1
+      }
+
+      return count
+    }
+
+    let shared: Uint8Array | null = null
     let count = 0
     for (const channel of list) {
       if (channel === excluded) continue
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.detach)
+      ) {
+        continue
+      }
 
+      shared ??= ChannelGroup.bytesOf(bytes)
       channel.sendShared(shared)
       count += 1
     }
@@ -173,10 +277,29 @@ export class ChannelGroup implements Iterable<Channel> {
     if (this.channels.size === 0) return 0
 
     const list = this.snapshot()
+    const slow = this.slow
     let shared: Uint8Array | null = null
     let count = 0
+    if (slow === null) {
+      for (const channel of list) {
+        if (!channel.isActive || !predicate(channel)) continue
+
+        shared ??= ChannelGroup.bytesOf(bytes)
+        channel.sendShared(shared)
+        count += 1
+      }
+
+      return count
+    }
+
     for (const channel of list) {
       if (!channel.isActive || !predicate(channel)) continue
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.detach)
+      ) {
+        continue
+      }
 
       shared ??= ChannelGroup.bytesOf(bytes)
       channel.sendShared(shared)
