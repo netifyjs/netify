@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { deserialize } from 'bun:jsc'
 
+import { LinkCipher } from '../../../src/shard/cipher/index.ts'
 import { LinkHandshake } from '../../../src/shard/handshake/index.ts'
 import { ShardLink } from '../../../src/shard/index.ts'
 
@@ -25,6 +26,23 @@ describe('LinkCipher', (): void => {
     expect<Uint8Array | null>(receiver.open(bent)).toBeNull()
     expect<Uint8Array | null>(late.open(second)).toBeNull()
     expect<Uint8Array | null>(stranger.open(first)).toBeNull()
+
+    expect<number>(LinkCipher.maxCounter).toBe(0xffff_ffff)
+    const limitSender = handshake.cipher(5, dialled, answered)
+    const limitReceiver = handshake.cipher(5, dialled, answered)
+    ;(limitSender as unknown as { counter: number }).counter =
+      LinkCipher.maxCounter - 1
+    ;(limitReceiver as unknown as { counter: number }).counter =
+      LinkCipher.maxCounter - 1
+    const last = limitSender.seal(text)
+
+    expect<Uint8Array | null>(limitReceiver.open(last)).toEqual(text)
+    expect<() => Uint8Array>((): Uint8Array => limitSender.seal(text)).toThrow(
+      'Frame counter is exhausted',
+    )
+    expect<() => Uint8Array | null>((): Uint8Array | null =>
+      limitReceiver.open(last),
+    ).toThrow('Frame counter is exhausted')
   })
 
   test('seals what a link sends over TCP', async (): Promise<void> => {

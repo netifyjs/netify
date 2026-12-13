@@ -4,7 +4,9 @@
   "version": "1.2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./errors": "./src/codec/error/index.ts",
+    "./quantizer": "./src/buffer/quantizer/index.ts"
   },
   "files": [
     "src"

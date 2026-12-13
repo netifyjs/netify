@@ -78,6 +78,11 @@ export class PacketCipher {
   public static readonly overhead = counterSize + tagSize
 
   /**
+   * Maximum AES-256-GCM invocations allowed under one key
+   */
+  public static readonly maxCounter = 0xffff_ffff
+
+  /**
    * Shared empty payload for zero-body packets
    */
   private static readonly empty: Uint8Array = new Uint8Array(0)
@@ -280,7 +285,7 @@ export class PacketCipher {
    */
   public seal(packet: Uint8Array, length: number = packet.length): Uint8Array {
     const counter = this.counter
-    if (counter >= Number.MAX_SAFE_INTEGER) {
+    if (counter >= PacketCipher.maxCounter) {
       throw new Error('Packet counter is exhausted')
     }
 
@@ -345,7 +350,7 @@ export class PacketCipher {
     const b2 = packet[dataHeaderSize + 2] ?? 0
     const b3 = packet[dataHeaderSize + 3] ?? 0
     const high = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0
-    if (high >= 0x20_0000) {
+    if (high !== 0) {
       this.refusals += 1
       return null
     }
@@ -355,7 +360,12 @@ export class PacketCipher {
     const b6 = packet[dataHeaderSize + 6] ?? 0
     const b7 = packet[dataHeaderSize + 7] ?? 0
     const low = ((b4 << 24) | (b5 << 16) | (b6 << 8) | b7) >>> 0
-    const counter = high * 0x1_0000_0000 + low
+    if (low >= PacketCipher.maxCounter) {
+      this.refusals += 1
+      return null
+    }
+
+    const counter = low
     if (!this.canAdmit(counter)) {
       this.refusals += 1
       return null

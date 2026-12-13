@@ -14,6 +14,52 @@ import { TailHandler } from '../pipeline/tail/index.ts'
 import type { Channel } from '../index.ts'
 
 /**
+ * Handler known to define channelRead
+ */
+type ReadTarget = {
+  /**
+   * Handles one inbound message
+   * @param context pipeline slot
+   * @param message inbound value
+   */
+  channelRead(context: HandlerContext, message: unknown): Outcome
+}
+
+/**
+ * Handler known to define channelReadComplete
+ */
+type CompleteTarget = {
+  /**
+   * Handles the end of a read batch
+   * @param context pipeline slot
+   */
+  channelReadComplete(context: HandlerContext): Outcome
+}
+
+/**
+ * Handler known to define write
+ */
+type WriteTarget = {
+  /**
+   * Handles an outbound write
+   * @param context pipeline slot
+   * @param message outbound value
+   */
+  write(context: HandlerContext, message: unknown): void
+}
+
+/**
+ * Handler known to define flush
+ */
+type FlushTarget = {
+  /**
+   * Handles an outbound flush
+   * @param context pipeline slot
+   */
+  flush(context: HandlerContext): void
+}
+
+/**
  * A handler's place in a pipeline, and how it passes things along
  * @class
  */
@@ -92,6 +138,11 @@ export class HandlerContext {
   public next: HandlerContext | null
 
   /**
+   * Channel the pipeline belongs to
+   */
+  private readonly owner: Channel
+
+  /**
    * The handler itself
    */
   private readonly target: DuplexHandler
@@ -102,14 +153,29 @@ export class HandlerContext {
   private readonly mask: number
 
   /**
+   * Direct target for channelRead, or null
+   */
+  private readonly readTarget: ReadTarget | null
+
+  /**
+   * Direct target for channelReadComplete, or null
+   */
+  private readonly completeTarget: CompleteTarget | null
+
+  /**
+   * Direct target for write, or null
+   */
+  private readonly writeTarget: WriteTarget | null
+
+  /**
+   * Direct target for flush, or null
+   */
+  private readonly flushTarget: FlushTarget | null
+
+  /**
    * Cached callback handing a rejected promise from the handler to exceptionCaught, or null
    */
   private onRejected: ((error: unknown) => void) | null
-
-  /**
-   * Pipeline version the cached targets belong to
-   */
-  private cachedAt: number
 
   /**
    * Next context that reads, or null
@@ -153,18 +219,69 @@ export class HandlerContext {
   ) {
     this.name = name
     this.pipeline = pipeline
+    this.owner = pipeline.channel
     this.previous = null
     this.next = null
     this.target = handler
     this.mask = HandlerContext.maskOf(handler)
+    this.readTarget =
+      (this.mask & HandlerContext.bits.channelRead) !== 0
+        ? (this.target as ReadTarget)
+        : null
+    this.completeTarget =
+      (this.mask & HandlerContext.bits.channelReadComplete) !== 0
+        ? (this.target as CompleteTarget)
+        : null
+    this.writeTarget =
+      (this.mask & HandlerContext.bits.write) !== 0
+        ? (this.target as WriteTarget)
+        : null
+    this.flushTarget =
+      (this.mask & HandlerContext.bits.flush) !== 0
+        ? (this.target as FlushTarget)
+        : null
     this.onRejected = null
-    this.cachedAt = -1
     this.reader = null
     this.completer = null
     this.writer = null
     this.flusher = null
     this.directWrite = false
     this.directFlush = false
+  }
+
+  /**
+   * Updates cached neighbour links across every context from head to tail
+   * @param head socket-end sentinel
+   * @param tail app-end sentinel
+   */
+  public static refreshChain(head: HandlerContext, tail: HandlerContext): void {
+    const readBit = HandlerContext.bits.channelRead
+    const completeBit = HandlerContext.bits.channelReadComplete
+    let reader: HandlerContext | null = null
+    let completer: HandlerContext | null = null
+
+    for (let context: HandlerContext | null = tail; context !== null;) {
+      context.reader = reader
+      context.completer = completer
+      if ((context.mask & readBit) !== 0) reader = context
+      if ((context.mask & completeBit) !== 0) completer = context
+      context = context.previous
+    }
+
+    const writeBit = HandlerContext.bits.write
+    const flushBit = HandlerContext.bits.flush
+    let writer: HandlerContext | null = null
+    let flusher: HandlerContext | null = null
+
+    for (let context: HandlerContext | null = head; context !== null;) {
+      context.writer = writer
+      context.flusher = flusher
+      context.directWrite = writer !== null && writer.previous === null
+      context.directFlush = flusher !== null && flusher.previous === null
+      if ((context.mask & writeBit) !== 0) writer = context
+      if ((context.mask & flushBit) !== 0) flusher = context
+      context = context.next
+    }
   }
 
   /**
@@ -178,15 +295,13 @@ export class HandlerContext {
    * The channel the pipeline belongs to
    */
   public get channel(): Channel {
-    return this.pipeline.channel
+    return this.owner
   }
 
   /**
    * Whether the next write lands straight in the channel's outbound bytes
    */
   public get writesToSocket(): boolean {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-
     return this.directWrite
   }
 
@@ -194,8 +309,6 @@ export class HandlerContext {
    * Whether the next flush lands straight on the channel's outbound side
    */
   public get flushesToSocket(): boolean {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-
     return this.directFlush
   }
 
@@ -218,18 +331,16 @@ export class HandlerContext {
    * @param message whatever came in or was decoded
    */
   public fireChannelRead(message: unknown): void {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-
-    this.reader?.read(message)
+    const reader = this.reader
+    if (reader !== null) reader.read(message)
   }
 
   /**
    * Tells the next handler a read batch ended
    */
   public fireChannelReadComplete(): void {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-
-    this.completer?.completeRead()
+    const completer = this.completer
+    if (completer !== null) completer.completeRead()
   }
 
   /**
@@ -263,26 +374,26 @@ export class HandlerContext {
    * @param message what to send
    */
   public write(message: unknown): void {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
     if (this.directWrite) {
-      this.pipeline.channel.queueOutbound(message)
+      this.owner.queueOutbound(message)
       return
     }
 
-    this.writer?.send(message)
+    const writer = this.writer
+    if (writer !== null) writer.send(message)
   }
 
   /**
    * Asks the previous handlers to flush
    */
   public flush(): void {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
     if (this.directFlush) {
-      this.pipeline.channel.flushDirect()
+      this.owner.flushDirect()
       return
     }
 
-    this.flusher?.push()
+    const flusher = this.flusher
+    if (flusher !== null) flusher.push()
   }
 
   /**
@@ -290,13 +401,19 @@ export class HandlerContext {
    * @param message what to send
    */
   public writeAndFlush(message: unknown): void {
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-    if (this.directWrite) this.pipeline.channel.queueOutbound(message)
-    else this.writer?.send(message)
+    if (this.directWrite) {
+      this.owner.queueOutbound(message)
+    } else {
+      const writer = this.writer
+      if (writer !== null) writer.send(message)
+    }
 
-    if (this.cachedAt !== this.pipeline.version) this.refresh()
-    if (this.directFlush) this.pipeline.channel.flushDirect()
-    else this.flusher?.push()
+    if (this.directFlush) {
+      this.owner.flushDirect()
+    } else {
+      const flusher = this.flusher
+      if (flusher !== null) flusher.push()
+    }
   }
 
   /**
@@ -379,7 +496,10 @@ export class HandlerContext {
 
     for (const [event, bit] of Object.entries(HandlerContext.bits)) {
       const method = Reflect.get(handler, event) as unknown
-      if (method !== undefined && !HandlerContext.defaults.has(method)) {
+      if (
+        typeof method === 'function' &&
+        !HandlerContext.defaults.has(method)
+      ) {
         mask |= bit
       }
     }
@@ -390,14 +510,13 @@ export class HandlerContext {
   /**
    * Looks up the next readers and previous writers again
    */
-  private refresh(): void {
+  public refresh(): void {
     this.reader = this.find('channelRead')
     this.completer = this.find('channelReadComplete')
     this.writer = this.behind('write')
     this.flusher = this.behind('flush')
     this.directWrite = this.writer?.previous === null
     this.directFlush = this.flusher?.previous === null
-    this.cachedAt = this.pipeline.version
   }
 
   /**
@@ -435,9 +554,12 @@ export class HandlerContext {
    * @param message whatever came in
    */
   private read(message: unknown): void {
+    const target = this.readTarget
+    if (target === null) return
+
     let outcome: Outcome
     try {
-      outcome = this.target.channelRead?.(this, message)
+      outcome = target.channelRead(this, message)
     } catch (error) {
       this.fail(error)
       return
@@ -452,9 +574,12 @@ export class HandlerContext {
    * Runs the handler's channelReadComplete
    */
   private completeRead(): void {
+    const target = this.completeTarget
+    if (target === null) return
+
     let outcome: Outcome
     try {
-      outcome = this.target.channelReadComplete?.(this)
+      outcome = target.channelReadComplete(this)
     } catch (error) {
       this.fail(error)
       return
@@ -566,8 +691,11 @@ export class HandlerContext {
    * @param message what to send
    */
   private send(message: unknown): void {
+    const target = this.writeTarget
+    if (target === null) return
+
     try {
-      this.target.write?.(this, message)
+      target.write(this, message)
     } catch (error) {
       this.fail(error)
     }
@@ -577,8 +705,11 @@ export class HandlerContext {
    * Runs the handler's flush
    */
   private push(): void {
+    const target = this.flushTarget
+    if (target === null) return
+
     try {
-      this.target.flush?.(this)
+      target.flush(this)
     } catch (error) {
       this.fail(error)
     }

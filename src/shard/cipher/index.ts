@@ -19,6 +19,11 @@ export class LinkCipher {
   public static readonly overhead: number = 16
 
   /**
+   * Maximum AES-256-GCM invocations allowed under one key
+   */
+  public static readonly maxCounter: number = 0xffff_ffff
+
+  /**
    * Bytes in a nonce
    */
   private static readonly nonceSize: number = 12
@@ -198,7 +203,7 @@ export class LinkCipher {
    */
   private next(): Buffer {
     const counter = this.counter
-    if (counter >= Number.MAX_SAFE_INTEGER) {
+    if (counter >= LinkCipher.maxCounter) {
       throw new Error('Frame counter is exhausted')
     }
 

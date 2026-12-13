@@ -343,10 +343,12 @@ export class WebSocketServer extends ServerChannel {
    */
   private retire(previous: Server<WebSocketState>): void {
     this.retired.add(previous)
-    void previous.stop(false).finally((): void => {
+    const cleanup = (): void => {
       this.retired.delete(previous)
       this.topics.removeServer(previous)
-    })
+    }
+
+    void previous.stop(false).then(cleanup, cleanup)
   }
 }
 

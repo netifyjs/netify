@@ -430,4 +430,42 @@ describe('Overload', (): void => {
     expect<boolean>(victim.channel.isActive).toBe(false)
     expect<string[]>(victim.texts()).toEqual([])
   })
+
+  test('keeps a single timer loop after re-entrant stop and start in onChange', async (): Promise<void> => {
+    let restarted = false
+    const triggered = Promise.withResolvers<undefined>()
+    const monitor = new EventLoopMonitor({
+      /**
+       * Short interval so the test runs quickly
+       */
+      interval: 10,
+      /**
+       * Low heap cap so the first live tick trips overload
+       */
+      maxHeapBytes: 1,
+      /**
+       * Restarts the monitor inside the overload transition
+       */
+      onChange: (): void => {
+        if (restarted) return
+
+        restarted = true
+        monitor.stop()
+        monitor.start()
+        triggered.resolve(undefined)
+      },
+    })
+    monitors.push(monitor)
+    monitor.start()
+
+    await triggered.promise
+    await Bun.sleep(25)
+    monitor.stop()
+
+    const stoppedSamples = monitor.snapshot().samples
+    await Bun.sleep(40)
+
+    expect<boolean>(monitor.isRunning).toBe(false)
+    expect<number>(monitor.snapshot().samples).toBe(stoppedSamples)
+  })
 })

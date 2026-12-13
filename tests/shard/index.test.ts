@@ -3,6 +3,12 @@ import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import {
+  Bootstrap,
+  type ConnectCallOptions,
+  type ConnectOptions,
+} from '../../src/bootstrap/index.ts'
+import type { Channel, ChannelSetup } from '../../src/channel/index.ts'
 import { Cluster } from '../../src/cluster/index.ts'
 import {
   ShardLink,
@@ -464,6 +470,46 @@ describe('ShardLink', (): void => {
     })
   })
 
+  test('places default local Unix sockets in an owner-only cluster directory', async (): Promise<void> => {
+    const clusterId = `perm-${crypto.randomUUID().slice(0, 8)}`
+    const previousCluster = Bun.env[Cluster.clusterVariable]
+    const previousWorker = Bun.env[Cluster.workerVariable]
+    const previousCount = Bun.env[Cluster.countVariable]
+    const directory = join(tmpdir(), `netify-${clusterId}`)
+    const socketPath = join(directory, '0.sock')
+
+    Bun.env[Cluster.clusterVariable] = clusterId
+    Bun.env[Cluster.workerVariable] = '0'
+    Bun.env[Cluster.countVariable] = '1'
+    try {
+      const link = await ShardLink.open()
+      expect<number>(statSync(directory).mode & 0o777).toBe(0o700)
+      expect<number>(statSync(socketPath).mode & 0o777).toBe(0o600)
+
+      await link.close()
+      expect<boolean>(existsSync(socketPath)).toBe(false)
+      expect<boolean>(existsSync(directory)).toBe(false)
+    } finally {
+      if (previousCluster === undefined) {
+        Reflect.deleteProperty(Bun.env, Cluster.clusterVariable)
+      } else {
+        Bun.env[Cluster.clusterVariable] = previousCluster
+      }
+
+      if (previousWorker === undefined) {
+        Reflect.deleteProperty(Bun.env, Cluster.workerVariable)
+      } else {
+        Bun.env[Cluster.workerVariable] = previousWorker
+      }
+
+      if (previousCount === undefined) {
+        Reflect.deleteProperty(Bun.env, Cluster.countVariable)
+      } else {
+        Bun.env[Cluster.countVariable] = previousCount
+      }
+    }
+  })
+
   test('keeps frames whole and in step at every size, sealed or not', async (): Promise<void> => {
     const base = 31000 + Math.floor(Math.random() * 1000)
     const sizes = [1, 1018, 1019, 1020, 4096, 70_000, 600_000, 3]
@@ -611,5 +657,90 @@ describe('ShardLink', (): void => {
       'Message could not be serialised',
     )
     await Promise.all([first.close(), second.close()])
+  })
+
+  test('aborts in-flight peer dials on timeout and close', async (): Promise<void> => {
+    const base = 35000 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const signals: AbortSignal[] = []
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Bootstrap.prototype,
+      'connect',
+    )
+
+    Bootstrap.prototype.connect = function connect(
+      _address: ConnectOptions,
+      options?: ConnectCallOptions | ChannelSetup | null,
+    ): Promise<Channel> {
+      const signal = typeof options === 'function' ? undefined : options?.signal
+      if (signal !== undefined) signals.push(signal)
+
+      const pending = Promise.withResolvers<Channel>()
+      signal?.addEventListener(
+        'abort',
+        (): void => {
+          pending.reject(new Error('Connect aborted'))
+        },
+        {
+          /**
+           * Fires at most once
+           */
+          once: true,
+        },
+      )
+      return pending.promise
+    }
+
+    try {
+      const timed = await ShardLink.open({
+        /**
+         * Local shard id
+         */
+        id: 0,
+        /**
+         * Cluster peer addresses
+         */
+        peers,
+        /**
+         * Short dial timeout for the test
+         */
+        timeout: 40,
+      })
+      timed.send(1, 'ping', 1)
+      expect<number>(signals.length).toBe(1)
+      expect<boolean>(signals[0]?.aborted ?? false).toBe(false)
+
+      await Bun.sleep(80)
+      expect<boolean>(signals[0]?.aborted ?? false).toBe(true)
+      await timed.close()
+
+      const closing = await ShardLink.open({
+        /**
+         * Local shard id
+         */
+        id: 0,
+        /**
+         * Cluster peer addresses
+         */
+        peers,
+        /**
+         * Long timeout so close triggers the abort
+         */
+        timeout: 5000,
+      })
+      closing.send(1, 'ping', 1)
+      expect<number>(signals.length).toBe(2)
+      expect<boolean>(signals[1]?.aborted ?? false).toBe(false)
+
+      await closing.close()
+      expect<boolean>(signals[1]?.aborted ?? false).toBe(true)
+    } finally {
+      if (descriptor !== undefined) {
+        Object.defineProperty(Bootstrap.prototype, 'connect', descriptor)
+      }
+    }
   })
 })

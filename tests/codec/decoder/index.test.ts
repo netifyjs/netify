@@ -247,4 +247,33 @@ describe('ByteToMessageDecoder', (): void => {
     expect<string[]>(paused).toEqual(['A'])
     expect<string[]>(spy.texts).toEqual(['A', 'B', 'C', 'D'])
   })
+
+  test('stops pipelined delivery after close or abort while keeping close drain', async (): Promise<void> => {
+    for (const action of ['close', 'abort', 'closePending'] as const) {
+      const spy = new Spy((context: HandlerContext): void => {
+        if (action === 'abort') {
+          void context.channel.abort()
+          return
+        }
+
+        if (action === 'closePending') {
+          context.channel.writeAndFlush(Uint8Array.of(1, 2, 3, 4))
+        }
+
+        void context.close()
+      })
+      const harness = new Harness(new SizeDecoder(2), spy)
+      if (action === 'closePending') harness.transport.budget = 0
+
+      await harness.feed('abcdef')
+      if (action === 'closePending') {
+        harness.transport.budget = Number.POSITIVE_INFINITY
+        harness.channel.drained()
+      }
+
+      await harness.channel.closed
+
+      expect<string[]>(spy.texts).toEqual(['ab'])
+    }
+  })
 })

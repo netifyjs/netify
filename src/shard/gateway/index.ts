@@ -19,6 +19,21 @@ export type GatewayOptions = {
    * Backpressure policy for unwritable local channels
    */
   readonly slowConsumer?: SlowConsumerOptions
+
+  /**
+   * Maximum distinct local topics allowed, 0 for unlimited
+   */
+  readonly maxTopics?: number
+
+  /**
+   * Maximum topics one local channel may join, 0 for unlimited
+   */
+  readonly maxTopicsPerChannel?: number
+
+  /**
+   * Maximum topics accepted per remote shard, 65536 by default and 0 for unlimited
+   */
+  readonly maxRemoteTopicsPerShard?: number
 }
 
 /**
@@ -72,6 +87,11 @@ export class Gateway {
   public static readonly syncTopic: string = 'netify:sync'
 
   /**
+   * Default limit on topics accepted from a single remote shard
+   */
+  public static readonly defaultMaxRemoteTopicsPerShard: number = 65536
+
+  /**
    * Milliseconds before another try at a shard that didn't answer
    */
   private static readonly retryDelay: number = 1000
@@ -100,6 +120,26 @@ export class Gateway {
    * Topics each open channel is on
    */
   private readonly channels: Map<Channel, Set<string>>
+
+  /**
+   * Channels that already have a close listener attached
+   */
+  private readonly watched: WeakSet<Channel>
+
+  /**
+   * Maximum distinct local topics allowed, or 0 for unlimited
+   */
+  private readonly maxTopics: number
+
+  /**
+   * Maximum topics one local channel may join, or 0 for unlimited
+   */
+  private readonly maxTopicsPerChannel: number
+
+  /**
+   * Maximum topics accepted per remote shard, or 0 for unlimited
+   */
+  private readonly maxRemoteTopicsPerShard: number
 
   /**
    * Topics each other shard has subscribers on
@@ -179,12 +219,20 @@ export class Gateway {
   public constructor(link: ShardLink, options: GatewayOptions = {}) {
     if (link.relays) throw new Error('Link already has a gateway')
 
+    const reason = Gateway.refusal(options)
+    if (reason !== null) throw new RangeError(reason)
+
     const slow = SlowConsumerGuard.from(options.slowConsumer)
 
     this.link = link
     this.topics = new Map<string, Set<Channel>>()
     this.topicSnapshots = new Map<string, Channel[]>()
     this.channels = new Map<Channel, Set<string>>()
+    this.watched = new WeakSet<Channel>()
+    this.maxTopics = options.maxTopics ?? 0
+    this.maxTopicsPerChannel = options.maxTopicsPerChannel ?? 0
+    this.maxRemoteTopicsPerShard =
+      options.maxRemoteTopicsPerShard ?? Gateway.defaultMaxRemoteTopicsPerShard
     this.remote = new Map<number, Set<string>>()
     this.remoteByTopic = new Map<string, Set<number>>()
     this.unsyncedShards = new Set<number>()
@@ -224,16 +272,20 @@ export class Gateway {
         this.deliver(topic, bytes)
       })
       .on(Gateway.topicsTopic, (data: unknown, from: number): void => {
-        this.setRemoteTopics(from, data as string[])
+        const topics = this.readTopics(data)
+        if (topics !== null) this.setRemoteTopics(from, topics)
       })
       .on(Gateway.changeTopic, (data: unknown, from: number): void => {
-        const [topic, joined] = data as Change
-        this.updateRemoteTopic(from, topic, joined)
+        const change = Gateway.readChange(data)
+        if (change !== null) this.updateRemoteTopic(from, change[0], change[1])
       })
       .handle(Gateway.syncTopic, (data: unknown, from: number): boolean => {
         if (this.closed) return false
 
-        this.setRemoteTopics(from, data as string[])
+        const topics = this.readTopics(data)
+        if (topics === null) return false
+
+        this.setRemoteTopics(from, topics)
         link.send(from, Gateway.topicsTopic, [...this.topics.keys()])
         return true
       })
@@ -255,12 +307,36 @@ export class Gateway {
    * @param topic any name, like a zone id
    */
   public subscribe(channel: Channel, topic: string): void {
-    const joined = this.channels.get(channel) ?? this.watch(channel)
-    if (joined.has(topic)) return
+    if (
+      this.closed ||
+      topic.length === 0 ||
+      (!channel.isActive && Bun.peek.status(channel.closed) !== 'pending')
+    ) {
+      return
+    }
 
-    joined.add(topic)
+    const existing = this.channels.get(channel)
+    if (existing?.has(topic) === true) return
+
+    if (
+      this.maxTopicsPerChannel > 0 &&
+      (existing?.size ?? 0) >= this.maxTopicsPerChannel
+    ) {
+      return
+    }
 
     const members = this.topics.get(topic)
+    if (
+      members === undefined &&
+      this.maxTopics > 0 &&
+      this.topics.size >= this.maxTopics
+    ) {
+      return
+    }
+
+    const joined = existing ?? this.watch(channel)
+    joined.add(topic)
+
     if (members === undefined) {
       this.topics.set(topic, new Set<Channel>([channel]))
       this.topicSnapshots.delete(topic)
@@ -282,7 +358,11 @@ export class Gateway {
     if (!joined?.delete(topic)) return false
 
     this.leave(channel, topic)
-    if (joined.size === 0) this.slow?.forget(channel)
+    if (joined.size === 0) {
+      this.channels.delete(channel)
+      this.slow?.forget(channel)
+    }
+
     return true
   }
 
@@ -348,10 +428,13 @@ export class Gateway {
     if (members === null && targets.length === 0) return 0
 
     if (targets.length > 0) {
-      const payload = Gateway.bytesOf(bytes)
-      this.link.relay(targets, topic, payload)
-      if (members === null) return 0
+      if (members === null) {
+        this.link.relay(targets, topic, Gateway.viewOf(bytes))
+        return 0
+      }
 
+      const payload = Gateway.copyOf(bytes)
+      this.link.relay(targets, topic, payload)
       return this.deliverTo(members, payload)
     }
 
@@ -359,8 +442,8 @@ export class Gateway {
 
     const slow = this.slow
     if (slow === null) {
-      const payload = Gateway.bytesOf(bytes)
-      for (const channel of members) channel.send(payload)
+      const payload = Gateway.copyOf(bytes)
+      for (const channel of members) channel.sendShared(payload)
 
       this.delivered += members.length
       return members.length
@@ -370,14 +453,14 @@ export class Gateway {
     let count = 0
     for (const channel of members) {
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.evict)
       ) {
         continue
       }
 
-      payload ??= Gateway.bytesOf(bytes)
-      channel.send(payload)
+      payload ??= Gateway.copyOf(bytes)
+      channel.sendShared(payload)
       count += 1
     }
 
@@ -472,10 +555,13 @@ export class Gateway {
   private watch(channel: Channel): Set<string> {
     const joined = new Set<string>()
     this.channels.set(channel, joined)
+    if (!this.watched.has(channel)) {
+      this.watched.add(channel)
+      void channel.closed.then((): void => {
+        this.forget(channel)
+      })
+    }
 
-    void channel.closed.then((): void => {
-      this.forget(channel)
-    })
     return joined
   }
 
@@ -529,17 +615,16 @@ export class Gateway {
   /**
    * Replaces a remote shard's topic set and reverse index entries
    * @param shard the remote shard
-   * @param topics topics it currently subscribes to
+   * @param topics validated topics it currently subscribes to
    */
-  private setRemoteTopics(shard: number, topics: readonly string[]): void {
+  private setRemoteTopics(shard: number, topics: Set<string>): void {
     if (shard === this.link.id || !this.link.has(shard)) return
 
     this.clearRemote(shard)
     this.unsyncedShards.delete(shard)
 
-    const next = new Set<string>(topics)
-    this.remote.set(shard, next)
-    for (const topic of next) {
+    this.remote.set(shard, topics)
+    for (const topic of topics) {
       let shards = this.remoteByTopic.get(topic)
       if (shards === undefined) {
         shards = new Set<number>()
@@ -585,6 +670,12 @@ export class Gateway {
 
     if (joined) {
       if (wanted.has(topic)) return
+      if (
+        this.maxRemoteTopicsPerShard > 0 &&
+        wanted.size >= this.maxRemoteTopicsPerShard
+      ) {
+        return
+      }
 
       wanted.add(topic)
       let shards = this.remoteByTopic.get(topic)
@@ -626,7 +717,7 @@ export class Gateway {
   private deliverTo(members: readonly Channel[], bytes: Uint8Array): number {
     const slow = this.slow
     if (slow === null) {
-      for (const channel of members) channel.send(bytes)
+      for (const channel of members) channel.sendShared(bytes)
 
       this.delivered += members.length
       return members.length
@@ -635,13 +726,13 @@ export class Gateway {
     let count = 0
     for (const channel of members) {
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.evict)
       ) {
         continue
       }
 
-      channel.send(bytes)
+      channel.sendShared(bytes)
       count += 1
     }
 
@@ -650,13 +741,86 @@ export class Gateway {
   }
 
   /**
-   * Extracts raw bytes from a frame, copying pooled backing memory
+   * Validates an incoming topic list up to the remote per-shard cap, or null
+   * @param data raw payload received from another shard
+   */
+  private readTopics(data: unknown): Set<string> | null {
+    if (!Array.isArray(data)) return null
+
+    const limit = this.maxRemoteTopicsPerShard
+    const topics = new Set<string>()
+    for (const item of data) {
+      if (typeof item !== 'string' || item.length === 0) return null
+      if (limit > 0 && topics.size >= limit) break
+
+      topics.add(item)
+    }
+
+    return topics
+  }
+
+  /**
+   * Validates an incoming topic change tuple, or null
+   * @param data raw payload received from another shard
+   */
+  private static readChange(data: unknown): Change | null {
+    if (!Array.isArray(data) || data.length !== 2) return null
+
+    const topic: unknown = data[0]
+    const joined: unknown = data[1]
+    if (
+      typeof topic !== 'string' ||
+      topic.length === 0 ||
+      typeof joined !== 'boolean'
+    ) {
+      return null
+    }
+
+    return [topic, joined]
+  }
+
+  /**
+   * Reason the gateway options are unusable, or null
+   * @param options caller settings
+   */
+  private static refusal(options: GatewayOptions): string | null {
+    const maxTopics = options.maxTopics ?? 0
+    if (!Number.isInteger(maxTopics) || maxTopics < 0) {
+      return 'Max topics is invalid'
+    }
+
+    const maxTopicsPerChannel = options.maxTopicsPerChannel ?? 0
+    if (!Number.isInteger(maxTopicsPerChannel) || maxTopicsPerChannel < 0) {
+      return 'Max topics per channel is invalid'
+    }
+
+    const maxRemoteTopicsPerShard =
+      options.maxRemoteTopicsPerShard ?? Gateway.defaultMaxRemoteTopicsPerShard
+    if (
+      !Number.isInteger(maxRemoteTopicsPerShard) ||
+      maxRemoteTopicsPerShard < 0
+    ) {
+      return 'Max remote topics is invalid'
+    }
+
+    return null
+  }
+
+  /**
+   * View of a frame's bytes for immediate synchronous relaying
    * @param bytes whole frame
    */
-  private static bytesOf(bytes: Uint8Array | ByteBuf): Uint8Array {
-    if (!(bytes instanceof ByteBuf)) return bytes
+  private static viewOf(bytes: Uint8Array | ByteBuf): Uint8Array {
+    return bytes instanceof ByteBuf ? bytes.toUint8Array() : bytes
+  }
 
-    const view = bytes.toUint8Array()
-    return bytes.sharesBacking ? view.slice() : view
+  /**
+   * Owned immutable copy of a frame's bytes for shared local delivery
+   * @param bytes whole frame
+   */
+  private static copyOf(bytes: Uint8Array | ByteBuf): Uint8Array {
+    if (bytes instanceof ByteBuf) return bytes.toUint8Array().slice()
+
+    return bytes.slice()
   }
 }

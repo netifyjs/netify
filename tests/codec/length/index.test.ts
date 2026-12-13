@@ -2,11 +2,101 @@ import { describe, expect, test } from 'bun:test'
 
 import { ByteBuf } from '../../../src/buffer/index.ts'
 import {
+  InboundHandlerAdapter,
+  type HandlerContext,
+} from '../../../src/channel/index.ts'
+import {
   EncoderError,
   LengthFieldBasedFrameDecoder,
   LengthFieldPrepender,
 } from '../../../src/codec/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
+
+/**
+ * Echoes frames back through the pipeline without retaining them
+ * @class
+ */
+class EchoFrameHandler extends InboundHandlerAdapter {
+  /**
+   * Sends every decoded frame straight back
+   * @param context pipeline slot
+   * @param message decoded frame
+   */
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    context.write(message)
+  }
+
+  /**
+   * Flushes all echoed frames at the end of each read
+   * @param context pipeline slot
+   */
+  public override channelReadComplete(context: HandlerContext): void {
+    context.flush()
+  }
+}
+
+/**
+ * Closes or aborts the channel after receiving the first frame
+ * @class
+ */
+class CloseOnFirstHandler extends InboundHandlerAdapter {
+  /**
+   * Decoded payloads observed in arrival order
+   */
+  public readonly received: string[]
+
+  /**
+   * Close mode applied on the first frame
+   */
+  private readonly mode: 'close' | 'abort' | 'closePending'
+
+  /**
+   * @param mode close mode applied on the first frame
+   */
+  public constructor(mode: 'close' | 'abort' | 'closePending') {
+    super()
+    this.received = []
+    this.mode = mode
+  }
+
+  /**
+   * Records each frame and closes on the first
+   * @param context pipeline slot
+   * @param message decoded frame
+   */
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof ByteBuf)) return
+
+    this.received.push(message.toString())
+    if (this.received.length > 1) return
+
+    if (this.mode === 'abort') {
+      void context.channel.abort()
+      return
+    }
+
+    if (this.mode === 'closePending') {
+      context.channel.writeAndFlush(Uint8Array.of(9, 9, 9, 9))
+    }
+
+    void context.close()
+  }
+}
+
+/**
+ * Encodes a string with a 4-byte big-endian length prefix
+ * @param text payload text
+ */
+const frame4 = (text: string): Uint8Array => {
+  const body = new TextEncoder().encode(text)
+  const out = new Uint8Array(4 + body.length)
+  out[0] = body.length >>> 24
+  out[1] = (body.length >>> 16) & 0xff
+  out[2] = (body.length >>> 8) & 0xff
+  out[3] = body.length & 0xff
+  out.set(body, 4)
+  return out
+}
 
 describe('LengthFieldBasedFrameDecoder', (): void => {
   test('splits frames across reads', async (): Promise<void> => {
@@ -103,6 +193,98 @@ describe('LengthFieldBasedFrameDecoder', (): void => {
           maxCumulation: 64,
         }),
     ).toThrow('Frame limit is above the buffer limit')
+  })
+
+  test('stops direct pipelined delivery after close or abort', async (): Promise<void> => {
+    for (const width of [4, 1] as const) {
+      for (const mode of ['close', 'abort', 'closePending'] as const) {
+        const stopper = new CloseOnFirstHandler(mode)
+        const harness = new Harness(
+          new LengthFieldBasedFrameDecoder({
+            maxFrameLength: 1024,
+            lengthFieldLength: width,
+            initialBytesToStrip: width,
+          }),
+          stopper,
+        )
+        if (mode === 'closePending') harness.transport.budget = 0
+
+        const chunk =
+          width === 4
+            ? Uint8Array.from([
+                ...frame4('one'),
+                ...frame4('two'),
+                ...frame4('three'),
+              ])
+            : Uint8Array.of(3, 111, 110, 101, 3, 116, 119, 111)
+
+        await harness.feed(chunk.subarray(0, 2), chunk.subarray(2))
+        if (mode === 'closePending') {
+          harness.transport.budget = Number.POSITIVE_INFINITY
+          harness.channel.drained()
+        }
+
+        await harness.channel.closed
+
+        expect<string[]>(stopper.received).toEqual(['one'])
+      }
+    }
+  })
+
+  test('echoes straddling 4-byte frames across repeated reads with byte-identical output', async (): Promise<void> => {
+    const frames: Uint8Array[] = []
+    let total = 0
+    for (let index = 0; index < 80; index++) {
+      const encoded = frame4(
+        `payload-${String(index).padStart(4, '0')}-${'x'.repeat(index % 17)}`,
+      )
+      frames.push(encoded)
+      total += encoded.length
+    }
+
+    const stream = new Uint8Array(total)
+    let cursor = 0
+    for (const encoded of frames) {
+      stream.set(encoded, cursor)
+      cursor += encoded.length
+    }
+
+    const harness = new Harness(
+      new LengthFieldBasedFrameDecoder({
+        maxFrameLength: 4096,
+        lengthFieldLength: 4,
+        initialBytesToStrip: 4,
+      }),
+      new LengthFieldPrepender({ lengthFieldLength: 4 }),
+      new EchoFrameHandler(),
+    )
+
+    const chunkSize = 73
+    for (let offset = 0; offset < stream.length; offset += chunkSize) {
+      await harness.feed(stream.subarray(offset, offset + chunkSize))
+    }
+
+    await harness.channel.flushed()
+
+    expect<number[]>(harness.transport.written()).toEqual([...stream])
+    expect<string[]>(harness.errors()).toEqual([])
+
+    const retained = new Harness(
+      new LengthFieldBasedFrameDecoder({
+        maxFrameLength: 4096,
+        lengthFieldLength: 4,
+        initialBytesToStrip: 4,
+      }),
+    )
+    for (let offset = 0; offset < stream.length; offset += chunkSize) {
+      await retained.feed(stream.subarray(offset, offset + chunkSize))
+    }
+
+    expect<number>(retained.texts().length).toBe(80)
+    expect<string | undefined>(retained.texts()[0]).toBe('payload-0000-')
+    expect<string | undefined>(retained.texts()[79]).toBe(
+      `payload-0079-${'x'.repeat(79 % 17)}`,
+    )
   })
 })
 

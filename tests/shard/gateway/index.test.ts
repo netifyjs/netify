@@ -304,4 +304,190 @@ describe('Gateway', (): void => {
     strict.close()
     await soloLink.close()
   })
+
+  test('enforces topic limits, validates remote payloads and removes empty unsubscribed channels', async (): Promise<void> => {
+    const base = 24500 + Math.floor(Math.random() * 1000)
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const first = await ShardLink.open({
+      /**
+       * First shard id
+       */
+      id: 0,
+      /**
+       * Cluster peers
+       */
+      peers,
+    })
+    const second = await ShardLink.open({
+      /**
+       * Second shard id
+       */
+      id: 1,
+      /**
+       * Cluster peers
+       */
+      peers,
+    })
+
+    expect<() => Gateway>(
+      (): Gateway =>
+        new Gateway(first, {
+          /**
+           * Negative topic cap
+           */
+          maxTopics: -1,
+        }),
+    ).toThrow(RangeError)
+    expect<() => Gateway>(
+      (): Gateway =>
+        new Gateway(first, {
+          /**
+           * Negative per-channel cap
+           */
+          maxTopicsPerChannel: -1,
+        }),
+    ).toThrow(RangeError)
+    expect<() => Gateway>(
+      (): Gateway =>
+        new Gateway(first, {
+          /**
+           * Negative remote topic cap
+           */
+          maxRemoteTopicsPerShard: -1,
+        }),
+    ).toThrow(RangeError)
+
+    const gateway = new Gateway(first, {
+      /**
+       * At most two distinct local topics
+       */
+      maxTopics: 2,
+      /**
+       * At most one topic per channel
+       */
+      maxTopicsPerChannel: 1,
+      /**
+       * At most two remote topics per peer shard
+       */
+      maxRemoteTopicsPerShard: 2,
+    })
+    const received: string[] = []
+    second.onRelay((topic: string): void => {
+      received.push(topic)
+    })
+
+    const channelOne = createChannel(new FakeTransport())
+    const channelTwo = createChannel(new FakeTransport())
+    const channelThree = createChannel(new FakeTransport())
+
+    let closedListeners = 0
+    const originalThen = channelOne.closed.then.bind(channelOne.closed)
+    Reflect.defineProperty(channelOne.closed, 'then', {
+      /**
+       * Counts attached close listeners
+       */
+      value: (
+        onFulfilled?: (() => void) | null,
+        onRejected?: ((reason: unknown) => void) | null,
+      ): Promise<void> => {
+        closedListeners += 1
+        return originalThen(onFulfilled, onRejected)
+      },
+    })
+
+    gateway.subscribe(channelOne, 'alpha')
+    gateway.subscribe(channelOne, 'beta')
+    expect<boolean>(gateway.isSubscribed(channelOne, 'alpha')).toBe(true)
+    expect<boolean>(gateway.isSubscribed(channelOne, 'beta')).toBe(false)
+    expect<number>(gateway.stats.channels).toBe(1)
+
+    expect<boolean>(gateway.unsubscribe(channelOne, 'alpha')).toBe(true)
+    expect<number>(gateway.stats.channels).toBe(0)
+
+    gateway.subscribe(channelOne, 'alpha')
+    expect<number>(closedListeners).toBe(1)
+
+    gateway.subscribe(channelTwo, 'beta')
+    gateway.subscribe(channelThree, 'gamma')
+    expect<boolean>(gateway.isSubscribed(channelThree, 'gamma')).toBe(false)
+    expect<number>(gateway.stats.topics).toBe(2)
+
+    gateway.subscribe(channelThree, 'alpha')
+    expect<boolean>(gateway.isSubscribed(channelThree, 'alpha')).toBe(true)
+
+    const closedChannel = createChannel(new FakeTransport())
+    await closedChannel.close()
+    gateway.subscribe(closedChannel, 'alpha')
+    expect<boolean>(gateway.isSubscribed(closedChannel, 'alpha')).toBe(false)
+
+    first.deliver({
+      kind: 'send',
+      from: 1,
+      to: 0,
+      topic: Gateway.topicsTopic,
+      id: 0,
+      data: 'not-an-array',
+      error: null,
+    })
+    first.deliver({
+      kind: 'send',
+      from: 1,
+      to: 0,
+      topic: Gateway.topicsTopic,
+      id: 0,
+      data: ['ok', 42],
+      error: null,
+    })
+    first.deliver({
+      kind: 'send',
+      from: 1,
+      to: 0,
+      topic: Gateway.topicsTopic,
+      id: 0,
+      data: ['r1', 'r2', 'r3'],
+      error: null,
+    })
+    first.deliver({
+      kind: 'send',
+      from: 1,
+      to: 0,
+      topic: Gateway.changeTopic,
+      id: 0,
+      data: ['r4', 'yes'],
+      error: null,
+    })
+    first.deliver({
+      kind: 'send',
+      from: 1,
+      to: 0,
+      topic: Gateway.changeTopic,
+      id: 0,
+      data: ['r4', true],
+      error: null,
+    })
+
+    const badSync = await second.request<boolean>(0, Gateway.syncTopic, [
+      '',
+      'r1',
+    ])
+    expect<boolean>(badSync).toBe(false)
+
+    gateway.publish('r1', new Uint8Array([1]))
+    gateway.publish('r2', new Uint8Array([2]))
+    gateway.publish('r3', new Uint8Array([3]))
+    gateway.publish('r4', new Uint8Array([4]))
+    while (received.length < 2) await Bun.sleep(5)
+    await Bun.sleep(25)
+
+    expect<string[]>(received).toEqual(['r1', 'r2'])
+
+    gateway.close()
+    gateway.subscribe(channelOne, 'after-close')
+    expect<boolean>(gateway.isSubscribed(channelOne, 'after-close')).toBe(false)
+
+    await Promise.all<unknown>([first.close(), second.close()])
+  })
 })

@@ -246,4 +246,78 @@ describe('WebSocketFrameDecoder', (): void => {
     expect<string[]>(harness.errors()).toEqual(['Message is too large'])
     expect<number>(failure.status).toBe(1009)
   })
+
+  test('enforces maxFragments across zero-byte continuations', async (): Promise<void> => {
+    expect<() => WebSocketFrameDecoder>(
+      (): WebSocketFrameDecoder =>
+        new WebSocketFrameDecoder({
+          /**
+           * Server-side masked frames
+           */
+          expectMaskedFrames: true,
+          /**
+           * Negative fragment cap
+           */
+          maxFragments: -1,
+        }),
+    ).toThrow(new RangeError('Max fragments is invalid'))
+
+    const harness = new Harness(
+      new WebSocketFrameDecoder({
+        /**
+         * Server-side masked frames
+         */
+        expectMaskedFrames: true,
+        /**
+         * Small fragment cap
+         */
+        maxFragments: 3,
+      }),
+    )
+
+    await harness.feed(
+      masked(0x02, []),
+      masked(0x89, []),
+      masked(0x00, []),
+      masked(0x80, []),
+    )
+    expect<string[]>(harness.errors()).toEqual([])
+    expect<number>(harness.recorder.messages.length).toBe(4)
+
+    await harness.feed(
+      masked(0x02, []),
+      masked(0x00, []),
+      masked(0x00, []),
+      masked(0x80, []),
+    )
+    const failure = harness.recorder.errors[0]
+    if (!(failure instanceof CorruptedFrameError)) {
+      throw new Error('Not corrupt')
+    }
+
+    expect<string[]>(harness.errors()).toEqual(['Too many fragments'])
+    expect<number>(failure.status).toBe(1009)
+
+    const unlimited = new Harness(
+      new WebSocketFrameDecoder({
+        /**
+         * Server-side masked frames
+         */
+        expectMaskedFrames: true,
+        /**
+         * Unlimited fragments
+         */
+        maxFragments: 0,
+      }),
+    )
+    await unlimited.feed(
+      masked(0x02, []),
+      masked(0x00, []),
+      masked(0x00, []),
+      masked(0x00, []),
+      masked(0x80, []),
+    )
+    expect<string[]>(unlimited.errors()).toEqual([])
+    expect<number>(unlimited.recorder.messages.length).toBe(5)
+  })
 })

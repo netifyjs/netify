@@ -43,23 +43,47 @@ export class SecureDispatcher extends Dispatcher {
   }
 
   /**
-   * The usual callbacks plus a clock on the handshake
+   * The usual callbacks plus handshake gating and a clock on the handshake
    */
   public override handler(): SocketHandler<SocketData> {
     return {
       ...super.handler(),
       /**
-       * Starts the clock, then builds the channel
+       * Prepares the channel and arms the handshake clock
        */
       open: (socket: Socket<SocketData>): void => {
-        this.open(socket)
-        if (socket.data?.isActive === true) this.arm(socket)
+        const channel = this.prepare(socket)
+        if (channel !== null) this.arm(socket)
       },
       /**
-       * Stops the clock on a finished handshake
+       * Forwards decrypted bytes only once the channel is active
        */
-      handshake: (socket: Socket<SocketData>): void => {
+      data: (socket: Socket<SocketData>, bytes: Uint8Array): void => {
+        if (socket.data?.isActive !== true) return
+
+        socket.data.receiveBytes(bytes)
+      },
+      /**
+       * Activates the channel after a successful TLS handshake, or drops the socket
+       */
+      handshake: (
+        socket: Socket<SocketData>,
+        success: boolean,
+        authorizationError: Error | null,
+      ): void => {
         this.disarm(socket)
+
+        const channel = socket.data
+        if (!success) {
+          socket.terminate()
+          channel?.ended()
+          if (authorizationError !== null) this.fail(authorizationError)
+          return
+        }
+
+        if (channel?.isOpen !== true) return
+
+        this.activate(channel)
       },
       /**
        * Stops the clock and ends the channel
@@ -76,6 +100,8 @@ export class SecureDispatcher extends Dispatcher {
    * @param socket freshly accepted
    */
   private arm(socket: Socket<SocketData>): void {
+    if (this.handshakeTimeout <= 0) return
+
     const timer = setTimeout((): void => {
       this.handshaking.delete(socket)
       socket.terminate()

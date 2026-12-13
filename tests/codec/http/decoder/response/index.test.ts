@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   HttpContent,
+  HttpDecoderError,
   HttpResponse,
   HttpResponseDecoder,
+  HttpResponseStatus,
   LastHttpContent,
 } from '../../../../../src/codec/http/index.ts'
 import { Harness } from '../../../../fixtures/harness/index.ts'
@@ -68,5 +70,72 @@ describe('HttpResponseDecoder', (): void => {
 
     expect<number>(harness.recorder.messages.length).toBe(2)
     expect<string[]>(harness.errors()).toEqual([])
+  })
+
+  test('decodes dribbled responses byte by byte and rejects oversized headers promptly', async (): Promise<void> => {
+    const raw = new TextEncoder().encode(
+      'HTTP/1.1 200 OK\r\nX-First: one\r\nX-Fold: a\r\n b\r\nContent-Length: 5\r\n\r\nhello',
+    )
+    const dribbled = new Harness(new HttpResponseDecoder())
+
+    await dribbled.feed(...[...raw].map((byte: number): number[] => [byte]))
+
+    const response = dribbled.recorder.messages[0]
+    if (!(response instanceof HttpResponse)) throw new Error('Not a response')
+    expect<number>(response.status.code).toBe(200)
+    expect<string | null>(response.headers.get('x-first')).toBe('one')
+    expect<string | null>(response.headers.get('x-fold')).toBe('a b')
+    expect<string>(bodyOf(dribbled)).toBe('hello')
+    expect<string[]>(dribbled.errors()).toEqual([])
+
+    const oversizedDribbled = new Harness(
+      new HttpResponseDecoder({
+        /**
+         * Small header cap
+         */
+        maxHeaderSize: 32,
+      }),
+    )
+    const bigHead = new TextEncoder().encode(
+      'HTTP/1.1 200 OK\r\nX-A: 0123456789\r\nX-B: 01234567890123456789\r\n\r\n',
+    )
+
+    await oversizedDribbled.feed(
+      ...[...bigHead].map((byte: number): number[] => [byte]),
+    )
+
+    const dribbledError = oversizedDribbled.recorder.errors[0]
+    if (!(dribbledError instanceof HttpDecoderError)) {
+      throw new Error('Not an HTTP decoder error')
+    }
+
+    expect<string[]>(oversizedDribbled.errors()).toEqual([
+      'Header is too large',
+    ])
+    expect<HttpResponseStatus>(dribbledError.status).toBe(
+      HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+    )
+
+    const bounded = new Harness(
+      new HttpResponseDecoder({
+        /**
+         * Small header cap
+         */
+        maxHeaderSize: 64,
+      }),
+    )
+    const payload = 'a'.repeat(1024 * 1024)
+
+    await bounded.feed('HTTP/1.1 200 OK\r\n', `X-Big: ${payload}`)
+
+    const boundedError = bounded.recorder.errors[0]
+    if (!(boundedError instanceof HttpDecoderError)) {
+      throw new Error('Not an HTTP decoder error')
+    }
+
+    expect<string[]>(bounded.errors()).toEqual(['Header is too large'])
+    expect<HttpResponseStatus>(boundedError.status).toBe(
+      HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+    )
   })
 })

@@ -15,8 +15,6 @@
 
 Netify is a networking framework for Bun, modelled on Netty. You build servers and clients out of channels, pipelines, handlers and codecs, and the same handler runs over TCP, UDP, reliable UDP or WebSocket. It's built for game servers and anything else that keeps a lot of connections open.
 
-> Netify is in alpha. The API can still change before 1.0.
-
 ## Install
 
 ```sh

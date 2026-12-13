@@ -255,4 +255,67 @@ describe('Pipeline', (): void => {
       channel.pipeline.find<StringCatcher>(StringCatcher),
     ).toBe(catcher)
   })
+
+  test('refreshes eager links when handlers are removed mid read or mid write', async (): Promise<void> => {
+    const transport = new FakeTransport()
+    const channel = createChannel(transport)
+    const seen: string[] = []
+
+    channel.pipeline
+      .addLast<ChannelHandler>('encoder', {
+        /**
+         * Removes itself during write and forwards bytes directly
+         * @param context pipeline slot
+         * @param message outbound bytes
+         */
+        write: (context: HandlerContext, message: unknown): void => {
+          context.pipeline.remove('encoder')
+          context.write(message)
+        },
+      })
+      .addLast<ChannelHandler>('remover', {
+        /**
+         * Removes the next handler before forwarding
+         * @param context pipeline slot
+         * @param message inbound value
+         */
+        channelRead: (context: HandlerContext, message: unknown): void => {
+          if (context.pipeline.get('skipped') !== null) {
+            context.pipeline.remove('skipped')
+          }
+
+          context.fireChannelRead(message)
+        },
+      })
+      .addLast<ChannelHandler>('skipped', {
+        /**
+         * Should never run once removed ahead of it
+         * @param context pipeline slot
+         * @param message inbound value
+         */
+        channelRead: (context: HandlerContext, message: unknown): void => {
+          seen.push(`skipped:${String(message)}`)
+          context.fireChannelRead(message)
+        },
+      })
+      .addLast<ChannelHandler>('sink', {
+        /**
+         * Records inbound strings and echoes a byte
+         * @param context pipeline slot
+         * @param message inbound value
+         */
+        channelRead: (context: HandlerContext, message: unknown): void => {
+          seen.push(`sink:${String(message)}`)
+          context.writeAndFlush(Uint8Array.of(65))
+        },
+      })
+
+    channel.pipeline.fireChannelRead('first')
+    channel.pipeline.fireChannelRead('second')
+    await channel.flushed()
+
+    expect<string[]>(seen).toEqual(['sink:first', 'sink:second'])
+    expect<boolean>(channel.pipeline.writesToSocket).toBe(true)
+    expect<number[]>(transport.written()).toEqual([65, 65])
+  })
 })

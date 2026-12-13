@@ -1,8 +1,4 @@
-import type {
-  Bootstrap,
-  ConnectCallOptions,
-  ConnectOptions,
-} from '../bootstrap/client/index.ts'
+import type { Bootstrap, ConnectOptions } from '../bootstrap/client/index.ts'
 import type { DrainOptions } from '../bootstrap/listener/index.ts'
 import type { Channel } from '../channel/index.ts'
 import { RingQueue } from '../queue/index.ts'
@@ -143,6 +139,26 @@ type PoolWaiter = {
 }
 
 /**
+ * Cancellation handle for a single outbound dial
+ */
+type DialAbort = {
+  /**
+   * Combined signal passed to bootstrap.connect
+   */
+  readonly signal: AbortSignal
+
+  /**
+   * Whether the dial timer fired
+   */
+  readonly isTimedOut: () => boolean
+
+  /**
+   * Clears the dial timer and abort listeners
+   */
+  readonly dispose: () => void
+}
+
+/**
  * Bounded pool of reusable outbound channels
  * @class
  */
@@ -243,6 +259,11 @@ export class ChannelPool {
   private readonly closingChannels: Set<Promise<void>>
 
   /**
+   * Aborts every in-flight dial on close or drain
+   */
+  private readonly closeController: AbortController
+
+  /**
    * Bound waiter sweeper callback
    */
   private readonly onSweepWaiters: () => void
@@ -341,6 +362,7 @@ export class ChannelPool {
     this.leased = new Set<Channel>()
     this.waiters = new RingQueue<PoolWaiter>()
     this.closingChannels = new Set<Promise<void>>()
+    this.closeController = new AbortController()
     this.waiterTimer = null
     this.waiterTimerAt = Number.POSITIVE_INFINITY
     this.idleTimer = null
@@ -506,6 +528,7 @@ export class ChannelPool {
     if (!wasLeased && !wasIdle && !this.managed.has(channel)) return
 
     this.destroyChannel(channel)
+    if (wasIdle) this.compactIdle()
     if (this.closed) {
       if (wasLeased) this.notifyDrainIfIdle()
       return
@@ -566,6 +589,7 @@ export class ChannelPool {
     if (this.closingPromise !== null) return this.closingPromise
 
     this.closed = true
+    this.closeController.abort(new Error('Pool is closed'))
     this.stopTimers()
     this.rejectAllWaiters(new Error('Pool is closed'))
     this.closeIdleChannels()
@@ -586,6 +610,7 @@ export class ChannelPool {
     }
 
     this.closed = true
+    this.closeController.abort(new Error('Pool is closed'))
     this.stopTimers()
     this.rejectAllWaiters(new Error('Pool is closed'))
     this.closeAllManaged()
@@ -602,6 +627,85 @@ export class ChannelPool {
   }
 
   /**
+   * Links pool close, optional caller signal and optional timeout into one dial signal
+   * @param timeout milliseconds allowed before timeout, or 0
+   * @param callerSignal optional caller abort signal
+   */
+  private beginDial(timeout: number, callerSignal?: AbortSignal): DialAbort {
+    const closeSignal = this.closeController.signal
+    if (timeout === 0 && callerSignal === undefined) {
+      return {
+        signal: closeSignal,
+        isTimedOut: (): boolean => false,
+        dispose: (): void => undefined,
+      }
+    }
+
+    const controller = new AbortController()
+    let timedOut = false
+    let timer: Timer | null = null
+    let onCloseAbort: (() => void) | null = null
+    let onCallerAbort: (() => void) | null = null
+
+    if (closeSignal.aborted) {
+      controller.abort(closeSignal.reason)
+    } else if (callerSignal?.aborted === true) {
+      controller.abort(callerSignal.reason)
+    } else {
+      onCloseAbort = (): void => {
+        controller.abort(closeSignal.reason)
+      }
+      closeSignal.addEventListener('abort', onCloseAbort, {
+        /**
+         * Fires at most once
+         */
+        once: true,
+      })
+
+      if (callerSignal !== undefined) {
+        onCallerAbort = (): void => {
+          controller.abort(callerSignal.reason)
+        }
+        callerSignal.addEventListener('abort', onCallerAbort, {
+          /**
+           * Fires at most once
+           */
+          once: true,
+        })
+      }
+
+      if (timeout > 0) {
+        timer = setTimeout((): void => {
+          timedOut = true
+          controller.abort(new Error('Acquire timed out'))
+        }, timeout)
+        timer.unref()
+      }
+    }
+
+    return {
+      signal: controller.signal,
+      isTimedOut: (): boolean => timedOut,
+      dispose: (): void => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+
+        if (onCloseAbort !== null) {
+          closeSignal.removeEventListener('abort', onCloseAbort)
+          onCloseAbort = null
+        }
+
+        if (callerSignal !== undefined && onCallerAbort !== null) {
+          callerSignal.removeEventListener('abort', onCallerAbort)
+          onCallerAbort = null
+        }
+      },
+    }
+  }
+
+  /**
    * Opens a connection for an explicit acquire call with optional timeout and signal
    * @param timeout milliseconds allowed before timeout, or 0
    * @param signal caller abort signal
@@ -611,65 +715,29 @@ export class ChannelPool {
     signal: AbortSignal | undefined,
   ): Promise<Channel> {
     this.connectingCount += 1
-
-    let timedOut = false
-    const isTimedOut = (): boolean => timedOut
-    let timer: Timer | null = null
-    let controller: AbortController | null = null
-    let onSignalAbort: (() => void) | null = null
-    let connectSignal: AbortSignal | undefined = signal
-
-    if (timeout > 0) {
-      controller = new AbortController()
-      connectSignal = controller.signal
-
-      timer = setTimeout((): void => {
-        timedOut = true
-        controller?.abort(new Error('Acquire timed out'))
-      }, timeout)
-      timer.unref()
-
-      if (signal !== undefined) {
-        onSignalAbort = (): void => {
-          controller?.abort(signal.reason)
-        }
-        signal.addEventListener('abort', onSignalAbort, {
-          /**
-           * Fires at most once
-           */
-          once: true,
-        })
-      }
-    }
-
-    const callOptions: ConnectCallOptions | null =
-      connectSignal === undefined
-        ? null
-        : {
-            /**
-             * Cancels the dial on timeout or caller abort
-             */
-            signal: connectSignal,
-          }
+    const dial = this.beginDial(timeout, signal)
 
     let channel: Channel | null = null
     let connectError: unknown = null
     try {
-      channel = await this.bootstrap.connect(this.address, callOptions)
+      channel = await this.bootstrap.connect(this.address, {
+        /**
+         * Cancels the dial on pool close, timeout or caller abort
+         */
+        signal: dial.signal,
+      })
     } catch (error) {
       connectError = error
-    }
-
-    this.connectingCount -= 1
-    if (timer !== null) clearTimeout(timer)
-    if (signal !== undefined && onSignalAbort !== null) {
-      signal.removeEventListener('abort', onSignalAbort)
+    } finally {
+      dial.dispose()
+      this.connectingCount -= 1
     }
 
     if (channel === null) {
       if (!this.closed) this.pump()
+      if (this.closed) throw new Error('Pool is closed')
 
-      if (isTimedOut()) {
+      if (dial.isTimedOut()) {
         this.timeoutCount += 1
         throw new Error('Acquire timed out')
       }
@@ -688,7 +756,7 @@ export class ChannelPool {
       throw new Error('Pool is closed')
     }
 
-    if (isTimedOut()) {
+    if (dial.isTimedOut()) {
       this.createdCount += 1
       this.destroyedCount += 1
       this.timeoutCount += 1
@@ -722,51 +790,71 @@ export class ChannelPool {
   private dialForWaiter(): void {
     this.connectingCount += 1
     this.pendingWaiterDials += 1
+    void this.runWaiterDial()
+  }
 
-    void this.bootstrap.connect(this.address).then(
-      (channel: Channel): void => {
-        this.connectingCount -= 1
-        this.pendingWaiterDials -= 1
+  /**
+   * Runs one background waiter dial with timeout and close cancellation
+   */
+  private async runWaiterDial(): Promise<void> {
+    const dial = this.beginDial(this.acquireTimeout)
 
-        if (this.closed) {
-          this.createdCount += 1
-          this.destroyedCount += 1
-          this.trackClosing(channel.close())
-          return
-        }
+    let channel: Channel | null = null
+    let connectError: unknown = null
+    try {
+      channel = await this.bootstrap.connect(this.address, {
+        /**
+         * Cancels the dial on pool close or acquire timeout
+         */
+        signal: dial.signal,
+      })
+    } catch (error) {
+      connectError = error
+    } finally {
+      dial.dispose()
+      this.connectingCount -= 1
+      this.pendingWaiterDials -= 1
+    }
 
-        this.trackChannel(channel)
-        if (!this.isHealthy(channel)) {
-          this.destroyChannel(channel)
-          this.pump()
-          return
-        }
+    if (channel === null) {
+      if (this.closed) return
 
-        const waiter = this.takeWaiter()
-        if (waiter !== null) {
-          this.leased.add(channel)
-          waiter.deferred.resolve(channel)
-          return
-        }
+      const waiter = this.takeWaiter()
+      if (waiter !== null) {
+        waiter.deferred.reject(
+          connectError instanceof Error
+            ? connectError
+            : new Error('Connection failed', { cause: connectError }),
+        )
+      }
 
-        this.pushIdle(channel)
-        this.scheduleIdleSweep()
-      },
-      (error: unknown): void => {
-        this.connectingCount -= 1
-        this.pendingWaiterDials -= 1
-        if (this.closed) return
+      this.pump()
+      return
+    }
 
-        const waiter = this.takeWaiter()
-        if (waiter !== null) {
-          waiter.deferred.reject(
-            error instanceof Error
-              ? error
-              : new Error('Connection failed', { cause: error }),
-          )
-        }
-      },
-    )
+    if (this.closed) {
+      this.createdCount += 1
+      this.destroyedCount += 1
+      this.trackClosing(channel.close())
+      return
+    }
+
+    this.trackChannel(channel)
+    if (!this.isHealthy(channel)) {
+      this.destroyChannel(channel)
+      this.pump()
+      return
+    }
+
+    const waiter = this.takeWaiter()
+    if (waiter !== null) {
+      this.leased.add(channel)
+      waiter.deferred.resolve(channel)
+      return
+    }
+
+    this.pushIdle(channel)
+    this.scheduleIdleSweep()
   }
 
   /**
@@ -774,16 +862,29 @@ export class ChannelPool {
    */
   private async dialForIdle(): Promise<undefined> {
     this.connectingCount += 1
+    const dial = this.beginDial(this.acquireTimeout)
 
-    let channel: Channel
+    let channel: Channel | null = null
+    let connectError: unknown = null
     try {
-      channel = await this.bootstrap.connect(this.address)
+      channel = await this.bootstrap.connect(this.address, {
+        /**
+         * Cancels the dial on pool close or acquire timeout
+         */
+        signal: dial.signal,
+      })
     } catch (error) {
+      connectError = error
+    } finally {
+      dial.dispose()
       this.connectingCount -= 1
-      throw error
     }
 
-    this.connectingCount -= 1
+    if (channel === null) {
+      if (!this.closed) this.pump()
+      throw connectError
+    }
+
     if (this.closed) {
       this.createdCount += 1
       this.destroyedCount += 1
@@ -794,6 +895,7 @@ export class ChannelPool {
     this.trackChannel(channel)
     if (!this.isHealthy(channel)) {
       this.destroyChannel(channel)
+      this.pump()
       return undefined
     }
 
@@ -830,8 +932,9 @@ export class ChannelPool {
     if (!this.managed.delete(channel)) return
 
     this.destroyedCount += 1
-    this.idleSet.delete(channel)
+    const wasIdle = this.idleSet.delete(channel)
     const wasLeased = this.leased.delete(channel)
+    if (wasIdle) this.compactIdle()
 
     if (this.closed) {
       if (wasLeased) this.notifyDrainIfIdle()
@@ -860,9 +963,11 @@ export class ChannelPool {
    */
   private trackClosing(promise: Promise<void>): void {
     this.closingChannels.add(promise)
-    void promise.finally((): void => {
+
+    const cleanup = (): void => {
       this.closingChannels.delete(promise)
-    })
+    }
+    void promise.then(cleanup, cleanup)
   }
 
   /**
@@ -884,6 +989,28 @@ export class ChannelPool {
     this.idleSet.add(channel)
     this.idleChannels.push(channel)
     this.idleAt.push(this.idleTimeout > 0 ? performance.now() : 0)
+    this.compactIdle()
+  }
+
+  /**
+   * Strips closed or discarded tombstones from the idle queues
+   */
+  private compactIdle(): void {
+    if (this.idleChannels.length <= this.idleSet.size * 2 + 16) return
+
+    const count = this.idleChannels.length
+    for (let index = 0; index < count; index++) {
+      const channel = this.idleChannels.shift()
+      const since = this.idleAt.shift()
+      if (
+        channel !== undefined &&
+        since !== undefined &&
+        this.idleSet.has(channel)
+      ) {
+        this.idleChannels.push(channel)
+        this.idleAt.push(since)
+      }
+    }
   }
 
   /**
@@ -922,8 +1049,9 @@ export class ChannelPool {
   /**
    * Marks a waiter settled and cleans up its abort listener
    * @param waiter queued waiter entry
+   * @param compact whether to strip settled tombstones from the queue
    */
-  private settleWaiter(waiter: PoolWaiter): boolean {
+  private settleWaiter(waiter: PoolWaiter, compact = true): boolean {
     if (waiter.settled) return false
 
     waiter.settled = true
@@ -939,7 +1067,22 @@ export class ChannelPool {
       this.waiterTimerAt = Number.POSITIVE_INFINITY
     }
 
+    if (compact && this.waiters.length > this.activeWaiters * 2 + 16) {
+      this.compactWaiters()
+    }
+
     return true
+  }
+
+  /**
+   * Strips settled tombstones from the waiter queue
+   */
+  private compactWaiters(): void {
+    const count = this.waiters.length
+    for (let index = 0; index < count; index++) {
+      const waiter = this.waiters.shift()
+      if (waiter !== undefined && !waiter.settled) this.waiters.push(waiter)
+    }
   }
 
   /**
@@ -950,7 +1093,7 @@ export class ChannelPool {
     while (this.waiters.length > 0) {
       const waiter = this.waiters.shift()
       if (waiter === undefined) break
-      if (!this.settleWaiter(waiter)) continue
+      if (!this.settleWaiter(waiter, false)) continue
 
       waiter.deferred.reject(error)
     }
@@ -1028,7 +1171,7 @@ export class ChannelPool {
       if (waiter === undefined || waiter.settled) continue
 
       if (waiter.deadline <= now) {
-        if (this.settleWaiter(waiter)) {
+        if (this.settleWaiter(waiter, false)) {
           this.timeoutCount += 1
           waiter.deferred.reject(new Error('Acquire timed out'))
         }

@@ -10,7 +10,6 @@ import { type KeyPair, PacketCipher } from '../cipher/index.ts'
 import { CookieJar } from '../cookie/index.ts'
 import {
   acceptPacket,
-  challengePacket,
   connectPacket,
   disconnectPacket,
   isOurs,
@@ -18,6 +17,7 @@ import {
   readUint32,
   refusalMessage,
   refusePacket,
+  writeUint32,
 } from '../handshake/index.ts'
 import type { LaneOptions } from '../lane/index.ts'
 import {
@@ -39,6 +39,7 @@ import {
   encryptFlag,
   keySize,
   messageHeaderSize,
+  protocolMagic,
   protocolVersion,
   refuseSize,
 } from '../packet/index.ts'
@@ -405,6 +406,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private static readonly backlogLimit: number = 256 * 1024
 
   /**
+   * Reusable 29-byte challenge packet views kept per server handler
+   */
+  private static readonly challengePoolSize: number = 256
+
+  /**
    * Settings with defaults filled in
    */
   private readonly settings: Settings
@@ -478,6 +484,21 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * Last timestamp the challenge token bucket refilled
    */
   private challengeRefilledAt: number
+
+  /**
+   * Reusable 29-byte views for challenge replies, or null
+   */
+  private challengeViews: readonly Uint8Array[] | null
+
+  /**
+   * Challenge views handed out since the outbound queue last emptied
+   */
+  private challengeUsed: number
+
+  /**
+   * Whether queued challenge replies are waiting for channelReadComplete
+   */
+  private challengePending: boolean
 
   /**
    * Pipeline slot, or null
@@ -624,6 +645,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     )
     this.challengeTokens = settings.maxChallengesPerSecond
     this.challengeRefilledAt = performance.now()
+    this.challengeViews = null
+    this.challengeUsed = 0
+    this.challengePending = false
     this.context = null
     this.datagram = null
     this.burstNow = -1
@@ -876,11 +900,16 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
-   * Clears the cached burst timestamp after an inbound read burst
+   * Clears the cached burst timestamp and flushes queued challenges
    * @param context pipeline slot to reply from
    */
   public override channelReadComplete(context: HandlerContext): Outcome {
     this.burstNow = -1
+    if (this.challengePending) {
+      this.challengePending = false
+      context.flush()
+    }
+
     context.fireChannelReadComplete()
   }
 
@@ -927,7 +956,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         this.accept(context, bytes, now)
         return
       case PacketKind.disconnect:
-        this.hangup(context, bytes, message.sender)
+        this.hangup(context, bytes, message.sender, now)
         return
       case PacketKind.refuse:
         this.refused(bytes)
@@ -966,7 +995,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       if (peer.state !== 'connected') continue
 
       this.send(context, peer, now, true)
-      this.sendDisconnect(context, peer)
+      if (ReliableHandler.isConnected(peer)) this.sendDisconnect(context, peer)
     }
 
     context.flush()
@@ -1012,6 +1041,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.timer = null
     this.ackTimer = null
     this.burstNow = -1
+    this.challengePending = false
+    this.challengeUsed = 0
     this.gone.length = 0
     this.goneReasons.length = 0
 
@@ -1107,6 +1138,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     try {
       const receipt = peer.receive(bytes, now, messages)
       if (receipt !== Receipt.taken) this.count(receipt)
+      if (peer.authFailed) {
+        this.drop(context, peer, 'local')
+        return
+      }
+
       if (peer.hasWork) this.schedule(peer)
       else if (peer.owesAck) this.delayAck(peer)
 
@@ -1194,12 +1230,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       }
 
       const issued = CookieJar.now()
-      this.emit(
-        context,
-        challengePacket(salt, issued, this.cookies.issue(sender, salt, issued)),
-        sender,
-      )
-      context.flush()
+      const packet = this.challengeBytes(context, sender, salt, issued)
+      this.emit(context, packet, sender)
+      this.challengePending = true
       return
     }
 
@@ -1233,6 +1266,66 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     }
 
     this.admit(context, peer, existing, now)
+  }
+
+  /**
+   * Builds a challenge packet using a reused scratch slice if safe
+   * @param context pipeline slot to reply from
+   * @param sender where the client is
+   * @param salt the client's handshake number
+   * @param issued seconds the cookie was issued at
+   */
+  private challengeBytes(
+    context: HandlerContext,
+    sender: PacketAddress,
+    salt: number,
+    issued: number,
+  ): Uint8Array {
+    let bytes: Uint8Array | undefined
+    if (
+      this.settings.simulate === null &&
+      context.writesToSocket &&
+      this.datagram !== null
+    ) {
+      const views = this.challengePool()
+      if (context.channel.pendingBytes === 0) this.challengeUsed = 0
+      if (this.challengeUsed < views.length) {
+        bytes = views[this.challengeUsed]
+        this.challengeUsed += 1
+      }
+    }
+
+    if (bytes === undefined) {
+      bytes = new Uint8Array(challengeSize)
+      bytes[0] = PacketKind.challenge
+      writeUint32(bytes, 1, protocolMagic)
+    }
+
+    writeUint32(bytes, 5, salt)
+    writeUint32(bytes, 9, issued)
+    this.cookies.issueInto(sender, salt, issued, bytes, 13)
+    return bytes
+  }
+
+  /**
+   * Lazily allocates reusable 29-byte challenge packet views
+   */
+  private challengePool(): readonly Uint8Array[] {
+    if (this.challengeViews !== null) return this.challengeViews
+
+    const count = ReliableHandler.challengePoolSize
+    const slab = new Uint8Array(count * challengeSize)
+    const views: Uint8Array[] = []
+    for (let index = 0; index < count; index++) {
+      const start = index * challengeSize
+      const view = slab.subarray(start, start + challengeSize)
+      view[0] = PacketKind.challenge
+      writeUint32(view, 1, protocolMagic)
+      views.push(view)
+    }
+
+    this.challengeViews = views
+    return views
   }
 
   /**
@@ -1468,11 +1561,13 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * @param context pipeline slot to reply from
    * @param bytes the packet
    * @param sender who sent it
+   * @param now current time in ms
    */
   private hangup(
     context: HandlerContext,
     bytes: Uint8Array,
     sender: PacketAddress,
+    now: number,
   ): void {
     const peer = this.server ?? this.registry.find(sender)
     if (
@@ -1484,9 +1579,13 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    if (peer.cipher !== null && peer.cipher.open(bytes) === null) {
-      this.replayed += 1
-      return
+    if (peer.cipher !== null) {
+      const receipt = peer.authenticate(bytes, now)
+      if (receipt !== Receipt.taken) {
+        this.count(receipt)
+        if (peer.authFailed) this.drop(context, peer, 'local')
+        return
+      }
     }
 
     this.drop(context, peer, 'closed')
@@ -1657,8 +1756,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     let wrote = false
     for (const peer of dirty) {
       peer.dirty = false
+      if (peer.state !== 'connected') continue
       if (this.send(context, peer, now, false)) wrote = true
-      if (peer.owesAck) this.delayAck(peer)
+      if (ReliableHandler.isConnected(peer) && peer.owesAck) {
+        this.delayAck(peer)
+      }
     }
 
     dirty.clear()
@@ -1697,16 +1799,18 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         reasons.push('timeout')
       } else if (peer.failed || peer.closing) {
         this.send(context, peer, now, true)
-        this.sendDisconnect(context, peer)
-        wrote = true
-        gone.push(peer)
-        reasons.push(peer.failed ? 'resends' : 'local')
+        if (ReliableHandler.isConnected(peer)) {
+          this.sendDisconnect(context, peer)
+          wrote = true
+          gone.push(peer)
+          reasons.push(peer.failed ? 'resends' : 'local')
+        }
       } else {
         if (peer.isDue(now) && this.send(context, peer, now, true)) {
           wrote = true
         }
 
-        this.rest(peer, now)
+        if (ReliableHandler.isConnected(peer)) this.rest(peer, now)
       }
     }
 
@@ -1729,6 +1833,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
+   * Whether a peer is still connected after a send pass
+   * @param peer the peer
+   */
+  private static isConnected(peer: ReliablePeer): boolean {
+    return peer.state === 'connected'
+  }
+
+  /**
    * Packs a peer's packets and writes them
    * @param context pipeline slot to reply from
    * @param peer the peer
@@ -1744,7 +1856,14 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     if (this.backed) return false
 
     const outbox = this.outbox
-    peer.pack(now, outbox, force)
+    try {
+      peer.pack(now, outbox, force)
+    } catch {
+      outbox.length = 0
+      this.drop(context, peer, 'local')
+      return false
+    }
+
     if (outbox.length === 0) return false
 
     for (const bytes of outbox) this.emit(context, bytes, peer.address)
@@ -1861,12 +1980,19 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    */
   private sendDisconnect(context: HandlerContext, peer: ReliablePeer): void {
     const bytes = disconnectPacket(peer.session)
+    if (peer.cipher === null) {
+      this.writePacket(context, bytes, peer.address)
+      return
+    }
 
-    this.writePacket(
-      context,
-      peer.cipher === null ? bytes : peer.cipher.seal(bytes),
-      peer.address,
-    )
+    let sealed: Uint8Array
+    try {
+      sealed = peer.cipher.seal(bytes)
+    } catch {
+      return
+    }
+
+    this.writePacket(context, sealed, peer.address)
   }
 
   /**

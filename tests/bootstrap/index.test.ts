@@ -1,3 +1,4 @@
+import type { Socket } from 'bun'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,13 +8,16 @@ import { connect as dialTls } from 'node:tls'
 import {
   Admission,
   Bootstrap,
+  Dispatcher,
   FirstReadHandler,
+  SecureDispatcher,
   ServerBootstrap,
   type BindOptions,
   type ClientOptions,
   type ConnectOptions,
   type ServerChannel,
   type ServerOptions,
+  type SocketData,
 } from '../../src/bootstrap/index.ts'
 import {
   ShutdownEvent,
@@ -634,4 +638,192 @@ describe('Bootstrap', (): void => {
     expect<number>(interrupting.connections).toBe(0)
     await held.collector.inactive
   }, 10000)
+
+  test('validates server options, rolls back failed admission setup and gates TLS activation on handshake', async (): Promise<void> => {
+    const invalidOptions: ServerOptions[] = [
+      { maxConnections: 0 },
+      { maxConnections: -1 },
+      { maxConnections: Number.NaN },
+      { maxConnections: 1.5 },
+      { maxConnectionsPerAddress: 0 },
+      { maxConnectionsPerAddress: -2 },
+      { maxConnectionsPerAddress: Number.POSITIVE_INFINITY },
+      { handshakeTimeout: -1 },
+      { handshakeTimeout: Number.NaN },
+      { handshakeTimeout: 10.5 },
+    ]
+    for (const option of invalidOptions) {
+      expect<() => ServerBootstrap>((): ServerBootstrap =>
+        new ServerBootstrap().options(option),
+      ).toThrow(RangeError)
+    }
+
+    const certificate = await createCertificate()
+    const untimedTls = await echoServer({
+      tls: certificate,
+      handshakeTimeout: 0,
+    })
+    const untimedClient = await connect(
+      { hostname, port: untimedTls.port },
+      { tls: { ca: certificate.cert, serverName: 'localhost' } },
+    )
+    expect<string>(await roundTrip(untimedClient, 'zero-timeout')).toBe(
+      'zero-timeout',
+    )
+
+    const released: string[] = []
+    const failures: string[] = []
+    let terminated = false
+    const dispatcher = new Dispatcher(
+      (): void => {
+        return
+      },
+      {},
+      {
+        /**
+         * Admits the socket
+         */
+        admit: (): boolean => true,
+        /**
+         * Records released addresses
+         * @param address remote IP
+         */
+        release: (address: string): void => {
+          released.push(address)
+        },
+        /**
+         * Unused for failing setup
+         */
+        opened: (): void => {
+          return
+        },
+        /**
+         * Records setup failures
+         * @param error why setup failed
+         */
+        failed: (error: Error): void => {
+          failures.push(error.message)
+        },
+      },
+    )
+    const brokenSocket = {
+      remoteAddress: '10.0.0.5',
+      remotePort: 1234,
+      data: undefined as SocketData,
+      setNoDelay: (): void => {
+        throw new Error('NoDelay failed')
+      },
+      terminate: (): void => {
+        terminated = true
+      },
+    } as unknown as Socket<SocketData>
+
+    void dispatcher.handler().open?.(brokenSocket)
+    expect<string[]>(released).toEqual(['10.0.0.5'])
+    expect<boolean>(terminated).toBe(true)
+    expect<SocketData>(brokenSocket.data).toBeUndefined()
+    expect<string[]>(failures).toEqual(['NoDelay failed'])
+
+    let secureActivations = 0
+    const secureReleased: string[] = []
+    const secureFailures: string[] = []
+    let secureTerminated = false
+    const secureDispatcher = new SecureDispatcher(
+      (channel: Channel): void => {
+        channel.pipeline.addLast<InboundHandler>('probe', {
+          /**
+           * Counts activations
+           */
+          channelActive: (): void => {
+            secureActivations += 1
+          },
+        })
+      },
+      { firstReadTimeout: 50 },
+      {
+        /**
+         * Admits the TLS socket
+         */
+        admit: (): boolean => true,
+        /**
+         * Tracks slot release
+         * @param address remote IP
+         */
+        release: (address: string): void => {
+          secureReleased.push(address)
+        },
+        /**
+         * Unused for rejected handshake
+         */
+        opened: (): void => {
+          return
+        },
+        /**
+         * Tracks handshake errors
+         * @param error authorization failure
+         */
+        failed: (error: Error): void => {
+          secureFailures.push(error.message)
+        },
+      },
+      500,
+    )
+    const tlsSocket = {
+      remoteAddress: '10.0.0.6',
+      remotePort: 443,
+      data: undefined as SocketData,
+      setNoDelay: (): void => undefined,
+      end: (): void => undefined,
+      terminate: (): void => {
+        secureTerminated = true
+      },
+    } as unknown as Socket<SocketData>
+    const secureHandler = secureDispatcher.handler()
+    void secureHandler.open?.(tlsSocket)
+    expect<number>(secureActivations).toBe(0)
+    expect<boolean>(tlsSocket.data?.isActive ?? false).toBe(false)
+
+    secureHandler.handshake?.(tlsSocket, false, new Error('Bad client cert'))
+    await Bun.sleep(0)
+    expect<number>(secureActivations).toBe(0)
+    expect<boolean>(secureTerminated).toBe(true)
+    expect<string[]>(secureReleased).toEqual(['10.0.0.6'])
+    expect<string[]>(secureFailures).toEqual(['Bad client cert'])
+
+    let liveActivations = 0
+    const gated = await bind(
+      new ServerBootstrap()
+        .options({ tls: certificate, handshakeTimeout: 120 })
+        .childOptions({ firstReadTimeout: 40, logger: new MemoryLogger() })
+        .childHandler((channel: Channel): void => {
+          channel.pipeline.addLast<InboundHandler>('gate', {
+            /**
+             * Counts activations after TLS completes
+             */
+            channelActive: (): void => {
+              liveActivations += 1
+            },
+          })
+        }),
+    )
+    const closed = Promise.withResolvers<undefined>()
+    await Bun.connect({
+      hostname,
+      port: gated.port,
+      socket: {
+        /**
+         * Never starts TLS
+         */
+        data: (): void => undefined,
+        /**
+         * Handshake clock terminated the socket
+         */
+        close: (): void => {
+          closed.resolve(undefined)
+        },
+      },
+    })
+    await closed.promise
+    expect<number>(liveActivations).toBe(0)
+  })
 })

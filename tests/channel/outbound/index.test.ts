@@ -218,4 +218,57 @@ describe('StreamOutbound', (): void => {
     expect<number>(transport.writes).toBe(1)
     expect<Uint8Array | undefined>(sources[0]).toBe(read.array)
   })
+
+  test('gathers two borrowed ranges from distinct arrays into one write and survives partial drains', (): void => {
+    const first = Uint8Array.of(10, 11, 12, 13)
+    const second = Uint8Array.of(20, 21, 22, 23, 24, 25)
+    const transport = new RangeTransport()
+    const buffer = createBuffer(transport)
+
+    buffer.reading(true)
+    buffer.writeBorrowedRange(first, 1, 2)
+    buffer.writeBorrowedRange(second, 0, 3)
+    buffer.writeBorrowedRange(second, 3, 3)
+    buffer.flush()
+    buffer.reading(false)
+
+    expect<number[]>(transport.written()).toEqual([
+      11, 12, 20, 21, 22, 23, 24, 25,
+    ])
+    expect<number>(transport.writes).toBe(1)
+    expect<number>(buffer.pendingBytes).toBe(0)
+
+    for (const budget of [1, 4]) {
+      const slow = new RangeTransport(budget)
+      const partial = createBuffer(slow)
+      const left = Uint8Array.of(1, 2, 3)
+      const right = Uint8Array.of(4, 5, 6, 7)
+
+      partial.reading(true)
+      partial.writeBorrowedRange(left, 0, 3)
+      partial.writeBorrowedRange(right, 0, 4)
+      partial.flush()
+      partial.reading(false)
+
+      left.fill(99)
+      right.fill(88)
+      slow.budget = Number.POSITIVE_INFINITY
+      partial.drain()
+
+      expect<number[]>(slow.written()).toEqual([1, 2, 3, 4, 5, 6, 7])
+      expect<number>(partial.pendingBytes).toBe(0)
+    }
+
+    const thirdTransport = new RangeTransport()
+    const triple = createBuffer(thirdTransport)
+    triple.reading(true)
+    triple.writeBorrowedRange(Uint8Array.of(1, 2), 0, 2)
+    triple.writeBorrowedRange(Uint8Array.of(3, 4), 0, 2)
+    triple.writeBorrowedRange(Uint8Array.of(5, 6), 0, 2)
+    triple.flush()
+    triple.reading(false)
+
+    expect<number[]>(thirdTransport.written()).toEqual([1, 2, 3, 4, 5, 6])
+    expect<number>(triple.pendingBytes).toBe(0)
+  })
 })

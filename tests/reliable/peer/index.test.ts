@@ -481,4 +481,67 @@ describe('ReliablePeer', (): void => {
       authReceiver.receive(sealed[1] ?? new Uint8Array(0), 1000, []),
     ).toBe(Receipt.taken)
   })
+
+  test('enforces pre-decrypt bad-packet budgets and integrity failure caps', (): void => {
+    const keys = PacketCipher.generateKeyPair()
+    const salt = new Uint8Array(8)
+    const sender = peerOf({ pacing: false })
+    const receiver = peerOf({
+      /**
+       * Tight pre-decrypt bad-packet budget per second
+       */
+      maxBadPacketsPerSecond: 3,
+      /**
+       * Disconnect after 5 total failed decryptions
+       */
+      maxAuthFailures: 5,
+    })
+    sender.cipher = PacketCipher.derive(keys, keys.publicKey, salt, true)
+    const cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    receiver.cipher = cipher
+
+    let openCalls = 0
+    const realOpen = cipher.open.bind(cipher)
+    cipher.open = (packet: Uint8Array): Uint8Array | null => {
+      openCalls += 1
+      return realOpen(packet)
+    }
+
+    const valid: Uint8Array[] = []
+    for (let index = 0; index < 10; index++) {
+      sender.send(0, `ok-${String(index)}`)
+      sender.pack(1000, valid, false)
+    }
+
+    for (const packet of valid) {
+      expect<number>(receiver.receive(packet, 1000, [])).toBe(Receipt.taken)
+    }
+
+    expect<boolean>(receiver.authFailed).toBe(false)
+    const callsAfterValid = openCalls
+
+    const forged = (valid[0] ?? new Uint8Array(0)).slice()
+    forged[20] = 99
+    forged[forged.length - 1] = ((forged[forged.length - 1] ?? 0) ^ 0xff) & 0xff
+
+    const firstSecond = Array.from({ length: 6 }, (): number =>
+      receiver.receive(forged, 1000, []),
+    )
+    expect<number[]>(firstSecond).toEqual([
+      Receipt.malformed,
+      Receipt.malformed,
+      Receipt.malformed,
+      Receipt.refused,
+      Receipt.refused,
+      Receipt.refused,
+    ])
+    expect<number>(openCalls - callsAfterValid).toBe(3)
+    expect<boolean>(receiver.authFailed).toBe(false)
+
+    expect<number>(receiver.receive(forged, 2000, [])).toBe(Receipt.malformed)
+    expect<boolean>(receiver.authFailed).toBe(false)
+    expect<number>(receiver.receive(forged, 2000, [])).toBe(Receipt.malformed)
+    expect<boolean>(receiver.authFailed).toBe(true)
+    expect<number>(receiver.receive(forged, 3000, [])).toBe(Receipt.refused)
+  })
 })

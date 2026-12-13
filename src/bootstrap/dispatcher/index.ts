@@ -179,28 +179,68 @@ export class Dispatcher {
    * @param socket freshly opened by Bun
    */
   protected open(socket: Socket<SocketData>): void {
+    const channel = this.prepare(socket)
+    if (channel === null) return
+
+    this.activate(channel)
+  }
+
+  /**
+   * Admits the socket, builds its channel and applies socket options, or null
+   * @param socket freshly opened by Bun
+   */
+  protected prepare(socket: Socket<SocketData>): Channel | null {
     const address = socket.remoteAddress
     if (this.events.admit?.(address) === false) {
       socket.terminate()
-      return
+      return null
     }
 
-    const channel = new Channel(new SocketTransport(socket), this.options)
-    socket.data = channel
-    this.events.accepted?.(channel)
-    socket.setNoDelay(this.options.noDelay ?? true)
-    if (this.options.keepAlive === true) socket.setKeepAlive(true)
-    const idle = this.options.idleTimeout ?? 0
-    if (idle > 0) socket.timeout(Math.max(1, Math.ceil(idle / 1000)))
-    if (this.events.release !== undefined) {
-      void channel.closed.then((): void => {
-        this.events.release?.(address)
-      })
+    let channel: Channel
+    try {
+      channel = new Channel(new SocketTransport(socket), this.options)
+      socket.setNoDelay(this.options.noDelay ?? true)
+      if (this.options.keepAlive === true) socket.setKeepAlive(true)
+
+      const idle = this.options.idleTimeout ?? 0
+      if (idle > 0) socket.timeout(Math.max(1, Math.ceil(idle / 1000)))
+
+      socket.data = channel
+      this.events.accepted?.(channel)
+      if (this.events.release !== undefined) {
+        void channel.closed.then((): void => {
+          this.events.release?.(address)
+        })
+      }
+    } catch (error) {
+      socket.data = undefined
+      this.events.release?.(address)
+      socket.terminate()
+      this.events.failed(
+        error instanceof Error ? error : new Error('Channel setup failed'),
+      )
+      return null
     }
 
+    return channel
+  }
+
+  /**
+   * Activates a prepared channel and reports whether it opened
+   * @param channel the prepared channel
+   */
+  protected activate(channel: Channel): void {
     channel.activate(this.initializer)
     if (channel.isActive) this.events.opened(channel)
     else this.events.failed(new Error('Channel setup failed'))
+  }
+
+  /**
+   * Reports a connection failure before activation
+   * @param error why the connection failed
+   */
+  protected fail(error: Error): void {
+    this.events.failed(error)
   }
 
   /**

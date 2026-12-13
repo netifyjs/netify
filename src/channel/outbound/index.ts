@@ -235,6 +235,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private readonly limits: OutboundLimits
 
   /**
+   * Maximum queued bytes eligible for direct borrowed writes
+   */
+  private readonly directBorrowLimit: number
+
+  /**
    * Who hears about writability and failures
    */
   private readonly events: OutboundEvents
@@ -298,6 +303,21 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Where the open staged run ends
    */
   private stagedTo: number
+
+  /**
+   * Leading borrowed array preceding borrowedBytes, or null
+   */
+  private prefixBytes: Uint8Array | null
+
+  /**
+   * Where the leading borrowed run starts
+   */
+  private prefixFrom: number
+
+  /**
+   * Where the leading borrowed run ends
+   */
+  private prefixTo: number
 
   /**
    * Array the open borrowed run points into, or null
@@ -388,6 +408,10 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.rangeTransport =
       transport.writeRange !== undefined ? (transport as RangeTransport) : null
     this.limits = limits
+    this.directBorrowLimit = Math.min(
+      limits.highWaterMark,
+      limits.maxPendingBytes,
+    )
     this.events = events
     this.entryBytes = []
     this.entryArenas = []
@@ -401,6 +425,9 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.own = null
     this.stagedFrom = 0
     this.stagedTo = 0
+    this.prefixBytes = null
+    this.prefixFrom = 0
+    this.prefixTo = 0
     this.borrowedBytes = null
     this.borrowedFrom = 0
     this.borrowedTo = 0
@@ -495,15 +522,32 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     if (
       this.inside &&
       this.failure === null &&
-      this.borrowedBytes === source &&
-      this.borrowedTo === start &&
       length > 0 &&
-      nextSize <= this.limits.maxPendingBytes &&
-      nextSize <= this.limits.highWaterMark
+      nextSize <= this.directBorrowLimit
     ) {
-      this.borrowedTo = start + length
-      this.size = nextSize
-      return
+      if (this.borrowedBytes === source && this.borrowedTo === start) {
+        this.borrowedTo = start + length
+        this.size = nextSize
+        return
+      }
+
+      if (
+        this.count === 0 &&
+        this.arena === null &&
+        this.prefixBytes === null
+      ) {
+        if (this.borrowedBytes !== null) {
+          this.prefixBytes = this.borrowedBytes
+          this.prefixFrom = this.borrowedFrom
+          this.prefixTo = this.borrowedTo
+        }
+
+        this.borrowedBytes = source
+        this.borrowedFrom = start
+        this.borrowedTo = start + length
+        this.size = nextSize
+        return
+      }
     }
 
     this.add(source, start, length, true)
@@ -599,7 +643,13 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     if (reading) return
 
     if (this.limits.flushDelay === 0) this.send()
-    if (this.borrowedBytes !== null || this.lending > 0) this.keep()
+    if (
+      this.prefixBytes !== null ||
+      this.borrowedBytes !== null ||
+      this.lending > 0
+    ) {
+      this.keep()
+    }
   }
 
   /**
@@ -612,7 +662,12 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     if (this.failure !== null || this.blocked) return
 
     this.push()
-    if (!this.inside && (this.borrowedBytes !== null || this.lending > 0)) {
+    if (
+      !this.inside &&
+      (this.prefixBytes !== null ||
+        this.borrowedBytes !== null ||
+        this.lending > 0)
+    ) {
       this.keep()
     }
   }
@@ -671,7 +726,12 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.head = 0
     this.count = 0
     this.mask = 0
+    this.prefixBytes = null
+    this.prefixFrom = 0
+    this.prefixTo = 0
     this.borrowedBytes = null
+    this.borrowedFrom = 0
+    this.borrowedTo = 0
     this.lending = 0
     this.size = 0
     for (const waiter of this.waiters.splice(0)) waiter.result.reject(error)
@@ -731,7 +791,19 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    */
   private borrow(source: Uint8Array, start: number, length: number): void {
     if (this.borrowedBytes !== source || this.borrowedTo !== start) {
-      this.seal()
+      if (
+        this.count === 0 &&
+        this.arena === null &&
+        this.prefixBytes === null &&
+        this.borrowedBytes !== null
+      ) {
+        this.prefixBytes = this.borrowedBytes
+        this.prefixFrom = this.borrowedFrom
+        this.prefixTo = this.borrowedTo
+      } else {
+        this.seal()
+      }
+
       this.borrowedBytes = source
       this.borrowedFrom = start
     }
@@ -745,8 +817,14 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    */
   private push(): void {
     if (this.count === 0) {
-      if (this.borrowedBytes === null) this.pushStaged()
-      else this.pushBorrowed(this.borrowedBytes)
+      if (this.prefixBytes !== null && this.borrowedBytes !== null) {
+        this.pushBorrowedPair(this.prefixBytes, this.borrowedBytes)
+      } else if (this.borrowedBytes !== null) {
+        this.pushBorrowed(this.borrowedBytes)
+      } else {
+        this.pushStaged()
+      }
+
       return
     }
 
@@ -802,14 +880,90 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     const taken = this.attempt(bytes, from, length)
     if (taken < 0) return
 
-    this.borrowedFrom = from + taken
-    this.advance(taken)
     if (taken === length) {
       this.borrowedBytes = null
+      this.borrowedFrom = 0
+      this.borrowedTo = 0
+      this.advance(taken)
       return
     }
 
+    this.borrowedFrom = from + taken
+    this.advance(taken)
     this.block()
+  }
+
+  /**
+   * Gathers a two-piece borrowed pair straight into scratch for one write
+   * @param prefix leading borrowed array
+   * @param borrowed trailing borrowed array
+   */
+  private pushBorrowedPair(prefix: Uint8Array, borrowed: Uint8Array): void {
+    const prefixFrom = this.prefixFrom
+    const prefixLength = this.prefixTo - prefixFrom
+    const borrowedFrom = this.borrowedFrom
+    const borrowedLength = this.borrowedTo - borrowedFrom
+    const total = prefixLength + borrowedLength
+
+    if (total <= StreamOutbound.gatherLimit) {
+      const scratch = StreamOutbound.scratch
+      ByteBuf.copyBytes(prefix, prefixFrom, scratch, 0, prefixLength)
+      ByteBuf.copyBytes(
+        borrowed,
+        borrowedFrom,
+        scratch,
+        prefixLength,
+        borrowedLength,
+      )
+      const taken = this.attempt(scratch, 0, total)
+      if (taken < 0) return
+
+      if (taken === total) {
+        this.prefixBytes = null
+        this.prefixFrom = 0
+        this.prefixTo = 0
+        this.borrowedBytes = null
+        this.borrowedFrom = 0
+        this.borrowedTo = 0
+        this.advance(taken)
+        return
+      }
+
+      if (taken < prefixLength) {
+        this.prefixFrom = prefixFrom + taken
+      } else {
+        this.prefixBytes = null
+        this.prefixFrom = 0
+        this.prefixTo = 0
+        this.borrowedFrom = borrowedFrom + (taken - prefixLength)
+      }
+
+      this.advance(taken)
+      this.block()
+      return
+    }
+
+    const taken = this.attempt(prefix, prefixFrom, prefixLength)
+    if (taken < 0) return
+
+    if (taken < prefixLength) {
+      this.prefixFrom = prefixFrom + taken
+      this.advance(taken)
+      this.block()
+      return
+    }
+
+    this.prefixBytes = null
+    this.prefixFrom = 0
+    this.prefixTo = 0
+    this.advance(taken)
+    if (this.failure !== null) return
+
+    if (this.count === 0 && this.borrowedBytes === borrowed) {
+      this.pushBorrowed(borrowed)
+    } else if (this.size > 0) {
+      this.push()
+    }
   }
 
   /**
@@ -1013,15 +1167,26 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   }
 
   /**
-   * Moves the open borrowed run into the queue
+   * Moves any open borrowed runs into the queue
    */
   private lend(): void {
+    const prefix = this.prefixBytes
+    if (prefix !== null) {
+      this.enqueue(prefix.subarray(this.prefixFrom, this.prefixTo), null, true)
+      this.lending += 1
+      this.prefixBytes = null
+      this.prefixFrom = 0
+      this.prefixTo = 0
+    }
+
     const bytes = this.borrowedBytes
     if (bytes === null) return
 
     this.enqueue(bytes.subarray(this.borrowedFrom, this.borrowedTo), null, true)
     this.lending += 1
     this.borrowedBytes = null
+    this.borrowedFrom = 0
+    this.borrowedTo = 0
   }
 
   /**

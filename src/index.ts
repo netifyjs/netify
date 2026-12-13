@@ -239,9 +239,10 @@ export {
   Gateway,
   RedisDiscovery,
   ShardLink,
-  ShardStoppedError,
   ShardMap,
+  ShardRouter,
   ShardSlots,
+  ShardStoppedError,
   SlotBalancer,
   SlotTable,
 } from './shard/index.ts'
@@ -253,6 +254,10 @@ export type {
   GatewayStats,
   ListedShard,
   RedisDiscoveryOptions,
+  RouteHandler,
+  ScatterHandler,
+  ScatterOptions,
+  ScatterResult,
   ShardBytesListener,
   ShardFence,
   ShardLinkOptions,
@@ -263,6 +268,8 @@ export type {
   ShardMembership,
   ShardPeer,
   ShardResponder,
+  ShardRouteOptions,
+  ShardRouterOptions,
   ShardSelf,
   ShardSlotsOptions,
   ShardSlotsStats,
@@ -332,3 +339,5 @@ export type {
   ChannelPoolStats,
   PoolAcquireOptions,
 } from './pool/index.ts'
+export { ProbeServer } from './probe/index.ts'
+export type { ProbeCheck, ProbeServerOptions } from './probe/index.ts'

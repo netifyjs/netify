@@ -57,6 +57,7 @@ export class Pipeline {
 
     this.head.next = this.tail
     this.tail.previous = this.head
+    HandlerContext.refreshChain(this.head, this.tail)
   }
 
   /**
@@ -118,6 +119,8 @@ export class Pipeline {
     if (next !== null) next.previous = previous
     this.contexts.delete(name)
     this.version += 1
+    HandlerContext.refreshChain(this.head, this.tail)
+    context.refresh()
     this.removed(context)
     return context.handler
   }
@@ -149,6 +152,8 @@ export class Pipeline {
     this.contexts.delete(base)
     this.contexts.set(name, replacement)
     this.version += 1
+    HandlerContext.refreshChain(this.head, this.tail)
+    context.refresh()
     this.added(replacement)
     this.removed(context)
     return context.handler
@@ -345,6 +350,7 @@ export class Pipeline {
 
     this.contexts.set(name, context)
     this.version += 1
+    HandlerContext.refreshChain(this.head, this.tail)
     this.added(context)
     return this
   }

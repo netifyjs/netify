@@ -533,6 +533,14 @@ export class ByteBuf {
   }
 
   /**
+   * Moves readerIndex without bounds checks for pre-validated callers
+   * @param index new read position
+   */
+  public setReaderIndexUnchecked(index: number): void {
+    this.readerPosition = index
+  }
+
+  /**
    * Where the next write lands
    */
   public get writerIndex(): number {
@@ -1044,6 +1052,24 @@ export class ByteBuf {
     target.end = start + size
     target.refs = 1
     return target
+  }
+
+  /**
+   * Points this buffer at a validated range of storage without bounds checks
+   * @param storage backing byte array
+   * @param start absolute offset in storage
+   * @param size readable byte count
+   */
+  public rebindSlice(storage: Uint8Array, start: number, size: number): void {
+    this.storage = storage
+    this.view = null
+    this.readerPosition = 0
+    this.writerPosition = size
+    this.markedReaderPosition = 0
+    this.limit = size
+    this.base = start
+    this.end = start + size
+    this.refs = 1
   }
 
   /**

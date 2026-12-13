@@ -1,4 +1,13 @@
-import { chmodSync, linkSync, renameSync, rmSync, statSync } from 'node:fs'
+import {
+  chmodSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { isIPv4 } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -362,6 +371,11 @@ type Peer = {
    * The channel while it's still shaking hands, or null
    */
   dialling: Channel | null
+
+  /**
+   * Cancels an in-flight dial, or null
+   */
+  dialAbort: AbortController | null
 
   /**
    * Messages waiting to go out together
@@ -1071,6 +1085,11 @@ export class ShardLink {
   private readonly own: ShardPeer | null
 
   /**
+   * Owner-only directory holding default local cluster sockets, or null
+   */
+  private readonly localDirectory: string | null
+
+  /**
    * Finds shards as they come and go, or null for a fixed list
    */
   private readonly discovery: Discovery | null
@@ -1319,6 +1338,12 @@ export class ShardLink {
       discovery === null
         ? (this.peers.get(id) ?? null)
         : (options.bind ?? options.address ?? null)
+    this.localDirectory =
+      discovery === null &&
+      options.peers === undefined &&
+      Cluster.clusterId !== null
+        ? ShardLink.localDirectoryFor(Cluster.clusterId)
+        : null
     this.refreshEvery = options.refresh ?? 1000
     this.poller = null
     this.reading = false
@@ -1491,6 +1516,14 @@ export class ShardLink {
   }
 
   /**
+   * Owner-only directory path for one local cluster's sockets
+   * @param cluster the cluster id
+   */
+  private static localDirectoryFor(cluster: string): string {
+    return join(tmpdir(), `netify-${cluster}`)
+  }
+
+  /**
    * Unix socket paths for every worker in this cluster, empty outside one
    */
   private static localPeers(): ShardPeer[] {
@@ -1498,10 +1531,11 @@ export class ShardLink {
     const count = Cluster.workerCount
     if (cluster === null || count === null) return []
 
+    const directory = ShardLink.localDirectoryFor(cluster)
     return Array.from(
       { length: count },
       (_: unknown, index: number): ShardPeer => ({
-        unix: join(tmpdir(), `netify-${cluster}-${String(index)}.sock`),
+        unix: join(directory, `${String(index)}.sock`),
       }),
     )
   }
@@ -2103,6 +2137,11 @@ export class ShardLink {
     for (const peer of peers) {
       if (peer.timer !== null) clearTimeout(peer.timer)
       peer.timer = null
+      if (peer.dialAbort !== null) {
+        const abort = peer.dialAbort
+        peer.dialAbort = null
+        abort.abort(new Error('Link is closed'))
+      }
     }
 
     this.connections.clear()
@@ -2112,8 +2151,12 @@ export class ShardLink {
     const kept = this.keepSocket()
     await this.server?.close()
 
-    if (kept === null) this.removeSocket()
-    else renameSync(kept.spare, kept.path)
+    if (kept === null) {
+      this.removeSocket()
+      this.removeDirectory()
+    } else {
+      renameSync(kept.spare, kept.path)
+    }
 
     await this.discovery?.leave().catch((err: unknown): void => {
       this.logger.warn({ err }, 'Shard could not leave')
@@ -2212,6 +2255,24 @@ export class ShardLink {
     const own = this.own
     if (own === null) return
 
+    if ('unix' in own && this.localDirectory !== null) {
+      mkdirSync(this.localDirectory, {
+        /**
+         * Safe across sibling workers starting together
+         */
+        recursive: true,
+        /**
+         * Restricts access to the cluster owner
+         */
+        mode: 0o700,
+      })
+      if (!lstatSync(this.localDirectory).isDirectory()) {
+        throw new Error('Socket directory is invalid')
+      }
+
+      chmodSync(this.localDirectory, 0o700)
+    }
+
     this.removeSocket()
     const bootstrap = new ServerBootstrap()
     if (!('unix' in own)) {
@@ -2289,6 +2350,19 @@ export class ShardLink {
   private removeSocket(): void {
     const own = this.own
     if (own !== null && 'unix' in own) rmSync(own.unix, { force: true })
+  }
+
+  /**
+   * Removes the local cluster socket directory once no sockets remain inside
+   */
+  private removeDirectory(): void {
+    if (this.localDirectory === null) return
+
+    try {
+      rmdirSync(this.localDirectory)
+    } catch {
+      return
+    }
   }
 
   /**
@@ -2919,9 +2993,11 @@ export class ShardLink {
     const retry = this.retries.get(shard)
     if (retry !== undefined && performance.now() < retry.until) return null
 
+    const dialAbort = new AbortController()
     const peer: Peer = {
       channel: null,
       dialling: null,
+      dialAbort,
       queue: [],
       relayed: null,
       spareRelayed: null,
@@ -2936,6 +3012,12 @@ export class ShardLink {
 
     peer.timer = setTimeout((): void => {
       peer.timer = null
+      if (peer.dialAbort !== null) {
+        const abort = peer.dialAbort
+        peer.dialAbort = null
+        abort.abort(new Error('Dial timed out'))
+      }
+
       this.lose(shard, peer)
       void peer.dialling?.close()
     }, this.timeout)
@@ -2950,13 +3032,24 @@ export class ShardLink {
          * Room well past the backlog the link sheds at
          */
         maxPendingBytes: this.maxBacklog * 2 + this.maxMessageSize,
+        /**
+         * Bounds the TCP connect before the handshake starts
+         */
+        connectTimeout: this.timeout,
       })
-      .connect(address)
+      .connect(address, {
+        /**
+         * Cancels the dial on timeout, peer loss or link close
+         */
+        signal: dialAbort.signal,
+      })
       .then(
         (channel: Channel): void => {
+          peer.dialAbort = null
           this.opened(shard, peer, channel)
         },
         (error: unknown): void => {
+          peer.dialAbort = null
           this.lose(shard, peer, ShardLink.reasonFor(error))
         },
       )
@@ -3062,6 +3155,11 @@ export class ShardLink {
     if (peer.channel !== null) this.tally.drops += 1
     if (peer.timer !== null) clearTimeout(peer.timer)
     peer.timer = null
+    if (peer.dialAbort !== null) {
+      const abort = peer.dialAbort
+      peer.dialAbort = null
+      abort.abort(new Error(reason))
+    }
     peer.queue = []
     peer.parked = []
     peer.parkedBytes = 0

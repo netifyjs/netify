@@ -8,6 +8,8 @@ describe('CookieJar', (): void => {
     const time = CookieJar.now()
     const sender = { hostname: '2001:db8::1', port: 4000 }
     const cookie = jar.issue(sender, 7, time)
+    const scratch = new Uint8Array(29)
+    jar.issueInto(sender, 7, time, scratch, 13)
     const checks = [
       jar.verify(sender, 7, time, cookie),
       jar.verify({ ...sender, port: 4001 }, 7, time, cookie),
@@ -25,6 +27,9 @@ describe('CookieJar', (): void => {
       jar.spend(new Uint8Array(16).fill(index), { hostname, port: 1 }),
     )
 
+    expect<Uint8Array>(scratch.subarray(13, 29)).toEqual(
+      Uint8Array.from(cookie),
+    )
     expect<boolean[]>(checks).toEqual([true, false, false, true, false])
     expect<boolean[]>(spends).toEqual([true, false, true, true])
   })

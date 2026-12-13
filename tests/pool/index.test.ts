@@ -2,16 +2,19 @@ import { afterEach, describe, expect, test } from 'bun:test'
 
 import {
   Bootstrap,
+  type ConnectCallOptions,
+  type ConnectOptions,
   ServerBootstrap,
   type ServerChannel,
 } from '../../src/bootstrap/index.ts'
-import type { Channel } from '../../src/channel/index.ts'
+import { Channel, type ChannelSetup } from '../../src/channel/index.ts'
 import { ChannelPool, type ChannelPoolStats } from '../../src/pool/index.ts'
 import { Shutdown } from '../../src/shutdown/index.ts'
 import { Collector } from '../fixtures/collector/index.ts'
 import { EchoHandler } from '../fixtures/handlers/index.ts'
 import { MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
+import { FakeTransport } from '../fixtures/transport/index.ts'
 
 const hostname = '127.0.0.1'
 const servers: ServerChannel[] = []
@@ -54,6 +57,63 @@ const clientBootstrap = (): Bootstrap =>
     .handler((channel: Channel): void => {
       channel.pipeline.addLast<Collector>('collector', new Collector())
     })
+
+/**
+ * Active fake channel for deterministic pool tests
+ * @param transport optional fake transport
+ */
+const fakeChannel = (
+  transport: FakeTransport = new FakeTransport(),
+): Channel => {
+  const channel = new Channel(transport, {
+    /**
+     * Suppresses test console logs
+     */
+    logger: new MemoryLogger(),
+  })
+  channel.activate()
+  return channel
+}
+
+/**
+ * Bootstrap whose connect calls are driven directly by tests
+ * @class
+ */
+class ControlledBootstrap extends Bootstrap {
+  /**
+   * Custom connect handler supplied by the test
+   */
+  private readonly onConnect: (
+    address: ConnectOptions,
+    signal: AbortSignal | undefined,
+  ) => Promise<Channel>
+
+  /**
+   * @param onConnect produces or holds each dialled channel
+   */
+  public constructor(
+    onConnect: (
+      address: ConnectOptions,
+      signal: AbortSignal | undefined,
+    ) => Promise<Channel>,
+  ) {
+    super()
+    this.onConnect = onConnect
+  }
+
+  /**
+   * Forwards the dial address and abort signal to the test hook
+   * @param address target address
+   * @param options per-call dial options
+   */
+  public override connect(
+    address: ConnectOptions,
+    options: ConnectCallOptions | ChannelSetup | null = null,
+  ): Promise<Channel> {
+    const signal = typeof options === 'function' ? undefined : options?.signal
+    return this.onConnect(address, signal)
+  }
+}
 
 /**
  * Sends text over a pooled channel and reads the echo back
@@ -471,5 +531,297 @@ describe('ChannelPool', (): void => {
     expect<boolean>(watchedPool.isClosed).toBe(true)
     expect<boolean>(stuck.isActive).toBe(false)
     expect<number>(watchedPool.stats.total).toBe(0)
+  })
+
+  test('aborts in-flight dials on close, drain and timeout, and pumps waiters after dial failure', async (): Promise<void> => {
+    const signals: AbortSignal[] = []
+    const hangingBootstrap = new ControlledBootstrap(
+      (
+        _address: ConnectOptions,
+        signal: AbortSignal | undefined,
+      ): Promise<Channel> => {
+        if (signal !== undefined) signals.push(signal)
+
+        const pending = Promise.withResolvers<Channel>()
+        signal?.addEventListener(
+          'abort',
+          (): void => {
+            pending.reject(new Error('Connect aborted'))
+          },
+          {
+            /**
+             * Fires at most once
+             */
+            once: true,
+          },
+        )
+        return pending.promise
+      },
+    )
+
+    const closePool = ChannelPool.of({
+      /**
+       * Controlled client bootstrap
+       */
+      bootstrap: hangingBootstrap,
+      /**
+       * Dummy target address
+       */
+      address: { hostname, port: 1 },
+      /**
+       * Single connection slot
+       */
+      max: 1,
+      /**
+       * Disable timeout so close triggers the abort
+       */
+      acquireTimeout: 0,
+    })
+    pools.push(closePool)
+
+    const pendingAcquire = closePool.acquire()
+    expect<number>(signals.length).toBe(1)
+    expect<boolean>(signals[0]?.aborted ?? false).toBe(false)
+
+    await closePool.close()
+    expect<boolean>(signals[0]?.aborted ?? false).toBe(true)
+    expect<string>((await caught(pendingAcquire)).message).toBe(
+      'Pool is closed',
+    )
+    expect<number>(closePool.stats.connecting).toBe(0)
+
+    const drainPool = ChannelPool.of({
+      /**
+       * Controlled client bootstrap
+       */
+      bootstrap: hangingBootstrap,
+      /**
+       * Dummy target address
+       */
+      address: { hostname, port: 1 },
+      /**
+       * Warm one idle connection
+       */
+      min: 1,
+      /**
+       * Single connection slot
+       */
+      max: 1,
+      /**
+       * Disable timeout so drain triggers the abort
+       */
+      acquireTimeout: 0,
+    })
+    pools.push(drainPool)
+
+    const warming = drainPool.warm()
+    expect<number>(signals.length).toBe(2)
+
+    await drainPool.drain()
+    expect<boolean>(signals[1]?.aborted ?? false).toBe(true)
+    expect<string>((await caught(warming)).message).toBe('Connect aborted')
+
+    let dialAttempt = 0
+    const recoverySignals: AbortSignal[] = []
+    const recoveryBootstrap = new ControlledBootstrap(
+      async (
+        _address: ConnectOptions,
+        signal: AbortSignal | undefined,
+      ): Promise<Channel> => {
+        dialAttempt += 1
+        if (signal !== undefined) recoverySignals.push(signal)
+        if (dialAttempt === 1) return fakeChannel()
+
+        if (dialAttempt === 2) {
+          const hanging = Promise.withResolvers<Channel>()
+          signal?.addEventListener(
+            'abort',
+            (): void => {
+              hanging.reject(new Error('Connect aborted'))
+            },
+            {
+              /**
+               * Fires at most once
+               */
+              once: true,
+            },
+          )
+          return await hanging.promise
+        }
+
+        return fakeChannel()
+      },
+    )
+
+    const recoveryPool = ChannelPool.of({
+      /**
+       * Controlled client bootstrap
+       */
+      bootstrap: recoveryBootstrap,
+      /**
+       * Dummy target address
+       */
+      address: { hostname, port: 1 },
+      /**
+       * Single connection slot
+       */
+      max: 1,
+      /**
+       * Short timeout applied to background waiter dials
+       */
+      acquireTimeout: 40,
+    })
+    pools.push(recoveryPool)
+
+    const initial = await recoveryPool.acquire()
+    const firstWaiter = recoveryPool.acquire({
+      /**
+       * Long waiter budget so the background dial timeout settles it
+       */
+      timeout: 2000,
+    })
+    const secondWaiter = recoveryPool.acquire({
+      /**
+       * Long waiter budget so it receives the pumped replacement dial
+       */
+      timeout: 2000,
+    })
+
+    recoveryPool.discard(initial)
+    expect<string>((await caught(firstWaiter)).message).toBe('Connect aborted')
+    expect<boolean>(recoverySignals[1]?.aborted ?? false).toBe(true)
+
+    const rescued = await secondWaiter
+    expect<boolean>(rescued.isActive).toBe(true)
+    recoveryPool.release(rescued)
+
+    let idleAttempt = 0
+    const idleDial = Promise.withResolvers<Channel>()
+    const idleRecoveryBootstrap = new ControlledBootstrap(
+      (): Promise<Channel> => {
+        idleAttempt += 1
+        if (idleAttempt === 1) return idleDial.promise
+        return Promise.resolve<Channel>(fakeChannel())
+      },
+    )
+    const idleRecoveryPool = ChannelPool.of({
+      /**
+       * Controlled client bootstrap
+       */
+      bootstrap: idleRecoveryBootstrap,
+      /**
+       * Dummy target address
+       */
+      address: { hostname, port: 1 },
+      /**
+       * One warm slot
+       */
+      min: 1,
+      /**
+       * Single connection slot
+       */
+      max: 1,
+      /**
+       * Disable timeout
+       */
+      acquireTimeout: 0,
+    })
+    pools.push(idleRecoveryPool)
+
+    const warmCall = idleRecoveryPool.warm()
+    const waiterDuringWarm = idleRecoveryPool.acquire()
+    idleDial.reject(new Error('Upstream failed'))
+
+    expect<string>((await caught(warmCall)).message).toBe('Upstream failed')
+    const afterIdleFailure = await waiterDuringWarm
+    expect<boolean>(afterIdleFailure.isActive).toBe(true)
+    idleRecoveryPool.release(afterIdleFailure)
+  })
+
+  test('compacts waiter and idle tombstones and handles rejected channel closes', async (): Promise<void> => {
+    const bootstrap = new ControlledBootstrap((): Promise<Channel> => {
+      return Promise.resolve<Channel>(fakeChannel())
+    })
+    const pool = ChannelPool.of({
+      /**
+       * Controlled client bootstrap
+       */
+      bootstrap,
+      /**
+       * Dummy target address
+       */
+      address: { hostname, port: 1 },
+      /**
+       * Keep one idle slot without idle eviction
+       */
+      min: 1,
+      /**
+       * Single connection slot
+       */
+      max: 1,
+      /**
+       * Unlimited waiter timeout so sweepWaiters never runs
+       */
+      acquireTimeout: 0,
+      /**
+       * Disable idle eviction so sweepIdle never runs
+       */
+      idleTimeout: 0,
+    })
+    pools.push(pool)
+
+    const held = await pool.acquire()
+    for (let index = 0; index < 40; index++) {
+      const controller = new AbortController()
+      const waiting = pool.acquire({
+        /**
+         * No timer
+         */
+        timeout: 0,
+        /**
+         * Aborted right after queueing
+         */
+        signal: controller.signal,
+      })
+      controller.abort(new Error('cancelled'))
+      await caught(waiting)
+    }
+
+    const queues = pool as unknown as {
+      readonly waiters: { readonly length: number }
+      readonly idleChannels: { readonly length: number }
+      readonly idleAt: { readonly length: number }
+    }
+    expect<number>(queues.waiters.length).toBeLessThanOrEqual(16)
+    expect<number>(pool.stats.waiting).toBe(0)
+
+    pool.release(held)
+    for (let index = 0; index < 40; index++) {
+      const channel = await pool.acquire()
+      pool.release(channel)
+      await channel.close()
+      await Bun.sleep(0)
+    }
+
+    expect<number>(queues.idleChannels.length).toBeLessThanOrEqual(18)
+    expect<number>(queues.idleAt.length).toBe(queues.idleChannels.length)
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const broken = await pool.acquire()
+      const closeError = new Error('Close failed')
+      broken.close = (): Promise<void> => Promise.reject<never>(closeError)
+      pool.discard(broken)
+      await Bun.sleep(10)
+      await pool.close()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect<unknown[]>(unhandled).toEqual([])
   })
 })

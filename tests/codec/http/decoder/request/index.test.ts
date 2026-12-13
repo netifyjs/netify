@@ -1,12 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  DecoderError,
   HttpContent,
+  HttpDecoderError,
   HttpMethod,
   HttpRequest,
   HttpRequestDecoder,
+  HttpResponseStatus,
   LastHttpContent,
-} from '../../../../../src/codec/http/index.ts'
+} from '../../../../../src/codec/index.ts'
 import { Harness } from '../../../../fixtures/harness/index.ts'
 
 /**
@@ -213,5 +216,129 @@ describe('HttpRequestDecoder', (): void => {
     expect<string[]>(bareLfTrailer.errors()).toEqual(['Header is invalid'])
     expect<string[]>(noHost.errors()).toEqual(['Host header is invalid'])
     expect<string[]>(twoHosts.errors()).toEqual(['Host header is invalid'])
+  })
+
+  test('rejects trailing whitespace on chunk size without extensions and bounds header scans', async (): Promise<void> => {
+    const spaces = new Harness(new HttpRequestDecoder())
+    const tab = new Harness(new HttpRequestDecoder())
+    const extended = new Harness(new HttpRequestDecoder())
+
+    await spaces.feed(
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4   \r\ntest\r\n0\r\n\r\n',
+    )
+    await tab.feed(
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\t\r\ntest\r\n0\r\n\r\n',
+    )
+    await extended.feed(
+      'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4 ;ext=1\r\ntest\r\n0\r\n\r\n',
+    )
+
+    expect<boolean>(spaces.recorder.errors[0] instanceof DecoderError).toBe(
+      true,
+    )
+    expect<string[]>(spaces.errors()).toEqual(['Chunk size is invalid'])
+    expect<boolean>(tab.recorder.errors[0] instanceof DecoderError).toBe(true)
+    expect<string[]>(tab.errors()).toEqual(['Chunk size is invalid'])
+    expect<string[]>(extended.errors()).toEqual([])
+    expect<string>(bodyOf(extended)).toBe('test')
+
+    const oversized = new Harness(
+      new HttpRequestDecoder({
+        /**
+         * Small header cap
+         */
+        maxHeaderSize: 64,
+      }),
+    )
+    const payload = 'a'.repeat(1024 * 1024)
+
+    await oversized.feed('POST / HTTP/1.1\r\nHost: x\r\n', `X-Big: ${payload}`)
+
+    const failure = oversized.recorder.errors[0]
+    if (!(failure instanceof HttpDecoderError)) {
+      throw new Error('Not an HTTP decoder error')
+    }
+
+    expect<string[]>(oversized.errors()).toEqual(['Header is too large'])
+    expect<HttpResponseStatus>(failure.status).toBe(
+      HttpResponseStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+    )
+  })
+
+  test('validates Host header syntax per RFC 9110', async (): Promise<void> => {
+    const valid = [
+      'GET / HTTP/1.1\r\nHost: example.com\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:65535\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n',
+      'GET / HTTP/1.0\r\n\r\n',
+      'GET / HTTP/1.0\r\nHost: example.com:80\r\n\r\n',
+    ]
+    for (const raw of valid) {
+      const whole = new Harness(new HttpRequestDecoder())
+      const split = new Harness(new HttpRequestDecoder())
+      await whole.feed(raw)
+      await split.feed(
+        ...[...new TextEncoder().encode(raw)].map((byte: number): number[] => [
+          byte,
+        ]),
+      )
+
+      expect<string[]>(whole.errors()).toEqual([])
+      expect<string[]>(split.errors()).toEqual([])
+      expect<boolean>(whole.recorder.messages[0] instanceof HttpRequest).toBe(
+        true,
+      )
+      expect<boolean>(split.recorder.messages[0] instanceof HttpRequest).toBe(
+        true,
+      )
+    }
+
+    const invalid = [
+      'GET / HTTP/1.1\r\nHost:\r\n\r\n',
+      'GET / HTTP/1.0\r\nHost:\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: foo bar\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: foo\tbar\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: evil/path\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com?a=1\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com#frag\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:+80\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:-1\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: example.com:abc\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: :8080\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [::1\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: []\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [not-ipv6]\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [::1]extra\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: [::1]:70000\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: ::1\r\n\r\n',
+      'GET / HTTP/1.0\r\nHost: evil@host\r\n\r\n',
+    ]
+    for (const raw of invalid) {
+      const whole = new Harness(new HttpRequestDecoder())
+      const split = new Harness(new HttpRequestDecoder())
+      await whole.feed(raw)
+      await split.feed(
+        ...[...new TextEncoder().encode(raw)].map((byte: number): number[] => [
+          byte,
+        ]),
+      )
+
+      for (const harness of [whole, split]) {
+        const failure = harness.recorder.errors[0]
+        expect<boolean>(failure instanceof HttpDecoderError).toBe(true)
+        expect<HttpResponseStatus | undefined>(
+          failure instanceof HttpDecoderError ? failure.status : undefined,
+        ).toBe(HttpResponseStatus.BAD_REQUEST)
+        expect<string[]>(harness.errors()).toEqual(['Host header is invalid'])
+      }
+    }
   })
 })

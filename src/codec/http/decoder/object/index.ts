@@ -1,3 +1,5 @@
+import { isIPv6 } from 'node:net'
+
 import type { HttpObject } from '../../message/index.ts'
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { ByteToMessageDecoder } from '../../../decoder/index.ts'
@@ -125,6 +127,12 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private static readonly maxBlankLines: number = 4
 
   /**
+   * Allowed ASCII bytes in an RFC 3986 reg-name outside percent encodings
+   */
+  private static readonly hostTable: Uint8Array =
+    HttpObjectDecoder.buildHostTable()
+
+  /**
    * Cap on the request or status line
    */
   private readonly maxInitialLineLength: number
@@ -205,6 +213,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private hosts: number
 
   /**
+   * Value of the Host header seen in the current block, or null
+   */
+  private hostValue: string | null
+
+  /**
    * Bytes left in a fixed body or the current chunk
    */
   private remaining: number
@@ -269,6 +282,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.lengths = null
     this.codings = null
     this.hosts = 0
+    this.hostValue = null
     this.remaining = 0
     this.scanned = 0
     this.blankLines = 0
@@ -561,6 +575,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     let lengths: string | null = null
     let codings: string | null = null
     let hosts = 0
+    let hostValue: string | null = null
 
     while (cursor < limit) {
       const absStart = base + cursor
@@ -586,7 +601,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
           )
         }
 
-        if (!strict) return 0
+        if (!strict) return -1
 
         input.readerIndex = cursor
         this.message = message
@@ -598,6 +613,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         this.lengths = lengths
         this.codings = codings
         this.hosts = hosts
+        this.hostValue = hostValue
         this.state = 'headers'
         this.scanned = 0
         return 0
@@ -628,6 +644,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         this.lengths = lengths
         this.codings = codings
         this.hosts = hosts
+        this.hostValue = hostValue
         this.state = 'headers'
         this.scanned = 0
         this.endHeaderBlock(out)
@@ -1045,6 +1062,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       headers.appendParsed(key, name, value, ascii)
       if (key === 'host') {
         hosts += 1
+        hostValue = value
       } else if (key === 'content-length') {
         lengths = lengths === null ? value : `${lengths},${value}`
       } else if (key === 'transfer-encoding') {
@@ -1054,7 +1072,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       cursor = lf + 1
     }
 
-    if (!strict) return 0
+    if (!strict) return -1
 
     input.readerIndex = cursor
     this.message = message
@@ -1066,6 +1084,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.lengths = lengths
     this.codings = codings
     this.hosts = hosts
+    this.hostValue = hostValue
     this.state = 'headers'
     this.scanned = 0
     return 0
@@ -1222,7 +1241,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     out: HttpObject[],
   ): void {
     const limit = this.maxHeaderSize - this.headerSize
-    const end = this.blockEnd(input)
+    const end = this.blockEnd(input, limit + 2)
     if (end === -1) {
       if (input.readableBytes > limit + 2) {
         throw new HttpDecoderError(
@@ -1307,16 +1326,15 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   /**
    * Index right after the blank line, or -1 if it hasn't arrived
    * @param input bytes to scan, picking up at the last unfinished line
+   * @param maxBytes most unread bytes to inspect
    */
-  private blockEnd(input: ByteBuf): number {
+  private blockEnd(input: ByteBuf, maxBytes: number): number {
+    const limitEnd = Math.min(input.writerIndex, input.readerIndex + maxBytes)
     let start = input.readerIndex + this.scanned
 
-    for (;;) {
-      const newline = input.indexOf(0x0a, start)
-      if (newline === -1) {
-        this.scanned = start - input.readerIndex
-        return -1
-      }
+    while (start < limitEnd) {
+      const newline = input.indexOf(0x0a, start, limitEnd)
+      if (newline === -1) break
 
       const length = newline - start
       if (length === 0 || (length === 1 && input.getUint8(start) === 0x0d)) {
@@ -1326,6 +1344,9 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
       start = newline + 1
     }
+
+    this.scanned = start - input.readerIndex
+    return -1
   }
 
   /**
@@ -1406,6 +1427,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     const key = name.toLowerCase()
     if (key === 'host') {
       this.hosts += 1
+      this.hostValue = value
     } else if (key === 'content-length') {
       this.lengths = this.lengths === null ? value : `${this.lengths},${value}`
     } else if (key === 'transfer-encoding') {
@@ -1439,7 +1461,17 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       const validHost = message.version.keepAliveDefault
         ? this.hosts === 1
         : this.hosts <= 1
-      if (!validHost) throw new DecoderError('Host header is invalid')
+      if (
+        !validHost ||
+        (this.hosts === 1 &&
+          (this.hostValue === null ||
+            !HttpObjectDecoder.isValidHost(this.hostValue)))
+      ) {
+        throw new HttpDecoderError(
+          'Host header is invalid',
+          HttpResponseStatus.BAD_REQUEST,
+        )
+      }
 
       if (
         message.headers.hasConnection &&
@@ -1646,10 +1678,12 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
     const semi = line.indexOf(';')
     let sizeEnd = semi === -1 ? line.length : semi
-    while (sizeEnd > 0) {
-      const tail = line.charCodeAt(sizeEnd - 1)
-      if (tail !== 0x20 && tail !== 0x09) break
-      sizeEnd -= 1
+    if (semi !== -1) {
+      while (sizeEnd > 0) {
+        const tail = line.charCodeAt(sizeEnd - 1)
+        if (tail !== 0x20 && tail !== 0x09) break
+        sizeEnd -= 1
+      }
     }
 
     if (sizeEnd === 0 || sizeEnd > 13) {
@@ -1762,7 +1796,104 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     this.lengths = null
     this.codings = null
     this.hosts = 0
+    this.hostValue = null
     this.state = state
+  }
+
+  /**
+   * Builds the lookup table for RFC 3986 reg-name bytes
+   */
+  private static buildHostTable(): Uint8Array {
+    const table = new Uint8Array(128)
+    for (let code = 0x30; code <= 0x39; code++) table[code] = 1
+    for (let code = 0x41; code <= 0x5a; code++) table[code] = 1
+    for (let code = 0x61; code <= 0x7a; code++) table[code] = 1
+    for (const symbol of "-._~!$&'()*+,;=") {
+      table[symbol.charCodeAt(0)] = 1
+    }
+
+    return table
+  }
+
+  /**
+   * Whether a Host header value matches RFC 9110 uri-host with optional port
+   * @param value trimmed Host header value
+   */
+  private static isValidHost(value: string): boolean {
+    if (value.length === 0) return false
+
+    if (value.charCodeAt(0) === 0x5b) {
+      const close = value.indexOf(']')
+      if (close <= 1) return false
+      if (!isIPv6(value.slice(1, close))) return false
+      if (close === value.length - 1) return true
+      if (value.charCodeAt(close + 1) !== 0x3a) return false
+
+      return HttpObjectDecoder.isValidPort(value, close + 2)
+    }
+
+    const colon = value.indexOf(':')
+    let hostEnd = value.length
+    if (colon !== -1) {
+      if (colon === 0 || !HttpObjectDecoder.isValidPort(value, colon + 1)) {
+        return false
+      }
+
+      hostEnd = colon
+    }
+
+    const table = HttpObjectDecoder.hostTable
+    for (let index = 0; index < hostEnd; index++) {
+      const code = value.charCodeAt(index)
+      if (code === 0x25) {
+        if (
+          index + 2 >= hostEnd ||
+          !HttpObjectDecoder.isHexDigit(value.charCodeAt(index + 1)) ||
+          !HttpObjectDecoder.isHexDigit(value.charCodeAt(index + 2))
+        ) {
+          return false
+        }
+
+        index += 2
+        continue
+      }
+
+      if (code >= 128 || table[code] !== 1) return false
+    }
+
+    return true
+  }
+
+  /**
+   * Whether a port substring is digits only within 0..65535
+   * @param value full Host header value
+   * @param start index right after the colon
+   */
+  private static isValidPort(value: string, start: number): boolean {
+    const length = value.length - start
+    if (length <= 0 || length > 5) return false
+
+    let port = 0
+    for (let index = start; index < value.length; index++) {
+      const code = value.charCodeAt(index)
+      if (code < 0x30 || code > 0x39) return false
+
+      port = port * 10 + (code - 0x30)
+    }
+
+    return port <= 65_535
+  }
+
+  /**
+   * Whether a character code is an ASCII hex digit
+   * @param code UTF-16 code unit
+   */
+  private static isHexDigit(code: number): boolean {
+    return (
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x46) ||
+      (code >= 0x61 && code <= 0x66)
+    )
   }
 
   /**

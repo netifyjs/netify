@@ -399,7 +399,7 @@ export class EventLoopMonitor {
     const lag = Math.max(0, elapsedMs - this.interval)
 
     this.recordSample(lag)
-    if (this.isStillRunning()) this.schedule()
+    if (this.isStillRunning() && !this.hasTimer()) this.schedule()
   }
 
   /**
@@ -407,6 +407,13 @@ export class EventLoopMonitor {
    */
   private isStillRunning(): boolean {
     return this.running
+  }
+
+  /**
+   * Fresh timer check across callbacks that might restart sampling
+   */
+  private hasTimer(): boolean {
+    return this.timer !== null
   }
 
   /**

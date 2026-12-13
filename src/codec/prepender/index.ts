@@ -69,6 +69,11 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
   private readonly splitThreshold: number
 
   /**
+   * Whether the prefix is a 4-byte big-endian integer
+   */
+  private readonly isBig4: boolean
+
+  /**
    * Sets up a prepender for this field layout
    * @param options prefix width and adjustments
    */
@@ -93,6 +98,7 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
       Number.MAX_SAFE_INTEGER,
     )
     this.splitThreshold = LengthFieldPrepender.splitAt - this.lengthFieldLength
+    this.isBig4 = this.lengthFieldLength === 4 && this.endian === 'big'
   }
 
   /**
@@ -244,22 +250,17 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
     if (length < 0 || length > this.maxLength) return false
 
     const bytes = message.array
-    if (field === 4 && this.endian === 'big') {
-      if (
-        bytes[start - 4] !== length >>> 24 ||
-        bytes[start - 3] !== ((length >>> 16) & 0xff) ||
-        bytes[start - 2] !== ((length >>> 8) & 0xff) ||
-        bytes[start - 1] !== (length & 0xff)
-      ) {
-        return false
-      }
+    if (this.isBig4) {
+      const existing =
+        (((bytes[start - 4] ?? 0) << 24) |
+          ((bytes[start - 3] ?? 0) << 16) |
+          ((bytes[start - 2] ?? 0) << 8) |
+          (bytes[start - 1] ?? 0)) >>>
+        0
+      if (existing !== length) return false
     } else if (field === 2 && this.endian === 'big') {
-      if (
-        bytes[start - 2] !== length >>> 8 ||
-        bytes[start - 1] !== (length & 0xff)
-      ) {
-        return false
-      }
+      const existing = ((bytes[start - 2] ?? 0) << 8) | (bytes[start - 1] ?? 0)
+      if (existing !== length) return false
     } else {
       return false
     }
@@ -276,7 +277,7 @@ export class LengthFieldPrepender extends MessageToByteEncoder<
    */
   private writeField(target: Uint8Array, offset: number, length: number): void {
     const field = this.lengthFieldLength
-    if (field === 4 && this.endian === 'big') {
+    if (this.isBig4) {
       target[offset] = length >>> 24
       target[offset + 1] = (length >>> 16) & 0xff
       target[offset + 2] = (length >>> 8) & 0xff

@@ -96,6 +96,16 @@ export type PeerOptions = {
    * Maximum inbound data packets per second from this peer, 0 for unlimited
    */
   readonly maxPacketsPerSecond?: number
+
+  /**
+   * Pre-decrypt bad packets per second tolerated from this peer, 64 by default
+   */
+  readonly maxBadPacketsPerSecond?: number
+
+  /**
+   * Authentication failures allowed before disconnecting this peer, 256 by default
+   */
+  readonly maxAuthFailures?: number
 }
 
 /**
@@ -320,6 +330,16 @@ const encoder = new TextEncoder()
  */
 export class ReliablePeer {
   /**
+   * Default pre-decrypt bad packets tolerated per second
+   */
+  public static readonly defaultMaxBadPacketsPerSecond: number = 64
+
+  /**
+   * Default failed decryptions allowed under one key
+   */
+  public static readonly defaultMaxAuthFailures: number = 256
+
+  /**
    * Where its packets go
    */
   public readonly address: PacketAddress
@@ -370,6 +390,11 @@ export class ReliablePeer {
   public failed: boolean
 
   /**
+   * Whether authentication failures crossed the peer limit
+   */
+  public authFailed: boolean
+
+  /**
    * Set by close, the handler hangs up on the next pass
    */
   public closing: boolean
@@ -413,6 +438,31 @@ export class ReliablePeer {
    * Last timestamp the inbound packet bucket refilled
    */
   private inboundRefilledAt: number
+
+  /**
+   * Pre-decrypt bad packet budget per second
+   */
+  private readonly maxBadPacketsPerSecond: number
+
+  /**
+   * Authentication failures allowed under one key
+   */
+  private readonly maxAuthFailures: number
+
+  /**
+   * Remaining pre-decrypt bad packet tokens
+   */
+  private badTokens: number
+
+  /**
+   * Last timestamp the bad packet bucket refilled
+   */
+  private badRefilledAt: number
+
+  /**
+   * Total authentication failures recorded on this peer
+   */
+  private authFailures: number
 
   /**
    * Settings from the handler
@@ -810,6 +860,7 @@ export class ReliablePeer {
     this.lastReceivedAt = this.createdAt
     this.lastSentAt = Number.NEGATIVE_INFINITY
     this.failed = false
+    this.authFailed = false
     this.closing = false
     this.dirty = false
     this.restingIn = -1
@@ -824,6 +875,14 @@ export class ReliablePeer {
     this.maxPacketsPerSecond = options.maxPacketsPerSecond ?? 0
     this.inboundTokens = this.maxPacketsPerSecond
     this.inboundRefilledAt = this.createdAt
+    this.maxBadPacketsPerSecond =
+      options.maxBadPacketsPerSecond ??
+      ReliablePeer.defaultMaxBadPacketsPerSecond
+    this.maxAuthFailures =
+      options.maxAuthFailures ?? ReliablePeer.defaultMaxAuthFailures
+    this.badTokens = this.maxBadPacketsPerSecond
+    this.badRefilledAt = Number.NEGATIVE_INFINITY
+    this.authFailures = 0
     this.nextSequence = 0
     this.sentMask = sentStart - 1
     this.sentSequences = new Int32Array(sentStart).fill(-1)
@@ -1058,10 +1117,25 @@ export class ReliablePeer {
     out: ReliableMessage[],
   ): ReceiptKind {
     const cipher = this.cipher
-    const replays = cipher === null ? 0 : cipher.replays
-    const body = cipher === null ? bytes : cipher.open(bytes)
-    if (body === null) {
-      return cipher?.replays === replays ? Receipt.malformed : Receipt.replayed
+    let body: Uint8Array
+    if (cipher === null) {
+      body = bytes
+    } else {
+      if (this.authFailed) return Receipt.refused
+      if (this.maxBadPacketsPerSecond > 0 && !this.hasBadBudget(now)) {
+        return Receipt.refused
+      }
+
+      const replays = cipher.replays
+      const opened = cipher.open(bytes)
+      if (opened === null) {
+        if (cipher.replays !== replays) return Receipt.replayed
+
+        this.recordAuthFailure()
+        return Receipt.malformed
+      }
+
+      body = opened
     }
 
     if (this.maxPacketsPerSecond > 0 && !this.allowInbound(now)) {
@@ -1099,6 +1173,61 @@ export class ReliablePeer {
     }
 
     return receipt
+  }
+
+  /**
+   * Authenticates a sealed control packet against the peer's bad-packet budget
+   * @param bytes the sealed control packet
+   * @param now current time in ms
+   */
+  public authenticate(bytes: Uint8Array, now: number): ReceiptKind {
+    const cipher = this.cipher
+    if (cipher === null) return Receipt.taken
+    if (this.authFailed) return Receipt.refused
+    if (this.maxBadPacketsPerSecond > 0 && !this.hasBadBudget(now)) {
+      return Receipt.refused
+    }
+
+    const replays = cipher.replays
+    const opened = cipher.open(bytes)
+    if (opened !== null) return Receipt.taken
+    if (cipher.replays !== replays) return Receipt.replayed
+
+    this.recordAuthFailure()
+    return Receipt.malformed
+  }
+
+  /**
+   * Whether the peer still has room in its per-second pre-decrypt bad-packet budget
+   * @param now current time in ms
+   */
+  private hasBadBudget(now: number): boolean {
+    const rate = this.maxBadPacketsPerSecond
+    if (!Number.isFinite(this.badRefilledAt)) {
+      this.badRefilledAt = now
+    } else {
+      const elapsed = now - this.badRefilledAt
+      if (elapsed > 0) {
+        this.badTokens = Math.min(
+          rate,
+          this.badTokens + (rate * elapsed) / 1000,
+        )
+        this.badRefilledAt = now
+      }
+    }
+
+    return this.badTokens >= 1
+  }
+
+  /**
+   * Charges one failed decryption against the bad-packet budget and integrity cap
+   */
+  private recordAuthFailure(): void {
+    if (this.badTokens > 0) this.badTokens -= 1
+    this.authFailures += 1
+    if (this.maxAuthFailures > 0 && this.authFailures >= this.maxAuthFailures) {
+      this.authFailed = true
+    }
   }
 
   /**

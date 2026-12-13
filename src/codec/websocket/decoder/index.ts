@@ -34,6 +34,11 @@ export type WebSocketDecoderOptions = {
   readonly maxMessagePayloadLength?: number
 
   /**
+   * Maximum fragments in one message, 1024 by default, 0 for unlimited
+   */
+  readonly maxFragments?: number
+
+  /**
    * Unmask and slice frames in the read buffer, on by default
    */
   readonly inPlace?: boolean
@@ -80,6 +85,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   public static readonly defaultMaxFramePayloadLength: number = 65536
 
   /**
+   * Default cap on fragments in one message
+   */
+  public static readonly defaultMaxFragments: number = 1024
+
+  /**
    * Whether the host stores 32 bit words little endian
    */
   private static readonly littleEndian: boolean =
@@ -111,6 +121,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   private readonly maxMessagePayloadLength: number
 
   /**
+   * Maximum fragments allowed in one message, 0 for unlimited
+   */
+  private readonly maxFragments: number
+
+  /**
    * Whether frames are slices of the read buffer
    */
   private readonly inPlace: boolean
@@ -119,6 +134,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
    * Set between the first fragment and the final one
    */
   private fragmented: boolean
+
+  /**
+   * Fragments read in the current fragmented message
+   */
+  private fragmentCount: number
 
   /**
    * Cumulative bytes read in the current fragmented message
@@ -169,6 +189,12 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       throw new RangeError('Message limit is invalid')
     }
 
+    const maxFragments =
+      options.maxFragments ?? WebSocketFrameDecoder.defaultMaxFragments
+    if (!Number.isSafeInteger(maxFragments) || maxFragments < 0) {
+      throw new RangeError('Max fragments is invalid')
+    }
+
     super(
       ByteToMessageDecoder.sized(
         {
@@ -184,8 +210,10 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     this.expectMaskedFrames = options.expectMaskedFrames
     this.maxFramePayloadLength = limit
     this.maxMessagePayloadLength = messageLimit
+    this.maxFragments = maxFragments
     this.inPlace = options.inPlace ?? true
     this.fragmented = false
+    this.fragmentCount = 0
     this.messagePayloadLength = 0
     this.failed = false
     this.closed = false
@@ -232,6 +260,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       }
     } catch (error) {
       this.failed = true
+      this.fragmentCount = 0
       input.skipBytes(input.readableBytes)
       throw error
     }
@@ -459,6 +488,17 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     ) {
       throw new CorruptedFrameError(
         'Message is too large',
+        WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
+      )
+    }
+
+    if (
+      head.opcode === WebSocketOpcode.CONTINUATION &&
+      this.maxFragments > 0 &&
+      this.fragmentCount + 1 > this.maxFragments
+    ) {
+      throw new CorruptedFrameError(
+        'Too many fragments',
         WebSocketCloseStatus.MESSAGE_TOO_BIG.code,
       )
     }
@@ -795,6 +835,13 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       this.messagePayloadLength = final
         ? 0
         : this.messagePayloadLength + content.readableBytes
+      if (final) {
+        this.fragmentCount = 0
+      } else if (head.opcode === WebSocketOpcode.CONTINUATION) {
+        this.fragmentCount += 1
+      } else {
+        this.fragmentCount = 1
+      }
     }
 
     switch (head.opcode) {

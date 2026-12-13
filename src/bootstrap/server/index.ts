@@ -240,8 +240,42 @@ export class ServerBootstrap {
    * @param options replaces anything set before
    */
   public options(options: ServerOptions): this {
+    const reason = ServerBootstrap.refusal(options)
+    if (reason !== null) throw new RangeError(reason)
+
     this.serverSettings = options
     return this
+  }
+
+  /**
+   * Why the server options are invalid, or null
+   * @param options what the caller passed in
+   */
+  private static refusal(options: ServerOptions): string | null {
+    if (
+      options.maxConnections !== undefined &&
+      (!Number.isInteger(options.maxConnections) || options.maxConnections < 1)
+    ) {
+      return 'Connection limit is invalid'
+    }
+
+    if (
+      options.maxConnectionsPerAddress !== undefined &&
+      (!Number.isInteger(options.maxConnectionsPerAddress) ||
+        options.maxConnectionsPerAddress < 1)
+    ) {
+      return 'Per-address limit is invalid'
+    }
+
+    if (
+      options.handshakeTimeout !== undefined &&
+      (!Number.isInteger(options.handshakeTimeout) ||
+        options.handshakeTimeout < 0)
+    ) {
+      return 'Handshake timeout is invalid'
+    }
+
+    return null
   }
 
   /**
@@ -362,13 +396,13 @@ export class ServerBootstrap {
     initializer: ChannelSetup,
     events: DispatcherEvents,
   ): Dispatcher {
-    const handshakeTimeout =
-      this.serverSettings.handshakeTimeout ??
-      ServerBootstrap.defaultHandshakeTimeout
-    if (this.serverSettings.tls === undefined || handshakeTimeout <= 0) {
+    if (this.serverSettings.tls === undefined) {
       return new Dispatcher(initializer, this.childSettings, events)
     }
 
+    const handshakeTimeout =
+      this.serverSettings.handshakeTimeout ??
+      ServerBootstrap.defaultHandshakeTimeout
     return new SecureDispatcher(
       initializer,
       this.childSettings,

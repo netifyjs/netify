@@ -31,6 +31,11 @@ export class ChannelGroup implements Iterable<Channel> {
   private readonly channels: Set<Channel>
 
   /**
+   * Channels that already have a close listener attached
+   */
+  private readonly watched: WeakSet<Channel>
+
+  /**
    * Policy guard for unwritable members, or null
    */
   private readonly slow: SlowConsumerGuard | null
@@ -51,6 +56,7 @@ export class ChannelGroup implements Iterable<Channel> {
    */
   public constructor(options: ChannelGroupOptions = {}) {
     this.channels = new Set<Channel>()
+    this.watched = new WeakSet<Channel>()
     this.slow = SlowConsumerGuard.from(options.slowConsumer)
     this.detach = (channel: Channel): void => {
       this.remove(channel)
@@ -99,14 +105,18 @@ export class ChannelGroup implements Iterable<Channel> {
    * @param channel the channel
    */
   public add(channel: Channel): this {
-    if (this.channels.has(channel)) return this
+    if (!channel.isOpen || this.channels.has(channel)) return this
 
     this.channels.add(channel)
     this.list = null
-    void channel.closed.then((): void => {
-      if (this.channels.delete(channel)) this.list = null
-      this.slow?.forget(channel)
-    })
+    if (!this.watched.has(channel)) {
+      this.watched.add(channel)
+      void channel.closed.then((): void => {
+        if (this.channels.delete(channel)) this.list = null
+        this.slow?.forget(channel)
+      })
+    }
+
     return this
   }
 
@@ -157,7 +167,7 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (matcher !== null && !matcher(channel)) continue
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.detach)
       ) {
         continue
@@ -205,7 +215,7 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (matcher !== null && !matcher(channel)) continue
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.detach)
       ) {
         continue
@@ -251,7 +261,7 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (channel === excluded) continue
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.detach)
       ) {
         continue
@@ -295,7 +305,7 @@ export class ChannelGroup implements Iterable<Channel> {
     for (const channel of list) {
       if (!channel.isActive || !predicate(channel)) continue
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.detach)
       ) {
         continue

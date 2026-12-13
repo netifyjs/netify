@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 
 import {
   InboundHandlerAdapter,
+  OutboundHandlerAdapter,
   type HandlerContext,
   type InboundHandler,
 } from '../../src/channel/index.ts'
@@ -11,6 +12,7 @@ import {
   type DatagramChannel,
 } from '../../src/datagram/index.ts'
 import {
+  PacketCipher,
   PacketKind,
   connectPacket,
   disconnectPacket,
@@ -675,5 +677,99 @@ describe('ReliableBootstrap', (): void => {
     expect<number>(replies.length).toBe(1)
     expect<number | undefined>(replies[0]?.[0]).toBe(PacketKind.challenge)
     expect<number>(server.handler.snapshot().handshakesRefused).toBe(3)
+  })
+
+  test('batches challenge flushes in read bursts and isolates peer cipher exhaustion', async (): Promise<void> => {
+    let flushes = 0
+    const handler = new ReliableHandler({ role: 'server' })
+    const server = await new DatagramBootstrap()
+      .options({ logger: new MemoryLogger() })
+      .handler((child: DatagramChannel): void => {
+        child.pipeline.addLast<OutboundHandlerAdapter>(
+          'probe',
+          new (class extends OutboundHandlerAdapter {
+            /**
+             * Counts flushes emitted downstream
+             * @param context pipeline slot
+             */
+            public override flush(context: HandlerContext): void {
+              flushes += 1
+              context.flush()
+            }
+          })(),
+        )
+        child.pipeline.addLast<ReliableHandler>('reliable', handler)
+      })
+      .bind({ hostname })
+    channels.push(server)
+
+    const replies: Uint8Array[] = []
+    const clientSocket = await Bun.udpSocket({
+      hostname,
+      socket: {
+        data: (_: unknown, data: Uint8Array): void => {
+          replies.push(data.slice())
+        },
+      },
+    })
+    const port = server.localAddress.port
+    const salts = [1001, 1002, 1003, 1004]
+    for (const salt of salts) {
+      clientSocket.send(
+        connectPacket(salt, 0, null, null, terms),
+        port,
+        hostname,
+      )
+    }
+
+    await until((): boolean => replies.length === salts.length)
+    clientSocket.close()
+
+    expect<number[]>(
+      replies.map((packet: Uint8Array): number => readUint32(packet, 5)),
+    ).toEqual(salts)
+    expect<number>(flushes).toBeLessThan(salts.length)
+
+    const [encrypted, encryptedHandler, serverInbox] = await open({
+      role: 'server',
+      encryption: true,
+    })
+    const serverAddress = { hostname, port: encrypted.localAddress.port }
+    const [, firstClient] = await open({
+      role: 'client',
+      server: serverAddress,
+      encryption: true,
+    })
+    const [, secondClient, secondInbox] = await open({
+      role: 'client',
+      server: serverAddress,
+      encryption: true,
+    })
+    await Promise.all([firstClient.connected, secondClient.connected])
+    await until((): boolean => encryptedHandler.peers.size === 2)
+
+    const peers = [...encryptedHandler.peers]
+    const exhaustedPeer = peers[0]
+    const healthyPeer = peers[1]
+    if (exhaustedPeer?.cipher === null || exhaustedPeer === undefined) {
+      throw new Error('Peer cipher is missing')
+    }
+
+    if (healthyPeer === undefined) throw new Error('Second peer is missing')
+    ;(exhaustedPeer.cipher as unknown as { counter: number }).counter =
+      PacketCipher.maxCounter
+
+    exhaustedPeer.send(0, 'overflow')
+    healthyPeer.send(0, 'still-alive')
+    await until((): boolean => secondInbox.texts.includes('still-alive'))
+    await until((): boolean => encryptedHandler.peers.size === 1)
+
+    const disconnected = serverInbox.events.find(
+      (event: unknown): event is PeerDisconnected =>
+        event instanceof PeerDisconnected && event.peer === exhaustedPeer,
+    )
+    expect<string | undefined>(disconnected?.reason).toBe('local')
+    expect<string[]>(serverInbox.errors).toEqual([])
+    expect<string[]>(secondInbox.texts).toEqual(['still-alive'])
   })
 })

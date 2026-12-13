@@ -238,24 +238,31 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     start: number,
     limit: number,
   ): boolean {
+    if (this.fast === 4) {
+      return this.scanDirectBig4(context, input, start, limit)
+    }
+
     const bytes = input.array
-    const base = input.arrayOffset + this.lengthFieldOffset
+    const arrayOffset = input.arrayOffset
+    const base = arrayOffset + this.lengthFieldOffset
     const header = this.headerLength
     const strip = this.initialBytesToStrip
+    const adjustment = this.lengthAdjustment + header
+    const maxFrameLength = this.maxFrameLength
     const channel = context.channel
+    const openBefore = channel.isOpen
 
     let at = start
     let frame = this.spare
     this.spare = null
 
     while (limit - at >= header) {
-      const frameLength =
-        this.lengthAt(bytes, base + at) + this.lengthAdjustment + header
-      const valid =
-        frameLength >= header &&
-        frameLength <= this.maxFrameLength &&
-        strip <= frameLength
-      if (!valid) {
+      const frameLength = this.lengthAt(bytes, base + at) + adjustment
+      if (
+        frameLength < header ||
+        frameLength > maxFrameLength ||
+        strip > frameLength
+      ) {
         this.park(frame)
         return at > start
       }
@@ -267,15 +274,108 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
       }
 
       const next = at + frameLength
-      input.readerIndex = next
+      input.setReaderIndexUnchecked(next)
 
-      const slice = frame ?? this.createPooledFrame(frameLength - strip)
+      const payloadSize = frameLength - strip
+      const slice = frame ?? this.createPooledFrame(payloadSize)
       frame = null
-      input.sliceInto(at + strip, frameLength - strip, slice)
+      slice.rebindSlice(bytes, arrayOffset + at + strip, payloadSize)
       context.fireChannelRead(slice)
       if (slice.releaseInline()) frame = slice
+      else this.detachTail(bytes)
 
       at = next
+      if (openBefore && this.isClosed(channel)) {
+        this.park(frame)
+        this.dropPending()
+        return true
+      }
+
+      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+        this.park(frame)
+        return true
+      }
+
+      if (at < limit && channel.isReadPaused && channel.isActive) {
+        this.park(frame)
+        return true
+      }
+    }
+
+    this.park(frame)
+    this.markExhausted()
+    return true
+  }
+
+  /**
+   * Direct frame delivery specialised for 4-byte big-endian length prefixes
+   * @param context pipeline slot
+   * @param input buffered bytes
+   * @param start starting reader index
+   * @param limit writer index
+   */
+  private scanDirectBig4(
+    context: HandlerContext,
+    input: ByteBuf,
+    start: number,
+    limit: number,
+  ): boolean {
+    const bytes = input.array
+    const arrayOffset = input.arrayOffset
+    const base = arrayOffset + this.lengthFieldOffset
+    const header = this.headerLength
+    const strip = this.initialBytesToStrip
+    const adjustment = this.lengthAdjustment + header
+    const maxFrameLength = this.maxFrameLength
+    const channel = context.channel
+    const openBefore = channel.isOpen
+
+    let at = start
+    let frame = this.spare
+    this.spare = null
+
+    while (limit - at >= header) {
+      const fieldAt = base + at
+      const rawLength =
+        (((bytes[fieldAt] ?? 0) << 24) |
+          ((bytes[fieldAt + 1] ?? 0) << 16) |
+          ((bytes[fieldAt + 2] ?? 0) << 8) |
+          (bytes[fieldAt + 3] ?? 0)) >>>
+        0
+      const frameLength = rawLength + adjustment
+      if (
+        frameLength < header ||
+        frameLength > maxFrameLength ||
+        strip > frameLength
+      ) {
+        this.park(frame)
+        return at > start
+      }
+
+      if (limit - at < frameLength) {
+        this.park(frame)
+        this.markExhausted()
+        return true
+      }
+
+      const next = at + frameLength
+      input.setReaderIndexUnchecked(next)
+
+      const payloadSize = frameLength - strip
+      const slice = frame ?? this.createPooledFrame(payloadSize)
+      frame = null
+      slice.rebindSlice(bytes, arrayOffset + at + strip, payloadSize)
+      context.fireChannelRead(slice)
+      if (slice.releaseInline()) frame = slice
+      else this.detachTail(bytes)
+
+      at = next
+      if (openBefore && this.isClosed(channel)) {
+        this.park(frame)
+        this.dropPending()
+        return true
+      }
+
       if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
         this.park(frame)
         return true

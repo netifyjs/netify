@@ -217,6 +217,11 @@ export class Channel {
   private outbound: Outbound
 
   /**
+   * Direct stream outbound reference, or null
+   */
+  private streamOutbound: StreamOutbound | null
+
+  /**
    * Resolves closed
    */
   private readonly closing: PromiseWithResolvers<undefined>
@@ -383,6 +388,8 @@ export class Channel {
       },
     }
     this.outbound = build(transport, this.limits, this.events)
+    this.streamOutbound =
+      this.outbound instanceof StreamOutbound ? this.outbound : null
 
     const sink: Sink = {
       write: (message: unknown): void => {
@@ -396,6 +403,13 @@ export class Channel {
       },
     }
     this.pipeline = new Pipeline(this, new HeadHandler(sink), logger)
+  }
+
+  /**
+   * Whether the channel hasn't started closing yet
+   */
+  public get isOpen(): boolean {
+    return !this.shutting && !this.finished
   }
 
   /**
@@ -671,6 +685,12 @@ export class Channel {
     start: number,
     length: number,
   ): void {
+    const stream = this.streamOutbound
+    if (stream !== null) {
+      stream.writeBorrowedRange(source, start, length)
+      return
+    }
+
     if (this.outbound.writeBorrowedRange !== undefined) {
       this.outbound.writeBorrowedRange(source, start, length)
       return
@@ -687,6 +707,7 @@ export class Channel {
     const outbound = decorator(this.outbound, this.limits, this.events)
 
     this.outbound = outbound
+    this.streamOutbound = outbound instanceof StreamOutbound ? outbound : null
     return outbound
   }
 

@@ -102,6 +102,27 @@ export class CookieJar {
   }
 
   /**
+   * Writes the cookie for this client directly into a buffer
+   * @param address where the client is
+   * @param salt the client's handshake number
+   * @param time seconds the cookie was issued at
+   * @param target destination buffer
+   * @param offset starting byte index in target
+   */
+  public issueInto(
+    address: PacketAddress,
+    salt: number,
+    time: number,
+    target: Uint8Array,
+    offset: number,
+  ): void {
+    const digest = this.compute(address, salt, time)
+    for (let index = 0; index < cookieSize; index++) {
+      target[offset + index] = digest[index] ?? 0
+    }
+  }
+
+  /**
    * Spends a cookie, false if the jar or the sender's share of it is full
    * @param cookie the bytes a client sent back
    * @param address where the client is, or null to skip its share
@@ -133,6 +154,20 @@ export class CookieJar {
    * @param time seconds the cookie was issued at
    */
   private sign(address: PacketAddress, salt: number, time: number): Uint8Array {
+    return this.compute(address, salt, time).subarray(0, cookieSize)
+  }
+
+  /**
+   * Computes the HMAC digest into the reused output buffer
+   * @param address where the client is
+   * @param salt the client's handshake number
+   * @param time seconds the cookie was issued at
+   */
+  private compute(
+    address: PacketAddress,
+    salt: number,
+    time: number,
+  ): Uint8Array {
     const input = this.input
     input.writeUInt32BE(salt >>> 0, 0)
     input.writeUInt32BE(time >>> 0, 4)
@@ -141,7 +176,7 @@ export class CookieJar {
     const output = this.output
     this.keyed.copy().update(input).update(address.hostname).digest(output)
 
-    return output.subarray(0, cookieSize)
+    return output
   }
 
   /**

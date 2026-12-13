@@ -41,6 +41,39 @@ describe('PacketCipher', (): void => {
     expect<Uint8Array | null>(receiver.open(overflow)).toBeNull()
     expect<number>(receiver.replays).toBe(replaysBefore + 1)
 
+    const highOverflow = fresh.slice()
+    highOverflow[16] = 1
+    expect<Uint8Array | null>(receiver.open(highOverflow)).toBeNull()
+    expect<number>(receiver.replays).toBe(replaysBefore + 2)
+
+    const lowLimit = fresh.slice()
+    lowLimit[13] = 0
+    lowLimit[14] = 0
+    lowLimit[15] = 0
+    lowLimit[16] = 0
+    lowLimit[17] = 0xff
+    lowLimit[18] = 0xff
+    lowLimit[19] = 0xff
+    lowLimit[20] = 0xff
+    expect<Uint8Array | null>(receiver.open(lowLimit)).toBeNull()
+    expect<number>(receiver.replays).toBe(replaysBefore + 3)
+
+    expect<number>(PacketCipher.maxCounter).toBe(0xffff_ffff)
+    const ceiling = PacketCipher.derive(client, server.publicKey, salt, true)
+    const ceilingReceiver = PacketCipher.derive(
+      server,
+      client.publicKey,
+      salt,
+      false,
+    )
+    ;(ceiling as unknown as { counter: number }).counter =
+      PacketCipher.maxCounter - 1
+    const lastValid = ceiling.seal(packet)
+    expect<Uint8Array | null>(ceilingReceiver.open(lastValid)).not.toBeNull()
+    expect<() => Uint8Array>((): Uint8Array => ceiling.seal(packet)).toThrow(
+      'Packet counter is exhausted',
+    )
+
     expect<() => PacketCipher>((): PacketCipher =>
       PacketCipher.derive(client, new Uint8Array(16), salt, true),
     ).toThrow('Key exchange failed')

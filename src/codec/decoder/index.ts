@@ -1,6 +1,7 @@
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
 import { ByteBuf, ByteBufPool } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
+import type { Channel } from '../../channel/index.ts'
 import { DecoderError } from '../error/index.ts'
 
 /**
@@ -41,6 +42,11 @@ export abstract class ByteToMessageDecoder<
   private static readonly tailHeadroomLimit: number = 4096
 
   /**
+   * Maximum capacity kept in a reused tail slot
+   */
+  private static readonly tailRetainLimit: number = 8192
+
+  /**
    * Bytes held over from earlier reads, or null once drained
    */
   private cumulation: ByteBuf | null
@@ -49,6 +55,21 @@ export abstract class ByteToMessageDecoder<
    * Remaining incoming bytes waiting behind a stitched straddling frame, or null
    */
   private pendingNext: ByteBuf | null
+
+  /**
+   * First reusable tail buffer for straddling reads, or null
+   */
+  private tailFirst: ByteBuf | null
+
+  /**
+   * Second reusable tail buffer for straddling reads, or null
+   */
+  private tailSecond: ByteBuf | null
+
+  /**
+   * Next ping-pong tail slot to reuse
+   */
+  private tailSlot: 0 | 1
 
   /**
    * Most bytes held between reads
@@ -123,6 +144,9 @@ export abstract class ByteToMessageDecoder<
       options.maxCumulation ?? ByteToMessageDecoder.defaultMaxCumulation
     this.cumulation = null
     this.pendingNext = null
+    this.tailFirst = null
+    this.tailSecond = null
+    this.tailSlot = 0
     this.scratch = []
     this.depth = 0
     this.busy = false
@@ -165,10 +189,7 @@ export abstract class ByteToMessageDecoder<
         message.readableBytes >
         this.maxCumulation
     ) {
-      this.cumulation = null
-      this.pendingNext = null
-      for (const item of this.held) ByteToMessageDecoder.recycle(item)
-      this.held = []
+      this.dropPending()
       context.fireExceptionCaught(new DecoderError('Buffer is full'))
       void context.close()
       return
@@ -204,11 +225,17 @@ export abstract class ByteToMessageDecoder<
     this.busy = true
     this.waiting = null
     try {
-      this.release(context)
-      this.run(context, true)
+      if (nested) {
+        this.dropPending()
+      } else {
+        this.release(context)
+        this.run(context, true)
+      }
     } finally {
       this.cumulation = null
       this.pendingNext = null
+      this.tailFirst = null
+      this.tailSecond = null
       this.busy = nested
     }
 
@@ -224,6 +251,8 @@ export abstract class ByteToMessageDecoder<
     const pending = this.pendingNext
     this.cumulation = null
     this.pendingNext = null
+    this.tailFirst = null
+    this.tailSecond = null
     this.waiting = null
     this.removed = true
 
@@ -315,6 +344,35 @@ export abstract class ByteToMessageDecoder<
    */
   protected markExhausted(): void {
     this.exhausted = true
+  }
+
+  /**
+   * True if the channel started closing or closed
+   * @param channel connection being read
+   */
+  protected isClosed(channel: Channel): boolean {
+    return !channel.isOpen
+  }
+
+  /**
+   * Drops buffered bytes and held messages
+   */
+  protected dropPending(): void {
+    this.cumulation = null
+    this.pendingNext = null
+    if (this.held.length > 0) {
+      for (const item of this.held) ByteToMessageDecoder.recycle(item)
+      this.held = []
+    }
+  }
+
+  /**
+   * Drops any cached tail slot backed by a retained array
+   * @param bytes backing array kept by a caller
+   */
+  protected detachTail(bytes: Uint8Array): void {
+    if (this.tailFirst?.array === bytes) this.tailFirst = null
+    else if (this.tailSecond?.array === bytes) this.tailSecond = null
   }
 
   /**
@@ -429,11 +487,31 @@ export abstract class ByteToMessageDecoder<
   }
 
   /**
-   * Gives a pooled frame back
+   * Gives a pooled frame back, true if released back to its pool
    * @param message what went on
    */
-  private static recycle(message: unknown): void {
-    if (message instanceof ByteBuf && message.pooled) message.release()
+  private static recycle(message: unknown): boolean {
+    if (message instanceof ByteBuf && message.pooled) {
+      return message.release() && !ByteBuf.debugFrames
+    }
+
+    return false
+  }
+
+  /**
+   * Drops a cached tail slot if a delivered message may still reference it
+   * @param message whatever went downstream
+   */
+  private detachTailOf(message: unknown): void {
+    if (message instanceof ByteBuf) {
+      this.detachTail(message.array)
+    } else if (message instanceof Uint8Array) {
+      if (this.tailFirst?.array.buffer === message.buffer) {
+        this.tailFirst = null
+      } else if (this.tailSecond?.array.buffer === message.buffer) {
+        this.tailSecond = null
+      }
+    }
   }
 
   /**
@@ -548,6 +626,10 @@ export abstract class ByteToMessageDecoder<
       this.cumulation = target
     } else {
       held.writeBytes(message, message.readerIndex, needed)
+      if (held.capacity > ByteToMessageDecoder.tailRetainLimit) {
+        if (held === this.tailFirst) this.tailFirst = null
+        else if (held === this.tailSecond) this.tailSecond = null
+      }
     }
 
     message.skipBytes(needed)
@@ -618,10 +700,7 @@ export abstract class ByteToMessageDecoder<
       }
 
       if (failure !== null) {
-        this.cumulation = null
-        this.pendingNext = null
-        for (const item of this.held) ByteToMessageDecoder.recycle(item)
-        this.held = []
+        this.dropPending()
         context.fireExceptionCaught(failure)
         void context.close()
         return false
@@ -649,14 +728,15 @@ export abstract class ByteToMessageDecoder<
   }
 
   /**
-   * Hands decoded messages on, stopping if the decoder is taken out
+   * Hands decoded messages on, stopping if the decoder is taken out or closed
    * @param context where messages go
    * @param out what was decoded
    */
-  private deliver(context: HandlerContext, out: readonly O[]): void {
+  private deliver(context: HandlerContext, out: O[]): void {
     const tracked = this.depth === 1 && this.batch === null
     const pool = this.pool
     const channel = context.channel
+    const openBefore = channel.isOpen
     if (tracked) this.batch = out
 
     for (let index = 0; index < out.length; index++) {
@@ -664,15 +744,30 @@ export abstract class ByteToMessageDecoder<
 
       const message = out[index]
       context.fireChannelRead(message)
-      if (pool !== null) ByteToMessageDecoder.recycle(message)
+      if (pool !== null && !ByteToMessageDecoder.recycle(message)) {
+        this.detachTailOf(message)
+      }
+
+      if (tracked && this.batch !== out) return
+
+      if (openBefore && this.isClosed(channel)) {
+        for (let rest = index + 1; rest < out.length; rest++) {
+          ByteToMessageDecoder.recycle(out[rest])
+        }
+
+        out.length = 0
+        if (tracked) this.batch = null
+        this.dropPending()
+        return
+      }
 
       if (index + 1 < out.length && channel.isReadPaused && channel.isActive) {
+        this.tailFirst = null
+        this.tailSecond = null
         this.held = out.slice(index + 1)
         if (tracked) this.batch = null
         return
       }
-
-      if (tracked && this.batch !== out) return
     }
 
     if (tracked) this.batch = null
@@ -765,7 +860,7 @@ export abstract class ByteToMessageDecoder<
     if (input.readerIndex > 0 && input.readerIndex >= input.capacity / 2) {
       if (held <= ByteToMessageDecoder.tailHeadroomLimit) {
         const capacity = Math.max(held * 2, ByteToMessageDecoder.tailMinimum)
-        const next = ByteBuf.allocate(capacity)
+        const next = this.acquireTail(input, capacity)
         next.writeBytes(input, input.readerIndex, held)
         this.cumulation = next
       } else {
@@ -776,5 +871,39 @@ export abstract class ByteToMessageDecoder<
     }
 
     input.detach()
+  }
+
+  /**
+   * Returns a ping-pong tail buffer big enough for a compacted leftover
+   * @param input buffer being compacted
+   * @param capacity minimum byte capacity needed
+   */
+  private acquireTail(input: ByteBuf, capacity: number): ByteBuf {
+    if (this.pool === null || ByteBuf.debugFrames) {
+      return ByteBuf.allocate(capacity)
+    }
+
+    const slot: 0 | 1 =
+      input === this.tailFirst
+        ? 1
+        : input === this.tailSecond
+          ? 0
+          : this.tailSlot
+    this.tailSlot = slot === 0 ? 1 : 0
+
+    let candidate = slot === 0 ? this.tailFirst : this.tailSecond
+    if (
+      candidate === null ||
+      candidate.capacity < capacity ||
+      candidate.capacity > ByteToMessageDecoder.tailRetainLimit
+    ) {
+      candidate = ByteBuf.allocate(capacity)
+      if (slot === 0) this.tailFirst = candidate
+      else this.tailSecond = candidate
+    } else {
+      candidate.clear()
+    }
+
+    return candidate
   }
 }

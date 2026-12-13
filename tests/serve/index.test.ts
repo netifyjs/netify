@@ -1,3 +1,4 @@
+import type { Server } from 'bun'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { connect as dial } from 'node:net'
 import { connect as dialTls } from 'node:tls'
@@ -19,10 +20,11 @@ import {
 import {
   WebSocketBootstrap,
   WebSocketChannel,
+  WebSocketServer,
   WebSocketTopics,
   type UpgradeVerdict,
   type WebSocketBootstrapOptions,
-  type WebSocketServer,
+  type WebSocketState,
 } from '../../src/serve/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
@@ -868,5 +870,107 @@ describe('WebSocketBootstrap', (): void => {
       WebSocketTopics.combine(-1, -1),
       WebSocketTopics.combine(0, 12),
     ]).toEqual([30, -1, -1, -1, 12])
+  })
+
+  test('cleans up a retired server if stop rejects without unhandled rejections', async (): Promise<void> => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    let firstPublishes = 0
+    let secondPublishes = 0
+    const first = {
+      /**
+       * Bound host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Bound port
+       */
+      port: 1234,
+      /**
+       * Rejects to test retire cleanup
+       */
+      stop: (): Promise<void> => Promise.reject(new Error('Stop failed')),
+      /**
+       * Counts publishes reaching the retired server
+       */
+      publish: (): number => {
+        firstPublishes += 1
+        return 1
+      },
+      /**
+       * Reports one active subscriber
+       */
+      subscriberCount: (): number => 1,
+    } as unknown as Server<WebSocketState>
+    const second = {
+      /**
+       * Bound host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Bound port
+       */
+      port: 1234,
+      /**
+       * Resolves cleanly on shutdown
+       */
+      stop: (): Promise<void> => Promise.resolve(),
+      /**
+       * Counts publishes reaching the active server
+       */
+      publish: (): number => {
+        secondPublishes += 1
+        return 1
+      },
+      /**
+       * Reports two active subscribers
+       */
+      subscriberCount: (): number => 2,
+    } as unknown as Server<WebSocketState>
+
+    try {
+      const topics = new WebSocketTopics(1024, (): void => undefined)
+      const server = new WebSocketServer(
+        first,
+        new Set<WebSocketChannel>(),
+        topics,
+        {
+          /**
+           * Returns the replacement server on reload
+           */
+          restart: (): Server<WebSocketState> => second,
+          /**
+           * Allows overlap during reload
+           */
+          reusePort: true,
+        },
+      )
+
+      await server.reloadTls({
+        /**
+         * Dummy certificate for reload
+         */
+        cert: 'cert',
+        /**
+         * Dummy private key for reload
+         */
+        key: 'key',
+      })
+      await Bun.sleep(20)
+
+      expect<number>(server.subscriberCount('room')).toBe(2)
+      server.publish('room', 'hello')
+      expect<number>(firstPublishes).toBe(0)
+      expect<number>(secondPublishes).toBe(1)
+      expect<unknown[]>(unhandled).toEqual([])
+
+      await server.close()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
   })
 })

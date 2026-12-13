@@ -32,6 +32,15 @@ export type {
   ShardPeer,
   ShardSelf,
 } from './member/index.ts'
+export { ShardRouter } from './router/index.ts'
+export type {
+  RouteHandler,
+  ScatterHandler,
+  ScatterOptions,
+  ScatterResult,
+  ShardRouteOptions,
+  ShardRouterOptions,
+} from './router/index.ts'
 export { ShardSlots, SlotBalancer, SlotTable } from './slots/index.ts'
 export type {
   ShardSlotsOptions,
