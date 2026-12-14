@@ -51,6 +51,8 @@ jobs:
         with:
           bun-version-file: .tool-versions
 
+      - run: bun install --frozen-lockfile
+
       - run: bun publish --tag latest
         env:
           NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
