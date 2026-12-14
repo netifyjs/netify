@@ -1,0 +1,332 @@
+import type { HandlerContext } from '../../../channel/context/index.ts'
+import { PacketCipher } from '../../cipher/index.ts'
+import {
+  connectPacket,
+  isOurs,
+  keySalt,
+  readUint32,
+  refusalMessage,
+} from '../../handshake/index.ts'
+import { PeerConnected } from '../../message/index.ts'
+import {
+  acceptSize,
+  acceptTerms,
+  challengeSize,
+  cookieSize,
+  keySize,
+  refuseSize,
+} from '../../packet/index.ts'
+import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerRegistry } from '../../registry/index.ts'
+import { Terms } from '../../terms/index.ts'
+import type { HandlerCounters } from '../counters/index.ts'
+import { PeerFactory } from '../factory/index.ts'
+import type { PeerScheduler } from '../scheduler/index.ts'
+import type { HandlerSettings } from '../settings/index.ts'
+import type { PacketTransport } from '../transport/index.ts'
+
+/**
+ * Client-side connect retry, cookie reply, server key verification and acceptance
+ * @class
+ */
+export class ClientHandshake {
+  /**
+   * How often a client repeats its connect packet
+   */
+  public static readonly connectInterval: number = 100
+
+  /**
+   * The client's peer for the server, or null
+   */
+  public server: ReliablePeer | null
+
+  /**
+   * Resolved handler settings
+   */
+  private readonly settings: HandlerSettings
+
+  /**
+   * Limits offered in the handshake
+   */
+  private readonly terms: Terms
+
+  /**
+   * Active peer registry
+   */
+  private readonly registry: PeerRegistry
+
+  /**
+   * Outbound packet writer
+   */
+  private readonly transport: PacketTransport
+
+  /**
+   * Shared drop and refusal counters
+   */
+  private readonly counters: HandlerCounters
+
+  /**
+   * Peer tick and flush scheduler
+   */
+  private readonly scheduler: PeerScheduler
+
+  /**
+   * Factory for server peers
+   */
+  private readonly factory: PeerFactory
+
+  /**
+   * Cookie from the server, or null
+   */
+  private cookie: Uint8Array | null
+
+  /**
+   * Timestamp the server issued the cookie
+   */
+  private cookieTime: number
+
+  /**
+   * Timestamp the client started connecting
+   */
+  private connectStartedAt: number
+
+  /**
+   * Timestamp the client last sent a connect packet
+   */
+  private lastConnectAt: number
+
+  /**
+   * Settles on connect or give up
+   */
+  private readonly connecting: PromiseWithResolvers<ReliablePeer>
+
+  /**
+   * Fresh client handshake controller
+   * @param settings resolved handler settings
+   * @param terms local handshake limits
+   * @param registry active peer registry
+   * @param transport outbound packet writer
+   * @param counters shared drop and refusal counters
+   * @param scheduler peer tick and flush scheduler
+   * @param factory peer builder
+   */
+  public constructor(
+    settings: HandlerSettings,
+    terms: Terms,
+    registry: PeerRegistry,
+    transport: PacketTransport,
+    counters: HandlerCounters,
+    scheduler: PeerScheduler,
+    factory: PeerFactory,
+  ) {
+    this.settings = settings
+    this.terms = terms
+    this.registry = registry
+    this.transport = transport
+    this.counters = counters
+    this.scheduler = scheduler
+    this.factory = factory
+    this.server = null
+    this.cookie = null
+    this.cookieTime = 0
+    this.connectStartedAt = 0
+    this.lastConnectAt = 0
+    this.connecting = Promise.withResolvers<ReliablePeer>()
+    void this.connecting.promise.catch((): undefined => undefined)
+  }
+
+  /**
+   * Resolves with the server's peer
+   */
+  public get connected(): Promise<ReliablePeer> {
+    return this.connecting.promise
+  }
+
+  /**
+   * Rejects the pending connect promise
+   * @param error refusal or shutdown error
+   */
+  public reject(error: Error): void {
+    this.connecting.reject(error)
+  }
+
+  /**
+   * Starts the client handshake if this handler is in client role
+   * @param context pipeline slot to reply from
+   */
+  public start(context: HandlerContext): void {
+    const server = this.settings.server
+    if (this.settings.role !== 'client' || server === null) return
+
+    const peer = this.factory.create(
+      server,
+      0,
+      PeerFactory.random(),
+      this.terms,
+    )
+    this.server = peer
+    this.registry.add(peer)
+    this.scheduler.addAwake(peer)
+    this.connectStartedAt = performance.now()
+    this.sendConnect(context, peer, this.connectStartedAt)
+  }
+
+  /**
+   * Advances client connect retries and timeout checks, returning true if timed out
+   * @param context pipeline slot to reply from
+   * @param now current time in ms
+   */
+  public tick(context: HandlerContext, now: number): boolean {
+    const server = this.server
+    if (server?.state !== 'connecting') return false
+    if (now - this.connectStartedAt > this.settings.timeout) {
+      this.scheduler.drop(context, server, 'timeout')
+      return true
+    }
+
+    if (now - this.lastConnectAt >= ClientHandshake.connectInterval) {
+      this.sendConnect(context, server, now)
+    }
+
+    return false
+  }
+
+  /**
+   * Handles a server challenge packet on a client
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param now current time in ms
+   */
+  public challenge(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    now: number,
+  ): void {
+    const peer = this.server
+    if (peer?.state !== 'connecting' || bytes.length < challengeSize) return
+    if (!isOurs(bytes) || readUint32(bytes, 5) !== peer.salt) {
+      return
+    }
+
+    this.cookieTime = readUint32(bytes, 9)
+    this.cookie = bytes.slice(13, 13 + cookieSize)
+    this.sendConnect(context, peer, now)
+  }
+
+  /**
+   * Handles a server accept packet on a client
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param now current time in ms
+   */
+  public accept(context: HandlerContext, bytes: Uint8Array, now: number): void {
+    const old = this.server
+    const encryption = this.settings.encryption
+    const size = acceptSize + (encryption === null ? 0 : keySize)
+    if (old?.state !== 'connecting') return
+    if (bytes.length < size || !isOurs(bytes)) {
+      this.counters.malformed += 1
+      return
+    }
+
+    const theirs = Terms.read(bytes, acceptTerms)
+    if (readUint32(bytes, 5) !== old.salt || theirs.refusal() !== null) {
+      this.counters.malformed += 1
+      return
+    }
+
+    const peer = this.factory.create(
+      old.address,
+      readUint32(bytes, 9),
+      old.salt,
+      this.terms.meet(theirs),
+    )
+    if (encryption !== null) {
+      const key = bytes.subarray(acceptSize, acceptSize + keySize)
+      const pinned = encryption.serverPublicKey
+      if (pinned !== null && !Buffer.from(pinned).equals(key)) {
+        this.fail(old, 'Server key does not match')
+        return
+      }
+
+      try {
+        peer.cipher = PacketCipher.derive(
+          encryption.keyPair,
+          key,
+          keySalt(peer.salt, peer.session),
+          true,
+        )
+      } catch {
+        this.fail(old, 'Server key does not match')
+        return
+      }
+    }
+
+    old.state = 'closed'
+    peer.state = 'connected'
+    peer.lastReceivedAt = now
+    this.server = peer
+    this.registry.add(peer)
+    this.scheduler.addAwake(peer)
+    this.connecting.resolve(peer)
+    this.scheduler.schedule(peer)
+    context.fireUserEventTriggered(new PeerConnected(peer))
+  }
+
+  /**
+   * Handles a server refusal packet on a client
+   * @param bytes the packet
+   */
+  public refused(bytes: Uint8Array): void {
+    const peer = this.server
+    if (peer?.state !== 'connecting') return
+    if (bytes.length < refuseSize || !isOurs(bytes)) {
+      this.counters.malformed += 1
+      return
+    }
+
+    if (readUint32(bytes, 5) !== peer.salt) return
+
+    this.fail(peer, refusalMessage(bytes[9] ?? 0))
+  }
+
+  /**
+   * Gives up on connecting, with the reason
+   * @param peer the client's peer for the server
+   * @param message why it can't connect
+   */
+  private fail(peer: ReliablePeer, message: string): void {
+    peer.state = 'closed'
+    this.registry.remove(peer)
+    this.scheduler.detach(peer)
+    this.connecting.reject(new Error(message))
+  }
+
+  /**
+   * Sends the padded connect packet
+   * @param context pipeline slot to reply from
+   * @param peer the client's peer for the server
+   * @param now current time in ms
+   */
+  private sendConnect(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    now: number,
+  ): void {
+    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+
+    this.lastConnectAt = now
+    this.transport.emit(
+      context,
+      connectPacket(
+        peer.salt,
+        this.cookieTime,
+        this.cookie,
+        publicKey,
+        this.terms,
+      ),
+      peer.address,
+    )
+    context.flush()
+  }
+}

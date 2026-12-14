@@ -16,6 +16,11 @@ import type { RuntimeTlsOptions, RuntimeTlsSource } from '../../types/index.ts'
  */
 export class NodeTlsConverter {
   /**
+   * Default milliseconds allowed for a server TLS handshake
+   */
+  public static readonly defaultHandshakeTimeoutMs: number = 10_000
+
+  /**
    * Input TLS settings
    */
   private readonly tls: RuntimeTlsOptions
@@ -57,9 +62,11 @@ export class NodeTlsConverter {
                 ? tls.alpnProtocols
                 : [...tls.alpnProtocols],
           }),
-      ...(typeof tls['handshakeTimeout'] === 'number'
-        ? { handshakeTimeout: tls['handshakeTimeout'] }
-        : {}),
+      /**
+       * Maximum milliseconds allowed for the TLS handshake
+       */
+      handshakeTimeout:
+        tls.handshakeTimeout ?? NodeTlsConverter.defaultHandshakeTimeoutMs,
     }
     return options
   }
@@ -84,9 +91,9 @@ export class NodeTlsConverter {
                 ? tls.alpnProtocols
                 : [...tls.alpnProtocols],
           }),
-      ...(typeof tls['handshakeTimeout'] === 'number'
-        ? { handshakeTimeout: tls['handshakeTimeout'] }
-        : {}),
+      ...(tls.handshakeTimeout === undefined
+        ? {}
+        : { handshakeTimeout: tls.handshakeTimeout }),
     }
     return options
   }
@@ -157,7 +164,7 @@ export class NodeTlsConverter {
   }
 
   /**
-   * Resolves a TLS source asynchronously, reading Blob entries into bytes
+   * Resolves a TLS source asynchronously
    * @param source certificate or key source
    */
   private static async resolveSourceAsync(

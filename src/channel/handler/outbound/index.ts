@@ -1,5 +1,5 @@
-import type { HandlerContext } from '../../context/index.ts'
-import type { OutboundHandler } from '../index.ts'
+import type { HandlerContext } from '../../context/slot/index.ts'
+import type { OutboundHandler } from '../contracts/outbound/index.ts'
 
 /**
  * Base for outbound handlers that pass everything on by default

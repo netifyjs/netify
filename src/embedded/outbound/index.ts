@@ -1,5 +1,5 @@
-import { ByteBuf } from '../../buffer/index.ts'
-import type { Outbound } from '../../channel/outbound/index.ts'
+import { ByteBuf } from '../../buffer/bytes/index.ts'
+import type { Outbound } from '../../channel/outbound/contract/index.ts'
 
 /**
  * Keeps each write as its own bytes for a test to read

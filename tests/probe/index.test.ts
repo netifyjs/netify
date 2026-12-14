@@ -804,4 +804,114 @@ describe('ProbeServer', (): void => {
       gate.resolve(true)
     }
   })
+
+  test('enforces connection caps and validates connection limit options', async (): Promise<void> => {
+    const badTotal = await caught(
+      ProbeServer.start({
+        /**
+         * Ephemeral port
+         */
+        port: 0,
+        /**
+         * Invalid zero cap
+         */
+        maxConnections: 0,
+      }),
+    )
+    expect<string>(badTotal.message).toBe('Connection limit is invalid')
+
+    const badPerAddress = await caught(
+      ProbeServer.start({
+        /**
+         * Ephemeral port
+         */
+        port: 0,
+        /**
+         * Invalid negative per-address cap
+         */
+        maxConnectionsPerAddress: -1,
+      }),
+    )
+    expect<string>(badPerAddress.message).toBe('Per-address limit is invalid')
+
+    const probe = await ProbeServer.start({
+      /**
+       * Ephemeral port
+       */
+      port: 0,
+      /**
+       * Allow only 1 concurrent connection
+       */
+      maxConnections: 1,
+      /**
+       * Allow only 1 connection per peer address
+       */
+      maxConnectionsPerAddress: 1,
+    })
+    cleanups.push((): Promise<void> => probe.close())
+
+    const first = await new Bootstrap()
+      .handler((channel: Channel): void => {
+        channel.pipeline.addLast<SilentHandler>('silent', new SilentHandler())
+      })
+      .connect({
+        /**
+         * Loopback interface
+         */
+        hostname: '127.0.0.1',
+        /**
+         * Bound probe port
+         */
+        port: probe.port,
+      })
+    cleanups.push((): Promise<void> => first.close())
+
+    const rejected = Promise.withResolvers<undefined>()
+    const extra = await Bun.connect({
+      /**
+       * Loopback interface
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Bound probe port
+       */
+      port: probe.port,
+      /**
+       * Socket lifecycle callbacks
+       */
+      socket: {
+        /**
+         * Ignores inbound bytes
+         */
+        data(): void {
+          return
+        },
+        /**
+         * Resolves once rejected socket closes
+         */
+        close(): void {
+          rejected.resolve(undefined)
+        },
+        /**
+         * Resolves once rejected socket ends
+         */
+        end(): void {
+          rejected.resolve(undefined)
+        },
+      },
+    })
+    cleanups.push((): void => {
+      extra.end()
+    })
+
+    const timeout = Promise.withResolvers<never>()
+    const timer = setTimeout((): void => {
+      timeout.reject(new Error('Expected probe server to reject extra socket'))
+    }, 1000)
+    try {
+      await Promise.race<undefined>([rejected.promise, timeout.promise])
+    } finally {
+      clearTimeout(timer)
+    }
+  })
 })

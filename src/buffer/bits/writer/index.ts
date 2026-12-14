@@ -1,4 +1,4 @@
-import type { ByteBuf } from '../../index.ts'
+import type { ByteBuf } from '../../bytes/index.ts'
 
 /**
  * Packs fields of any width from 1 to 32 bits into a buffer, high bits first

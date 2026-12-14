@@ -9,6 +9,12 @@ import type {
   RuntimeWebSocketHandler,
   RuntimeWebSocketServer,
 } from '../../../src/runtime/types/index.ts'
+import {
+  UpgradeGate,
+  type UpgradeVerdict,
+} from '../../../src/serve/gate/index.ts'
+import type { WebSocketState } from '../../../src/serve/transport/index.ts'
+import { MemoryLogger } from '../../fixtures/logger/index.ts'
 
 const servers: RuntimeWebSocketServer<unknown>[] = []
 const rawClients: net.Socket[] = []
@@ -696,5 +702,331 @@ describe('NodeWebSocketServer security and correctness', (): void => {
     const result = await closed.promise
     expect(result.code).toBe(1001)
     expect(result.at - start).toBeGreaterThanOrEqual(250)
+  })
+
+  test('releases UpgradeGate slots on invalid headers and disconnect after upgrade', async (): Promise<void> => {
+    let injectBadHeader = true
+    let delayAfterUpgrade = false
+    const disconnectGate = Promise.withResolvers<undefined>()
+    const upgradedAfterHook = Promise.withResolvers<undefined>()
+    const closedCount = { value: 0 }
+
+    const gate = new UpgradeGate({
+      /**
+       * Upgrade path
+       */
+      path: '/ws',
+      /**
+       * Single connection slot to detect leaks
+       */
+      maxConnections: 1,
+      /**
+       * Single connection slot per address
+       */
+      maxConnectionsPerAddress: 1,
+      /**
+       * Inject invalid header on first attempt
+       */
+      upgrade: (): UpgradeVerdict => {
+        if (injectBadHeader) {
+          return {
+            accept: true,
+            headers: { 'X-Injected': 'bad\r\nEvil: 1' },
+          }
+        }
+
+        return { accept: true }
+      },
+      /**
+       * Capture logs quietly
+       */
+      logger: new MemoryLogger(),
+    })
+
+    const server = await NodeWebSocketServer.start<WebSocketState>({
+      /**
+       * Loopback interface
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Ephemeral port
+       */
+      port: 0,
+      /**
+       * Run UpgradeGate and optionally delay before returning
+       */
+      fetch: async (
+        request: Request,
+        owner: RuntimeWebSocketServer<WebSocketState>,
+      ): Promise<Response | undefined> => {
+        const result = await gate.handle(request, owner)
+        if (delayAfterUpgrade && result === undefined) {
+          upgradedAfterHook.resolve(undefined)
+          await disconnectGate.promise
+        }
+
+        return result
+      },
+      /**
+       * Release gate slot on close
+       */
+      websocket: {
+        /**
+         * Payload limit
+         */
+        maxPayloadLength: 64 * 1024,
+        /**
+         * Idle timeout disabled
+         */
+        idleTimeout: 0,
+        /**
+         * Backpressure cap
+         */
+        backpressureLimit: 1024 * 1024,
+        /**
+         * Keep open on backpressure
+         */
+        closeOnBackpressureLimit: false,
+        /**
+         * Deflate off
+         */
+        perMessageDeflate: false,
+        /**
+         * Pings off
+         */
+        sendPings: false,
+        /**
+         * Empty open callback
+         */
+        open: (): void => undefined,
+        /**
+         * Empty message callback
+         */
+        message: (): void => undefined,
+        /**
+         * Free the UpgradeGate slot
+         */
+        close: (socket: RuntimeWebSocket<WebSocketState>): void => {
+          closedCount.value += 1
+          gate.release(socket.data.address)
+        },
+      },
+    })
+    servers.push(server)
+
+    const badReply = await sendRawHttp(
+      server.port,
+      [
+        'GET /ws HTTP/1.1',
+        `Host: 127.0.0.1:${String(server.port)}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${validKey()}`,
+        'Sec-WebSocket-Version: 13',
+        '',
+        '',
+      ].join('\r\n'),
+    )
+    expect(badReply.startsWith('HTTP/1.1 500 ')).toBe(true)
+
+    injectBadHeader = false
+    delayAfterUpgrade = true
+
+    const doomed = net.createConnection({
+      /**
+       * Loopback interface
+       */
+      host: '127.0.0.1',
+      /**
+       * Server port
+       */
+      port: server.port,
+    })
+    rawClients.push(doomed)
+    const doomedClosed = Promise.withResolvers<undefined>()
+    doomed.once('close', (): void => {
+      doomedClosed.resolve(undefined)
+    })
+    doomed.once('connect', (): void => {
+      doomed.write(
+        [
+          'GET /ws HTTP/1.1',
+          `Host: 127.0.0.1:${String(server.port)}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${validKey()}`,
+          'Sec-WebSocket-Version: 13',
+          '',
+          '',
+        ].join('\r\n'),
+      )
+    })
+
+    await upgradedAfterHook.promise
+    doomed.destroy()
+    await doomedClosed.promise
+    await Bun.sleep(20)
+    disconnectGate.resolve(undefined)
+    await Bun.sleep(20)
+
+    expect(closedCount.value).toBe(1)
+
+    delayAfterUpgrade = false
+    const healthy = await openRawWebSocket(server.port)
+    expect(healthy.headersText.startsWith('HTTP/1.1 101 ')).toBe(true)
+    healthy.socket.destroy()
+  })
+
+  test('delivers pipelined frames after open and handles pipelined close cleanly', async (): Promise<void> => {
+    const textEvents: string[] = []
+    const closeEvents: string[] = []
+    const textReceived = Promise.withResolvers<string>()
+    const closeReceived = Promise.withResolvers<number>()
+    let nextKind = 'text'
+
+    const server = await startTestServer({
+      fetch: (
+        request: Request,
+        owner: RuntimeWebSocketServer<Record<string, unknown>>,
+      ): Response | undefined => {
+        if (owner.upgrade(request, { data: { kind: nextKind } })) {
+          return undefined
+        }
+
+        return new Response(null, { status: 400 })
+      },
+      websocket: {
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          socket.data['opened'] = true
+          const log = socket.data['kind'] === 'close' ? closeEvents : textEvents
+          log.push('open')
+        },
+        message: (
+          socket: RuntimeWebSocket<Record<string, unknown>>,
+          message: string | Uint8Array,
+        ): void => {
+          const log = socket.data['kind'] === 'close' ? closeEvents : textEvents
+          log.push(
+            `message:${String(socket.data['opened'] === true)}:${String(message)}`,
+          )
+          if (typeof message === 'string') textReceived.resolve(message)
+        },
+        close: (
+          socket: RuntimeWebSocket<Record<string, unknown>>,
+          code: number,
+        ): void => {
+          const log = socket.data['kind'] === 'close' ? closeEvents : textEvents
+          log.push(
+            `close:${String(socket.data['opened'] === true)}:${String(code)}`,
+          )
+          if (socket.data['kind'] === 'close') closeReceived.resolve(code)
+        },
+      },
+    })
+
+    const sendPipelined = (frame: Uint8Array): net.Socket => {
+      const socket = net.createConnection({
+        /**
+         * Loopback interface
+         */
+        host: '127.0.0.1',
+        /**
+         * Server port
+         */
+        port: server.port,
+      })
+      rawClients.push(socket)
+      const head = Buffer.from(
+        [
+          'GET /ws HTTP/1.1',
+          `Host: 127.0.0.1:${String(server.port)}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${validKey()}`,
+          'Sec-WebSocket-Version: 13',
+          '',
+          '',
+        ].join('\r\n'),
+      )
+      socket.once('connect', (): void => {
+        socket.write(Buffer.concat([head, Buffer.from(frame)]))
+      })
+      return socket
+    }
+
+    const maskSafeFrame = (opcode: number, payload: Uint8Array): Uint8Array => {
+      const mask = new Uint8Array([0x21, 0x22, 0x23, 0x24])
+      const frame = new Uint8Array(6 + payload.byteLength)
+      frame[0] = 0x80 | opcode
+      frame[1] = 0x80 | payload.byteLength
+      frame.set(mask, 2)
+      for (let index = 0; index < payload.byteLength; index++) {
+        frame[6 + index] = (payload[index] ?? 0) ^ (mask[index & 3] ?? 0)
+      }
+
+      return frame
+    }
+
+    const first = sendPipelined(
+      maskSafeFrame(0x1, new TextEncoder().encode('pipelined')),
+    )
+    expect(await textReceived.promise).toBe('pipelined')
+    expect(textEvents[0]).toBe('open')
+    expect(textEvents[1]).toBe('message:true:pipelined')
+    first.destroy()
+
+    nextKind = 'close'
+    sendPipelined(maskSafeFrame(0x8, new Uint8Array([0x03, 0xe8])))
+    expect(await closeReceived.promise).toBe(1000)
+    expect(closeEvents).toEqual(['open', 'close:true:1000'])
+  })
+
+  test('enforces backpressureLimit on ping floods and flushes cork synchronously', async (): Promise<void> => {
+    const closed = Promise.withResolvers<number>()
+    const server = await startTestServer({
+      websocket: {
+        backpressureLimit: 128,
+        closeOnBackpressureLimit: true,
+        close: (
+          _socket: RuntimeWebSocket<Record<string, unknown>>,
+          code: number,
+        ): void => {
+          closed.resolve(code)
+        },
+      },
+    })
+
+    const { socket } = await openRawWebSocket(server.port)
+    const burst = Buffer.concat(
+      Array.from({ length: 10 }, (): Buffer =>
+        Buffer.from(maskedFrame(0x9, new Uint8Array(64))),
+      ),
+    )
+    socket.write(burst)
+    expect(await closed.promise).toBe(1008)
+
+    const corkServer = await startTestServer({
+      websocket: {
+        open: (ws: RuntimeWebSocket<Record<string, unknown>>): void => {
+          ws.cork((): void => {
+            ws.sendText('hello')
+            ws.sendBinary(new Uint8Array([1, 2, 3]))
+          })
+        },
+      },
+    })
+
+    const corkClient = await openRawWebSocket(corkServer.port)
+    const wire = await readSocketBytes(
+      corkClient.socket,
+      corkClient.trailing,
+      12,
+    )
+    const frames = decodeServerFrames(wire)
+    expect(frames.length).toBe(2)
+    expect(frames[0]?.opcode).toBe(0x1)
+    expect(new TextDecoder().decode(frames[0]?.payload)).toBe('hello')
+    expect(frames[1]?.opcode).toBe(0x2)
+    expect(frames[1]?.payload).toEqual(new Uint8Array([1, 2, 3]))
   })
 })

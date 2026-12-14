@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import * as net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync, zstdDecompressSync } from 'node:zlib'
 
+import { ServerBootstrap } from '../../src/bootstrap/server/bootstrap/index.ts'
+import type { ServerChannel } from '../../src/bootstrap/listener/channel/index.ts'
 import { BunSocketBuffers } from '../../src/runtime/bun/buffers/index.ts'
 import {
   BunRuntime,
@@ -17,14 +20,26 @@ import {
   type RuntimeWebSocket,
   type RuntimeWebSocketServer,
 } from '../../src/runtime/index.ts'
+import { createCertificate } from '../fixtures/certificate/index.ts'
+import { EchoHandler } from '../fixtures/handlers/index.ts'
 
 const listeners: RuntimeListener[] = []
+const bootstrapServers: ServerChannel[] = []
+const rawSockets: net.Socket[] = []
 const udpSockets: RuntimeUdpSocket[] = []
 const wsServers: RuntimeWebSocketServer<unknown>[] = []
 const tempDirs: string[] = []
 
 afterEach((): void => {
   Runtime.reset()
+
+  while (rawSockets.length > 0) {
+    rawSockets.pop()?.destroy()
+  }
+
+  while (bootstrapServers.length > 0) {
+    void bootstrapServers.pop()?.close()
+  }
 
   while (wsServers.length > 0) {
     wsServers.pop()?.stop(true)
@@ -459,7 +474,7 @@ for (const adapter of adapters) {
       const first = new TextEncoder().encode('hello')
       const padded = new TextEncoder().encode('--world--')
       expect(client.write(first)).toBe(5)
-      expect(client.writeRange(padded, 2, 5)).toBe(5)
+      expect(client.write(padded, 2, 5)).toBe(5)
 
       const echoed = await done.promise
       expect(new TextDecoder().decode(echoed)).toBe('helloworld')
@@ -650,8 +665,9 @@ for (const adapter of adapters) {
            */
           open: (socket: RuntimeWebSocket<ClientState>): void => {
             openedSockets.push(socket)
-            expect(socket.subscribe('lobby')).toBe(true)
-            expect(socket.subscribe('lobby')).toBe(false)
+            expect(socket.isSubscribed('lobby')).toBe(false)
+            socket.subscribe('lobby')
+            expect(socket.isSubscribed('lobby')).toBe(true)
           },
           /**
            * Echo text and binary messages
@@ -709,8 +725,9 @@ for (const adapter of adapters) {
       expect(await second.nextMessage()).toBe('broadcast')
 
       const firstSocket = openedSockets[0]
-      expect(firstSocket?.unsubscribe('lobby')).toBe(true)
-      expect(firstSocket?.unsubscribe('lobby')).toBe(false)
+      expect(firstSocket?.isSubscribed('lobby')).toBe(true)
+      firstSocket?.unsubscribe('lobby')
+      expect(firstSocket?.isSubscribed('lobby')).toBe(false)
       expect(server.subscriberCount('lobby')).toBe(1)
 
       first.socket.close(1000, 'done')
@@ -940,5 +957,191 @@ describe('Node runtime edge cases', (): void => {
     expect(refusedError).toBeInstanceOf(Error)
     expect(refusedConnectErrors).toBe(1)
     expect(refusedHandshakes).toBe(0)
+  })
+
+  test('enforces Node TLS pre-handshake timeout and raw admission before handshake', async (): Promise<void> => {
+    const certificate = await createCertificate()
+    const admitCalls: string[] = []
+
+    Runtime.use(Runtime.node())
+    const server = await new ServerBootstrap()
+      .options({
+        /**
+         * Self-signed TLS credentials
+         */
+        tls: certificate,
+        /**
+         * Drop stalled TLS handshakes quickly
+         */
+        handshakeTimeout: 120,
+        /**
+         * Single active connection slot
+         */
+        maxConnections: 1,
+        /**
+         * Track admission checks
+         */
+        admit: (address: string): boolean => {
+          admitCalls.push(address)
+          return true
+        },
+      })
+      .childHandler((channel): void => {
+        channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
+      })
+      .bind({
+        /**
+         * Loopback interface
+         */
+        hostname: '127.0.0.1',
+        /**
+         * Ephemeral port
+         */
+        port: 0,
+      })
+    bootstrapServers.push(server)
+
+    const port = 'port' in server.address ? server.address.port : 0
+    expect(port).toBeGreaterThan(0)
+
+    const stalled = net.createConnection({
+      /**
+       * Loopback interface
+       */
+      host: '127.0.0.1',
+      /**
+       * Server port
+       */
+      port,
+    })
+    rawSockets.push(stalled)
+    const stalledConnected = Promise.withResolvers<undefined>()
+    const stalledClosed = Promise.withResolvers<undefined>()
+    stalled.once('connect', (): void => {
+      stalledConnected.resolve(undefined)
+    })
+    stalled.once('close', (): void => {
+      stalledClosed.resolve(undefined)
+    })
+    await stalledConnected.promise
+    await Bun.sleep(15)
+
+    const rejected = net.createConnection({
+      /**
+       * Loopback interface
+       */
+      host: '127.0.0.1',
+      /**
+       * Server port
+       */
+      port,
+    })
+    rawSockets.push(rejected)
+    const rejectedClosed = Promise.withResolvers<number>()
+    const rejectedAt = performance.now()
+    rejected.once('close', (): void => {
+      rejectedClosed.resolve(performance.now() - rejectedAt)
+    })
+    expect(await rejectedClosed.promise).toBeLessThan(100)
+
+    await stalledClosed.promise
+    await Bun.sleep(15)
+
+    const node = Runtime.node()
+    const echoed = Promise.withResolvers<string>()
+    const tlsClient = await node.connect<null>({
+      /**
+       * Loopback interface
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Server port
+       */
+      port,
+      /**
+       * Trust self-signed cert in test
+       */
+      tls: {
+        /**
+         * Skip CA verification for self-signed fixture
+         */
+        rejectUnauthorized: false,
+      },
+      /**
+       * Collect echoed reply
+       */
+      socket: {
+        /**
+         * Decode echoed bytes
+         */
+        data: (_socket: RuntimeSocket<null>, bytes: Uint8Array): void => {
+          echoed.resolve(new TextDecoder().decode(bytes))
+        },
+      },
+    })
+
+    const ownedPayload = new TextEncoder().encode('secure-ok')
+    expect(tlsClient.writeOwned?.(ownedPayload)).toBe(ownedPayload.byteLength)
+    expect(await echoed.promise).toBe('secure-ok')
+    tlsClient.end()
+
+    await Bun.sleep(25)
+    expect(admitCalls.length).toBe(3)
+  })
+
+  test('sends owned and subview UDP payloads cleanly on NodeRuntime', async (): Promise<void> => {
+    const node = new NodeRuntime()
+    const received: string[] = []
+    const done = Promise.withResolvers<undefined>()
+
+    const receiver = await node.udpSocket({
+      /**
+       * Loopback interface
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Ephemeral port
+       */
+      port: 0,
+      /**
+       * Record incoming payloads
+       */
+      socket: {
+        /**
+         * Collect datagrams
+         */
+        data: (_socket: RuntimeUdpSocket, bytes: Uint8Array): void => {
+          received.push(new TextDecoder().decode(bytes))
+          if (received.length >= 2) done.resolve(undefined)
+        },
+      },
+    })
+    udpSockets.push(receiver)
+
+    const sender = await node.udpSocket({
+      /**
+       * Loopback interface
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Ephemeral port
+       */
+      port: 0,
+      /**
+       * Empty handler
+       */
+      socket: {},
+    })
+    udpSockets.push(sender)
+
+    const owned = new TextEncoder().encode('owned-udp')
+    const slab = new TextEncoder().encode('xxsubview-udpyy')
+    const view = slab.subarray(2, 13)
+    expect(sender.send(owned, receiver.port, '127.0.0.1')).toBe(true)
+    expect(sender.send(view, receiver.port, '127.0.0.1')).toBe(true)
+    slab.fill(0)
+
+    await done.promise
+    expect(received.sort()).toEqual(['owned-udp', 'subview-udp'])
   })
 })

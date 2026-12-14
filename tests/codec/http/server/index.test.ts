@@ -304,4 +304,42 @@ describe('HttpServerCodec', (): void => {
     await Bun.sleep(70)
     expect<boolean>(pipelined.transport.ended).toBe(true)
   })
+
+  test('times out silent connections and stalled request bodies with 408', async (): Promise<void> => {
+    const quick = (): HttpServerCodec =>
+      new HttpServerCodec({
+        /**
+         * Short request deadline
+         */
+        headerTimeout: 40,
+      })
+    const zeroByte = new Harness(quick())
+    const stalledFixed = new Harness(quick())
+    const stalledChunkData = new Harness(quick())
+    const secondBody = new Harness(quick())
+
+    await stalledFixed.feed(
+      'POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc',
+    )
+    await stalledChunkData.feed(
+      'POST /stream HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi',
+    )
+    await secondBody.feed(
+      'GET /first HTTP/1.1\r\nHost: x\r\n\r\nPOST /second HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n',
+    )
+    await Bun.sleep(100)
+
+    for (const harness of [
+      zeroByte,
+      stalledFixed,
+      stalledChunkData,
+      secondBody,
+    ]) {
+      expect<string>(harness.transport.text()).toBe(
+        refusal('408 Request Timeout'),
+      )
+      expect<boolean>(harness.transport.ended).toBe(true)
+      expect<string[]>(harness.errors()).toEqual(['Header timed out'])
+    }
+  })
 })

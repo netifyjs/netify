@@ -66,6 +66,12 @@ export class RestartPolicy {
    * @param spawn starts the replacement
    */
   public restart(slot: number, stable: boolean, spawn: () => void): void {
+    const existing = this.timers[slot] ?? null
+    if (existing !== null) {
+      clearTimeout(existing)
+      this.timers[slot] = null
+    }
+
     this.crashes[slot] = stable ? 0 : (this.crashes[slot] ?? 0) + 1
 
     const delay = this.delayOf(slot)

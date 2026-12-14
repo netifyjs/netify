@@ -1,5 +1,6 @@
-import type { HandlerContext } from '../../context/index.ts'
-import type { InboundHandler, Outcome } from '../index.ts'
+import type { HandlerContext } from '../../context/slot/index.ts'
+import type { InboundHandler } from '../contracts/inbound/index.ts'
+import type { Outcome } from '../outcome/index.ts'
 
 /**
  * Base for inbound handlers that pass everything on by default

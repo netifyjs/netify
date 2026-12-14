@@ -1,4 +1,4 @@
-import type { Transport } from '../../channel/transport/index.ts'
+import type { Transport } from '../../channel/transport/contract/index.ts'
 
 /**
  * A socket that goes nowhere, for channels driven by hand

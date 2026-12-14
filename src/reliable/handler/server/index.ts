@@ -1,0 +1,371 @@
+import type { HandlerContext } from '../../../channel/context/index.ts'
+import type { PacketAddress } from '../../../datagram/packet/index.ts'
+import { PacketCipher } from '../../cipher/index.ts'
+import { CookieJar } from '../../cookie/index.ts'
+import {
+  acceptPacket,
+  isOurs,
+  keySalt,
+  readUint32,
+  refusePacket,
+} from '../../handshake/index.ts'
+import { PeerConnected } from '../../message/index.ts'
+import {
+  ConnectField,
+  RefuseReason,
+  connectSize,
+  cookieSize,
+  encryptFlag,
+  keySize,
+  protocolVersion,
+} from '../../packet/index.ts'
+import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerRegistry } from '../../registry/index.ts'
+import { Terms } from '../../terms/index.ts'
+import type { HandlerCounters } from '../counters/index.ts'
+import { PeerFactory } from '../factory/index.ts'
+import type { PeerScheduler } from '../scheduler/index.ts'
+import type { HandlerSettings } from '../settings/index.ts'
+import type { PacketTransport } from '../transport/index.ts'
+
+/**
+ * Server-side stateless cookie challenges, admission and peer arming
+ * @class
+ */
+export class ServerHandshake {
+  /**
+   * Milliseconds before a new salt from a peer's address can replace it
+   */
+  public static readonly resaltAfter: number = 1000
+
+  /**
+   * Cookies a host may spend per stretch for each peer it's allowed
+   */
+  private static readonly spendsPerPeer: number = 32
+
+  /**
+   * Resolved handler settings
+   */
+  private readonly settings: HandlerSettings
+
+  /**
+   * Limits offered in the handshake
+   */
+  private readonly terms: Terms
+
+  /**
+   * Active peer registry
+   */
+  private readonly registry: PeerRegistry
+
+  /**
+   * Outbound packet writer
+   */
+  private readonly transport: PacketTransport
+
+  /**
+   * Shared drop and refusal counters
+   */
+  private readonly counters: HandlerCounters
+
+  /**
+   * Peer tick and flush scheduler
+   */
+  private readonly scheduler: PeerScheduler
+
+  /**
+   * Factory for admitted peers
+   */
+  private readonly factory: PeerFactory
+
+  /**
+   * Hands out and checks connect cookies
+   */
+  private readonly cookies: CookieJar
+
+  /**
+   * Remaining outbound challenge tokens
+   */
+  private challengeTokens: number
+
+  /**
+   * Last timestamp the challenge token bucket refilled
+   */
+  private challengeRefilledAt: number
+
+  /**
+   * Fresh server admission gate
+   * @param settings resolved handler settings
+   * @param terms local handshake limits
+   * @param registry active peer registry
+   * @param transport outbound packet writer
+   * @param counters shared drop and refusal counters
+   * @param scheduler peer tick and flush scheduler
+   * @param factory peer builder
+   */
+  public constructor(
+    settings: HandlerSettings,
+    terms: Terms,
+    registry: PeerRegistry,
+    transport: PacketTransport,
+    counters: HandlerCounters,
+    scheduler: PeerScheduler,
+    factory: PeerFactory,
+  ) {
+    this.settings = settings
+    this.terms = terms
+    this.registry = registry
+    this.transport = transport
+    this.counters = counters
+    this.scheduler = scheduler
+    this.factory = factory
+    this.cookies = new CookieJar(
+      Math.min(
+        CookieJar.capacity,
+        settings.maxPeersPerAddress * ServerHandshake.spendsPerPeer,
+      ),
+    )
+    this.challengeTokens = settings.maxChallengesPerSecond
+    this.challengeRefilledAt = performance.now()
+  }
+
+  /**
+   * Handles a client connect packet on a server
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param sender who sent it
+   * @param now current time in ms
+   */
+  public connect(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    now: number,
+  ): void {
+    if (this.settings.role !== 'server' || !isOurs(bytes)) {
+      this.counters.malformed += 1
+      return
+    }
+
+    if (bytes.length < connectSize) {
+      this.counters.malformed += 1
+      return
+    }
+
+    if (bytes[ConnectField.version] !== protocolVersion) {
+      const salt = readUint32(bytes, ConnectField.salt)
+      this.refuse(context, sender, salt, RefuseReason.version)
+      return
+    }
+
+    const salt = readUint32(bytes, ConnectField.salt)
+    const existing = this.registry.find(sender)
+    if (existing?.salt === salt) {
+      this.sendAccept(context, existing)
+      return
+    }
+
+    if (
+      existing === undefined &&
+      this.settings.admit !== null &&
+      !this.settings.admit(sender.hostname)
+    ) {
+      this.counters.handshakesRefused += 1
+      return
+    }
+
+    if (
+      existing !== undefined &&
+      now - existing.createdAt < ServerHandshake.resaltAfter
+    ) {
+      this.counters.handshakesRefused += 1
+      return
+    }
+
+    const time = readUint32(bytes, ConnectField.time)
+    const cookie = bytes.subarray(
+      ConnectField.cookie,
+      ConnectField.cookie + cookieSize,
+    )
+    if (!this.cookies.verify(sender, salt, time, cookie)) {
+      if (
+        this.settings.maxChallengesPerSecond > 0 &&
+        !this.allowChallenge(now)
+      ) {
+        this.counters.handshakesRefused += 1
+        return
+      }
+
+      const issued = CookieJar.now()
+      const packet = this.transport.challengeBytes(
+        context,
+        sender,
+        salt,
+        issued,
+        this.cookies,
+      )
+      this.transport.emit(context, packet, sender)
+      this.transport.markChallengePending()
+      return
+    }
+
+    const theirs = Terms.read(bytes, ConnectField.terms)
+    if (theirs.refusal() !== null) {
+      this.counters.malformed += 1
+      return
+    }
+
+    const reason = this.barred(bytes, sender, theirs, existing)
+    if (reason !== 0) {
+      this.cookies.spend(cookie, sender)
+      this.refuse(context, sender, salt, reason)
+      return
+    }
+
+    if (!this.cookies.spend(cookie, sender)) {
+      this.refuse(context, sender, salt, RefuseReason.full)
+      return
+    }
+
+    const peer = this.factory.create(
+      sender,
+      PeerFactory.random(),
+      salt,
+      this.terms.meet(theirs),
+    )
+    if (!this.arm(peer, bytes)) {
+      this.refuse(context, sender, salt, RefuseReason.key)
+      return
+    }
+
+    this.admit(context, peer, existing, now)
+  }
+
+  /**
+   * Consumes one token from the outbound challenge rate limiter
+   * @param now current time in ms
+   */
+  private allowChallenge(now: number): boolean {
+    const rate = this.settings.maxChallengesPerSecond
+    const elapsed = now - this.challengeRefilledAt
+    if (elapsed > 0) {
+      this.challengeTokens = Math.min(
+        rate,
+        this.challengeTokens + (rate * elapsed) / 1000,
+      )
+      this.challengeRefilledAt = now
+    }
+
+    if (this.challengeTokens < 1) return false
+
+    this.challengeTokens -= 1
+    return true
+  }
+
+  /**
+   * Why a client that proved its address can't come in, or 0
+   * @param bytes its connect packet
+   * @param sender where it is
+   * @param theirs the client's limits
+   * @param existing the old peer at that address, or undefined
+   */
+  private barred(
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    theirs: Terms,
+    existing: ReliablePeer | undefined,
+  ): number {
+    const settings = this.settings
+    const encrypted = ((bytes[ConnectField.flags] ?? 0) & encryptFlag) !== 0
+    if (!this.terms.matches(theirs)) return RefuseReason.lanes
+    if (encrypted !== (settings.encryption !== null)) {
+      return RefuseReason.encryption
+    }
+
+    if (existing !== undefined) return 0
+    if (this.registry.size >= settings.maxPeers) return RefuseReason.full
+
+    const crowded = this.registry.near(sender) >= settings.maxPeersPerAddress
+    return crowded ? RefuseReason.full : 0
+  }
+
+  /**
+   * Gives a new peer its cipher, or false
+   * @param peer the new peer
+   * @param bytes the client's connect packet
+   */
+  private arm(peer: ReliablePeer, bytes: Uint8Array): boolean {
+    const encryption = this.settings.encryption
+    if (encryption === null) return true
+
+    const key = bytes.subarray(ConnectField.key, ConnectField.key + keySize)
+    try {
+      peer.cipher = PacketCipher.derive(
+        encryption.keyPair,
+        key,
+        keySalt(peer.salt, peer.session),
+        false,
+      )
+    } catch {
+      return false
+    }
+
+    return true
+  }
+
+  /**
+   * Refuses a client
+   * @param context pipeline slot to reply from
+   * @param sender who to tell
+   * @param salt the client's handshake number
+   * @param reason one of RefuseReason
+   */
+  private refuse(
+    context: HandlerContext,
+    sender: PacketAddress,
+    salt: number,
+    reason: number,
+  ): void {
+    this.counters.handshakesRefused += 1
+    this.transport.emit(context, refusePacket(salt, reason), sender)
+    context.flush()
+  }
+
+  /**
+   * Lets a checked client in, replacing an old session from the same address
+   * @param context pipeline slot to reply from
+   * @param peer the new peer
+   * @param existing the old peer at that address, or undefined
+   * @param now current time in ms
+   */
+  private admit(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    existing: ReliablePeer | undefined,
+    now: number,
+  ): void {
+    peer.state = 'connected'
+    peer.lastReceivedAt = now
+    if (existing !== undefined) this.scheduler.drop(context, existing, 'closed')
+    this.registry.add(peer)
+    this.scheduler.addAwake(peer)
+    this.sendAccept(context, peer)
+    context.fireUserEventTriggered(new PeerConnected(peer))
+  }
+
+  /**
+   * Sends the server's accept packet
+   * @param context pipeline slot to reply from
+   * @param peer the new peer
+   */
+  private sendAccept(context: HandlerContext, peer: ReliablePeer): void {
+    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+
+    this.transport.emit(
+      context,
+      acceptPacket(peer.salt, peer.session, publicKey, this.terms),
+      peer.address,
+    )
+    context.flush()
+  }
+}

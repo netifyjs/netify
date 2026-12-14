@@ -1,0 +1,316 @@
+import { ConsoleLogger } from '../../logger/index.ts'
+import type { ClusterOptions } from '../options/index.ts'
+import type { ReloadOrder } from '../order/index.ts'
+import { RestartPolicy } from '../restart/index.ts'
+import { WorkerSlots } from '../slots/index.ts'
+import type { ClusterStats } from '../stats/index.ts'
+
+/**
+ * Forks one script across a shared port
+ * @class
+ */
+export class Cluster {
+  /**
+   * Env var a worker reads to find its own index
+   */
+  public static readonly workerVariable: string = 'NETIFY_WORKER'
+
+  /**
+   * Env var a worker reads to find the cluster size
+   */
+  public static readonly countVariable: string = 'NETIFY_WORKERS'
+
+  /**
+   * Env var a worker reads to find which cluster it's in
+   */
+  public static readonly clusterVariable: string = 'NETIFY_CLUSTER'
+
+  /**
+   * Env var holding the link secret
+   */
+  public static readonly secretVariable: string = 'NETIFY_SECRET'
+
+  /**
+   * What this worker runs before it exits
+   */
+  private static stopping: () => void | Promise<void> = (): void => undefined
+
+  /**
+   * Whether this worker has started stopping
+   */
+  private static finishing = false
+
+  /**
+   * Swallows Ctrl+C in a worker
+   */
+  private static readonly ignore: () => void = (): void => undefined
+
+  /**
+   * Kept for respawning workers later
+   */
+  private readonly options: ClusterOptions
+
+  /**
+   * Resolved worker count, fixed for the cluster's lifetime
+   */
+  private readonly count: number
+
+  /**
+   * Random name shared by every worker in this cluster
+   */
+  private readonly name: string
+
+  /**
+   * Random secret for the shard links
+   */
+  private readonly secret: string
+
+  /**
+   * Worker slots and process lifecycle
+   */
+  private readonly slots: WorkerSlots
+
+  /**
+   * Backoff for crashed workers
+   */
+  private readonly policy: RestartPolicy
+
+  /**
+   * Cleared by stop
+   */
+  private running: boolean
+
+  /**
+   * Reload in progress
+   */
+  private reloading: boolean
+
+  /**
+   * Workers restarted after a crash
+   */
+  private restarts: number
+
+  /**
+   * Doesn't spawn anything yet, call start for that
+   * @param options script, worker count and restart policy
+   */
+  public constructor(options: ClusterOptions) {
+    const reason = Cluster.refusal(options)
+    if (reason !== null) throw new RangeError(reason)
+
+    this.options = options
+    this.count = options.workers ?? navigator.hardwareConcurrency
+    this.name = crypto.randomUUID()
+    this.secret = crypto.randomUUID() + crypto.randomUUID()
+    this.policy = new RestartPolicy(this.count, true)
+    this.running = false
+    this.reloading = false
+    this.restarts = 0
+    this.slots = new WorkerSlots(
+      options,
+      this.count,
+      (index: number): Readonly<Record<string, string | undefined>> =>
+        this.workerEnvironment(index),
+      (): boolean => this.running,
+      (index: number, started: boolean): void => {
+        if (this.running && this.options.restart !== false) {
+          this.restart(index, started)
+        }
+      },
+    )
+  }
+
+  /**
+   * Checks the worker count and timeouts
+   * @param options what the caller passed in
+   */
+  private static refusal(options: ClusterOptions): string | null {
+    const count = options.workers ?? navigator.hardwareConcurrency
+    if (!Number.isInteger(count) || count < 1) return 'Worker count is invalid'
+
+    for (const timeout of [options.stopTimeout, options.readyTimeout]) {
+      if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 0)) {
+        return 'Timeout is invalid'
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Current worker index inside a cluster, or null
+   */
+  public static get workerId(): number | null {
+    const value = process.env[Cluster.workerVariable]
+
+    return value === undefined ? null : Number(value)
+  }
+
+  /**
+   * Cluster size visible to this worker, or null
+   */
+  public static get workerCount(): number | null {
+    const value = process.env[Cluster.countVariable]
+
+    return value === undefined ? null : Number(value)
+  }
+
+  /**
+   * Name of this worker's cluster, or null
+   */
+  public static get clusterId(): string | null {
+    return process.env[Cluster.clusterVariable] ?? null
+  }
+
+  /**
+   * Link secret from the cluster, or null
+   */
+  public static get secret(): string | null {
+    return process.env[Cluster.secretVariable] ?? null
+  }
+
+  /**
+   * Notifies the parent that this worker is listening
+   */
+  public static ready(): void {
+    if (process.send === undefined) return
+
+    process.send(WorkerSlots.readyMessage)
+    process.once('disconnect', (): void => {
+      Cluster.finish()
+    })
+  }
+
+  /**
+   * Runs a callback on stop, then exits
+   * @param callback usually a graceful shutdown
+   */
+  public static onStop(callback: () => void | Promise<void>): void {
+    Cluster.stopping = callback
+    process.once('SIGTERM', (): void => {
+      Cluster.finish()
+    })
+    if (process.send !== undefined) process.on('SIGINT', Cluster.ignore)
+  }
+
+  /**
+   * Runs the stop callback once and exits
+   */
+  private static finish(): void {
+    if (Cluster.finishing) return
+
+    Cluster.finishing = true
+    void Promise.resolve()
+      .then(Cluster.stopping)
+      .then(
+        (): void => {
+          process.exit(0)
+        },
+        (err: unknown): void => {
+          new ConsoleLogger().warn({ err }, 'Stop callback failed')
+          process.exit(1)
+        },
+      )
+  }
+
+  /**
+   * Configured worker count
+   */
+  public get size(): number {
+    return this.count
+  }
+
+  /**
+   * Counts since the cluster started
+   */
+  public get stats(): ClusterStats {
+    return { alive: this.slots.alive, restarts: this.restarts }
+  }
+
+  /**
+   * True between start and stop
+   */
+  public get isRunning(): boolean {
+    return this.running
+  }
+
+  /**
+   * Spawns every worker, does nothing if already started
+   */
+  public start(): this {
+    if (this.running) return this
+    this.running = true
+
+    this.slots.startAll()
+    return this
+  }
+
+  /**
+   * Waits for every worker to call ready
+   */
+  public async whenReady(): Promise<void> {
+    await this.slots.whenReady()
+  }
+
+  /**
+   * Stops every worker, killing any still running after the stop timeout
+   */
+  public async stop(): Promise<void> {
+    this.running = false
+
+    this.policy.cancel()
+    await this.slots.stopAll()
+  }
+
+  /**
+   * Replaces workers one at a time
+   * @param order replacement strategy for each slot
+   */
+  public async reload(order: ReloadOrder = 'start-first'): Promise<void> {
+    if (!this.running) throw new Error('Cluster is not running')
+    if (this.reloading) throw new Error('Cluster is reloading')
+    this.reloading = true
+
+    try {
+      for (let index = 0; index < this.count; index++) {
+        const ready =
+          order === 'stop-first'
+            ? await this.slots.replaceAfter(index)
+            : await this.slots.replaceBefore(index)
+        if (!this.isRunning) throw new Error('Cluster is not running')
+        if (!ready) throw new Error('Worker is not ready')
+      }
+    } finally {
+      this.reloading = false
+    }
+  }
+
+  /**
+   * Builds the environment variables for one worker slot
+   * @param index slot index
+   */
+  private workerEnvironment(
+    index: number,
+  ): Readonly<Record<string, string | undefined>> {
+    return {
+      ...process.env,
+      ...this.options.env,
+      [Cluster.workerVariable]: String(index),
+      [Cluster.countVariable]: String(this.count),
+      [Cluster.clusterVariable]: this.name,
+      [Cluster.secretVariable]: this.secret,
+    }
+  }
+
+  /**
+   * Restarts a crashed worker
+   * @param index the slot
+   * @param started whether it lived long enough
+   */
+  private restart(index: number, started: boolean): void {
+    this.restarts += 1
+    this.policy.restart(index, started, (): void => {
+      if (this.running) this.slots.respawnIfEmpty(index)
+    })
+  }
+}

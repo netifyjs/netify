@@ -1,0 +1,408 @@
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
+import type { ShardLink } from '../../link/index.ts'
+
+/**
+ * A shard joining or leaving a topic, as it crosses the link
+ */
+type Change = readonly [topic: string, joined: boolean]
+
+/**
+ * Tracks remote shard subscriptions and synchronises topic lists across the link
+ * @class
+ */
+export class RemoteDirectory {
+  /**
+   * Milliseconds before another try at a shard that didn't answer
+   */
+  private static readonly retryDelay: number = 1000
+
+  /**
+   * What a link says for a shard with no gateway
+   */
+  private static readonly absent: string = 'Topic has no handler'
+
+  /**
+   * Carries publishes and topic syncs to other shards
+   */
+  private readonly link: ShardLink
+
+  /**
+   * Link topic for whole topic lists
+   */
+  private readonly topicsTopic: string
+
+  /**
+   * Link topic for single topic changes
+   */
+  private readonly changeTopic: string
+
+  /**
+   * Link topic for topic swap requests
+   */
+  private readonly syncTopic: string
+
+  /**
+   * Maximum topics accepted per remote shard, or 0 for unlimited
+   */
+  private readonly maxRemoteTopicsPerShard: number
+
+  /**
+   * Reads this shard's local topic list
+   */
+  private readonly localTopics: () => string[]
+
+  /**
+   * Topics each other shard has subscribers on
+   */
+  private readonly remote: Map<number, Set<string>>
+
+  /**
+   * Remote shards subscribed to each topic
+   */
+  private readonly remoteByTopic: Map<string, Set<number>>
+
+  /**
+   * Remote shards whose topic list hasn't arrived yet
+   */
+  private readonly unsyncedShards: Set<number>
+
+  /**
+   * Shards still owed this shard's topic list
+   */
+  private readonly owed: Set<number>
+
+  /**
+   * Shards one publish goes to, reused
+   */
+  private readonly targets: number[]
+
+  /**
+   * Bound for the link's watcher list
+   */
+  private readonly lost: (shard: number) => void
+
+  /**
+   * Swaps topic lists with a shard that joined
+   */
+  private readonly joined: (shard: number) => void
+
+  /**
+   * Forgets a shard that left
+   */
+  private readonly left: (shard: number) => void
+
+  /**
+   * Tries the owed shards again, or null
+   */
+  private timer: RuntimeTimeout | null
+
+  /**
+   * Closed yet
+   */
+  private closed: boolean
+
+  /**
+   * @param link the shard's link
+   * @param topicsTopic link topic for full topic lists
+   * @param changeTopic link topic for topic deltas
+   * @param syncTopic link topic for sync handshakes
+   * @param maxRemoteTopicsPerShard cap per remote shard, 0 for unlimited
+   * @param localTopics returns local topics with subscribers
+   * @param onRelay delivers incoming relayed frames
+   */
+  public constructor(
+    link: ShardLink,
+    topicsTopic: string,
+    changeTopic: string,
+    syncTopic: string,
+    maxRemoteTopicsPerShard: number,
+    localTopics: () => string[],
+    onRelay: (topic: string, bytes: Uint8Array) => void,
+  ) {
+    this.link = link
+    this.topicsTopic = topicsTopic
+    this.changeTopic = changeTopic
+    this.syncTopic = syncTopic
+    this.maxRemoteTopicsPerShard = maxRemoteTopicsPerShard
+    this.localTopics = localTopics
+    this.remote = new Map<number, Set<string>>()
+    this.remoteByTopic = new Map<string, Set<number>>()
+    this.unsyncedShards = new Set<number>()
+    this.owed = new Set<number>()
+    this.targets = []
+    this.timer = null
+    this.closed = false
+    this.lost = (shard: number): void => {
+      this.clearRemote(shard)
+      if (shard !== this.link.id && this.link.has(shard)) {
+        this.unsyncedShards.add(shard)
+      }
+
+      this.owe(shard)
+    }
+    this.joined = (shard: number): void => {
+      if (shard !== this.link.id && !this.remote.has(shard)) {
+        this.unsyncedShards.add(shard)
+      }
+
+      this.sync(shard)
+    }
+    this.left = (shard: number): void => {
+      this.clearRemote(shard)
+      this.unsyncedShards.delete(shard)
+      this.owed.delete(shard)
+    }
+
+    link
+      .onRelay(onRelay)
+      .on(this.topicsTopic, (data: unknown, from: number): void => {
+        const topics = this.readTopics(data)
+        if (topics !== null) this.setRemoteTopics(from, topics)
+      })
+      .on(this.changeTopic, (data: unknown, from: number): void => {
+        const change = RemoteDirectory.readChange(data)
+        if (change !== null) this.updateRemoteTopic(from, change[0], change[1])
+      })
+      .handle(this.syncTopic, (data: unknown, from: number): boolean => {
+        if (this.closed) return false
+
+        const topics = this.readTopics(data)
+        if (topics === null) return false
+
+        this.setRemoteTopics(from, topics)
+        link.send(from, this.topicsTopic, this.localTopics())
+        return true
+      })
+      .watch(this.lost)
+      .onJoin(this.joined)
+      .onLeave(this.left)
+
+    for (const shard of link.members) {
+      if (shard !== link.id) {
+        this.unsyncedShards.add(shard)
+        this.sync(shard)
+      }
+    }
+  }
+
+  /**
+   * Reused list of remote shards that should receive a topic publish
+   * @param topic the topic
+   */
+  public targetsFor(topic: string): readonly number[] {
+    const targets = this.targets
+    targets.length = 0
+    if (!this.link.isOpen) return targets
+
+    const subscribers = this.remoteByTopic.get(topic)
+    if (subscribers !== undefined) {
+      for (const shard of subscribers) targets.push(shard)
+    }
+
+    if (this.unsyncedShards.size > 0) {
+      for (const shard of this.unsyncedShards) targets.push(shard)
+    }
+
+    return targets
+  }
+
+  /**
+   * Tells the other shards a topic gained or lost its subscribers here
+   * @param topic the topic
+   * @param joined whether it has subscribers now
+   */
+  public announce(topic: string, joined: boolean): void {
+    if (this.closed || !this.link.isOpen || this.link.members.length < 2) return
+
+    this.link.broadcast(this.changeTopic, [topic, joined])
+  }
+
+  /**
+   * Stops listening and clears remote subscription indexes
+   */
+  public close(): void {
+    if (this.closed) return
+    this.closed = true
+
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.timer = null
+    this.link
+      .offRelay()
+      .off(this.topicsTopic)
+      .off(this.changeTopic)
+      .unhandle(this.syncTopic)
+      .unwatch(this.lost)
+      .offJoin(this.joined)
+      .offLeave(this.left)
+    this.remote.clear()
+    this.remoteByTopic.clear()
+    this.unsyncedShards.clear()
+    this.owed.clear()
+  }
+
+  /**
+   * Swaps topic lists with another shard
+   * @param shard who to ask
+   */
+  private sync(shard: number): void {
+    this.link
+      .request<boolean>(shard, this.syncTopic, this.localTopics())
+      .catch((error: unknown): void => {
+        const absent =
+          error instanceof Error && error.message === RemoteDirectory.absent
+        if (!absent) this.owe(shard)
+      })
+  }
+
+  /**
+   * Marks a shard for another try at swapping topic lists
+   * @param shard who didn't get the list
+   */
+  private owe(shard: number): void {
+    if (this.closed || !this.link.isOpen || !this.link.has(shard)) return
+
+    this.owed.add(shard)
+    if (this.timer !== null) return
+
+    this.timer = setTimeout((): void => {
+      this.timer = null
+      this.retry()
+    }, RemoteDirectory.retryDelay)
+    this.timer.unref()
+  }
+
+  /**
+   * Asks every owed shard again
+   */
+  private retry(): void {
+    if (this.closed || !this.link.isOpen) return
+
+    const owed = [...this.owed]
+    this.owed.clear()
+    for (const shard of owed) this.sync(shard)
+  }
+
+  /**
+   * Replaces a remote shard's topic set and reverse index entries
+   * @param shard the remote shard
+   * @param topics validated topics it currently subscribes to
+   */
+  private setRemoteTopics(shard: number, topics: Set<string>): void {
+    if (shard === this.link.id || !this.link.has(shard)) return
+
+    this.clearRemote(shard)
+    this.unsyncedShards.delete(shard)
+
+    this.remote.set(shard, topics)
+    for (const topic of topics) {
+      let shards = this.remoteByTopic.get(topic)
+      if (shards === undefined) {
+        shards = new Set<number>()
+        this.remoteByTopic.set(topic, shards)
+      }
+
+      shards.add(shard)
+    }
+  }
+
+  /**
+   * Removes a remote shard from its forward and reverse topic indexes
+   * @param shard the remote shard
+   */
+  private clearRemote(shard: number): void {
+    const existing = this.remote.get(shard)
+    if (existing === undefined) return
+
+    for (const topic of existing) {
+      const shards = this.remoteByTopic.get(topic)
+      if (shards !== undefined) {
+        shards.delete(shard)
+        if (shards.size === 0) this.remoteByTopic.delete(topic)
+      }
+    }
+
+    this.remote.delete(shard)
+  }
+
+  /**
+   * Applies a single remote topic join or leave to both indexes
+   * @param shard the remote shard
+   * @param topic the topic
+   * @param joined whether the shard gained subscribers
+   */
+  private updateRemoteTopic(
+    shard: number,
+    topic: string,
+    joined: boolean,
+  ): void {
+    const wanted = this.remote.get(shard)
+    if (wanted === undefined) return
+
+    if (joined) {
+      if (wanted.has(topic)) return
+      if (
+        this.maxRemoteTopicsPerShard > 0 &&
+        wanted.size >= this.maxRemoteTopicsPerShard
+      ) {
+        return
+      }
+
+      wanted.add(topic)
+      let shards = this.remoteByTopic.get(topic)
+      if (shards === undefined) {
+        shards = new Set<number>()
+        this.remoteByTopic.set(topic, shards)
+      }
+
+      shards.add(shard)
+      return
+    }
+
+    if (!wanted.delete(topic)) return
+
+    const shards = this.remoteByTopic.get(topic)
+    if (shards !== undefined) {
+      shards.delete(shard)
+      if (shards.size === 0) this.remoteByTopic.delete(topic)
+    }
+  }
+
+  /**
+   * Validates an incoming topic list up to the remote per-shard cap, or null
+   * @param data raw payload received from another shard
+   */
+  private readTopics(data: unknown): Set<string> | null {
+    if (!Array.isArray(data)) return null
+
+    const limit = this.maxRemoteTopicsPerShard
+    const topics = new Set<string>()
+    for (const item of data) {
+      if (typeof item !== 'string' || item.length === 0) return null
+      if (limit > 0 && topics.size >= limit) break
+
+      topics.add(item)
+    }
+
+    return topics
+  }
+
+  /**
+   * Validates an incoming topic change tuple, or null
+   * @param data raw payload received from another shard
+   */
+  private static readChange(data: unknown): Change | null {
+    if (!Array.isArray(data) || data.length !== 2) return null
+
+    const topic: unknown = data[0]
+    const joined: unknown = data[1]
+    if (
+      typeof topic !== 'string' ||
+      topic.length === 0 ||
+      typeof joined !== 'boolean'
+    ) {
+      return null
+    }
+
+    return [topic, joined]
+  }
+}

@@ -1,4 +1,4 @@
-import type { ByteBuf } from '../index.ts'
+import type { ByteBuf } from '../bytes/index.ts'
 
 /**
  * Free list of buffer objects that release hands back

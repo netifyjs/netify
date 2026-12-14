@@ -1,5 +1,6 @@
-import { InboundHandlerAdapter, type Outcome } from '../handler/index.ts'
-import type { HandlerContext } from '../context/index.ts'
+import type { HandlerContext } from '../context/slot/index.ts'
+import { InboundHandlerAdapter } from '../handler/inbound/index.ts'
+import type { Outcome } from '../handler/outcome/index.ts'
 
 /**
  * Inbound handler for one kind of message, passing everything else on

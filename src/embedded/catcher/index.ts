@@ -1,5 +1,5 @@
-import { ByteBuf } from '../../buffer/index.ts'
-import type { HandlerContext } from '../../channel/context/index.ts'
+import { ByteBuf } from '../../buffer/bytes/index.ts'
+import type { HandlerContext } from '../../channel/context/slot/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
 
 /**

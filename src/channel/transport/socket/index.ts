@@ -1,5 +1,5 @@
 import type { RuntimeSocket } from '../../../runtime/types/index.ts'
-import type { Transport } from '../index.ts'
+import type { Transport } from '../contract/index.ts'
 
 /**
  * A TCP or Unix socket under a channel
@@ -22,7 +22,8 @@ export class SocketTransport implements Transport {
    * Peer IP, or empty for Unix sockets
    */
   public get remoteAddress(): string {
-    return this.socket.remoteAddress
+    const address = this.socket.remoteAddress
+    return typeof address === 'string' ? address : ''
   }
 
   /**
@@ -47,7 +48,19 @@ export class SocketTransport implements Transport {
    * @param length how many bytes
    */
   public writeRange(bytes: Uint8Array, offset: number, length: number): number {
-    return this.socket.writeRange(bytes, offset, length)
+    return this.socket.write(bytes, offset, length)
+  }
+
+  /**
+   * Hands owned immutable bytes directly to the socket
+   * @param bytes immutable array to send
+   */
+  public writeOwned(bytes: Uint8Array): number {
+    if (this.socket.writeOwned !== undefined) {
+      return this.socket.writeOwned(bytes)
+    }
+
+    return this.socket.write(bytes)
   }
 
   /**

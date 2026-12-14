@@ -1,4 +1,4 @@
-import type { Channel } from '../index.ts'
+import type { Channel } from '../connection/index.ts'
 
 /**
  * Builds a new channel's pipeline

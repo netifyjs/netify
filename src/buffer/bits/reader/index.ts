@@ -1,4 +1,4 @@
-import type { ByteBuf } from '../../index.ts'
+import type { ByteBuf } from '../../bytes/index.ts'
 
 /**
  * Reads fields packed by BitWriter, high bits first

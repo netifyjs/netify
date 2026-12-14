@@ -1,7 +1,7 @@
-import type { InboundHandler } from '../../handler/index.ts'
-import type { Logger } from '../../../logger/index.ts'
-import type { HandlerContext } from '../../context/index.ts'
 import { DecoderError } from '../../../codec/error/index.ts'
+import type { Logger } from '../../../logger/index.ts'
+import type { HandlerContext } from '../../context/slot/index.ts'
+import type { InboundHandler } from '../../handler/contracts/inbound/index.ts'
 
 /**
  * The app end of every pipeline, where unhandled things end up

@@ -1,0 +1,63 @@
+/**
+ * The parts of a native socket the outbound side uses
+ */
+export type WebSocketSink = {
+  /**
+   * 1 while open
+   */
+  readonly readyState: number
+
+  /**
+   * Sends a binary message
+   * @param bytes the message
+   */
+  sendBinary(bytes: Uint8Array): number
+
+  /**
+   * Sends a text message
+   * @param text the message
+   */
+  sendText(text: string): number
+
+  /**
+   * Sends a ping
+   * @param bytes its payload
+   */
+  ping(bytes: Uint8Array): number
+
+  /**
+   * Sends a pong
+   * @param bytes its payload
+   */
+  pong(bytes: Uint8Array): number
+
+  /**
+   * Sends a close frame
+   * @param code status
+   * @param reason text
+   */
+  close(code: number, reason: string): void
+
+  /**
+   * Batches the sends made inside the callback
+   * @param callback does the sends
+   */
+  cork(callback: () => void): unknown
+
+  /**
+   * Joins a topic
+   * @param topic the topic
+   */
+  subscribe(topic: string): void
+
+  /**
+   * Leaves a topic
+   * @param topic the topic
+   */
+  unsubscribe(topic: string): void
+
+  /**
+   * Bytes Bun still holds
+   */
+  getBufferedAmount(): number
+}

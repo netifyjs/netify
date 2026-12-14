@@ -1,5 +1,7 @@
-import type { HandlerContext } from '../../context/index.ts'
-import type { InboundHandler, OutboundHandler, Outcome } from '../index.ts'
+import type { HandlerContext } from '../../context/slot/index.ts'
+import type { InboundHandler } from '../contracts/inbound/index.ts'
+import type { OutboundHandler } from '../contracts/outbound/index.ts'
+import type { Outcome } from '../outcome/index.ts'
 
 /**
  * Base for handlers that see both directions and pass everything on by default

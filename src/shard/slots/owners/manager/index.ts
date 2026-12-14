@@ -1,0 +1,398 @@
+import { ConsoleLogger } from '../../../../logger/index.ts'
+import type { RuntimeTimeout } from '../../../../runtime/types/index.ts'
+import type { ShardLink } from '../../../link/index.ts'
+import { SlotTable } from '../../table/index.ts'
+import type { SlotAnswer } from '../answer/index.ts'
+import type { ShardSlotsOptions } from '../options/index.ts'
+import { SlotRebalance } from '../rebalance/index.ts'
+import type { SlotSnapshot } from '../snapshot/index.ts'
+import { SlotState } from '../state/index.ts'
+import type { ShardSlotsStats } from '../stats/index.ts'
+import { SlotSurvey } from '../survey/index.ts'
+import { SlotTransfer } from '../transfer/index.ts'
+
+/**
+ * Splits keys into slots and keeps every slot on exactly one shard as shards come, go and fill up
+ * @class
+ */
+export class ShardSlots {
+  /**
+   * Milliseconds between upkeep rounds
+   */
+  private static readonly tickEvery: number = 250
+
+  /**
+   * Link between the shards
+   */
+  public readonly link: ShardLink
+
+  /**
+   * Names this set of slots
+   */
+  public readonly name: string
+
+  /**
+   * Shared ownership ledger and gossip state
+   */
+  private readonly state: SlotState
+
+  /**
+   * Free-slot survey and reservation coordinator
+   */
+  private readonly survey: SlotSurvey
+
+  /**
+   * Slot migration coordinator
+   */
+  private readonly transfer: SlotTransfer
+
+  /**
+   * Load reporter and balancer coordinator
+   */
+  private readonly rebalance: SlotRebalance
+
+  /**
+   * Called for each shard that joins
+   */
+  private readonly joined: (shard: number) => void
+
+  /**
+   * Called for each shard that leaves
+   */
+  private readonly left: (shard: number) => void
+
+  /**
+   * Called if this shard loses its place
+   */
+  private readonly fenced: () => void
+
+  /**
+   * Runs upkeep
+   */
+  private timer: RuntimeTimeout | null
+
+  /**
+   * Settles drain, or null
+   */
+  private emptied: PromiseWithResolvers<undefined> | null
+
+  /**
+   * Sets up slots, use of to start
+   * @param options link, name and mover
+   */
+  private constructor(options: ShardSlotsOptions) {
+    const logger = options.logger ?? new ConsoleLogger()
+    const settle = options.settle ?? (options.link.isDynamic ? 3000 : 0)
+    const concurrency = options.concurrency ?? 4
+    const interval = options.interval ?? 2000
+
+    this.link = options.link
+    this.name = options.name
+    this.state = new SlotState(
+      options.link,
+      options.name,
+      options.mover,
+      logger,
+    )
+    this.survey = new SlotSurvey(this.state, settle)
+    this.transfer = new SlotTransfer(
+      this.state,
+      concurrency,
+      (slot: number): void => {
+        this.survey.clearReservation(slot)
+      },
+      (): void => {
+        this.checkEmpty()
+      },
+    )
+    this.rebalance = new SlotRebalance(
+      this.state,
+      options.balance !== false,
+      options.tolerance,
+      interval,
+    )
+    this.timer = null
+    this.emptied = null
+    this.joined = (): void => {
+      this.changed()
+    }
+    this.left = (shard: number): void => {
+      this.state.dropShard(shard)
+      this.rebalance.dropShard(shard)
+      this.survey.noteLeave(this.link.grace)
+      this.changed()
+    }
+    this.fenced = (): void => {
+      this.fence()
+    }
+  }
+
+  /**
+   * Starts keeping slots on a link
+   * @param options link, name and mover
+   */
+  public static of(options: ShardSlotsOptions): ShardSlots {
+    const reason = ShardSlots.refusal(options)
+    if (reason !== null) throw new RangeError(reason)
+
+    const slots = new ShardSlots(options)
+    slots.listen()
+    slots.state.retarget()
+    void slots.catchUp().then((): void => {
+      slots.tick()
+    })
+    slots.timer = setInterval((): void => {
+      slots.tick()
+    }, ShardSlots.tickEvery)
+    slots.timer.unref()
+    return slots
+  }
+
+  /**
+   * The slot a key falls in
+   * @param key a zone, room or player
+   */
+  public static slotOf(key: string | number): number {
+    return SlotTable.slotOf(key)
+  }
+
+  /**
+   * The shard serving a key, or null
+   * @param key a zone, room or player
+   */
+  public ownerOf(key: string | number): number | null {
+    return this.state.ownerOfSlot(SlotTable.slotOf(key))
+  }
+
+  /**
+   * The shard serving a slot, or null
+   * @param slot the slot
+   */
+  public ownerOfSlot(slot: number): number | null {
+    return this.state.ownerOfSlot(slot)
+  }
+
+  /**
+   * Whether this shard serves a key, frozen slots included
+   * @param key a zone, room or player
+   */
+  public owns(key: string | number): boolean {
+    return this.state.holds(SlotTable.slotOf(key))
+  }
+
+  /**
+   * Whether this shard serves a slot, frozen included
+   * @param slot the slot
+   */
+  public holds(slot: number): boolean {
+    return this.state.holds(slot)
+  }
+
+  /**
+   * Whether this shard is serving a slot right now, frozen ones not included
+   * @param slot the slot
+   */
+  public serves(slot: number): boolean {
+    return this.state.serves(slot)
+  }
+
+  /**
+   * Counts since the slots opened
+   */
+  public get stats(): ShardSlotsStats {
+    return this.state.stats()
+  }
+
+  /**
+   * Moves every slot to other shards and waits for the last one or the timeout
+   * @param timeout most milliseconds to wait, 30000 by default
+   */
+  public async drain(timeout = 30000): Promise<void> {
+    if (!(timeout >= 0)) throw new RangeError('Timeout is invalid')
+
+    const self = this.link.id
+    if (!this.state.draining.has(self)) {
+      this.state.draining.add(self)
+      this.link.broadcast(this.state.topic('drain'), self)
+      this.state.retarget()
+    }
+
+    this.checkEmpty()
+    if (this.state.count === 0) return
+
+    this.emptied ??= Promise.withResolvers<undefined>()
+    const late = Promise.withResolvers<boolean>()
+    const timer = setTimeout((): void => {
+      late.resolve(true)
+    }, timeout)
+
+    const timedOut = await Promise.race<boolean>([
+      this.emptied.promise.then((): boolean => false),
+      late.promise,
+    ])
+    clearTimeout(timer)
+    if (timedOut && this.state.count > 0) {
+      this.state.logger.warn(
+        { slots: this.state.count },
+        'Slots were left behind',
+      )
+    }
+  }
+
+  /**
+   * Stops upkeep and stops answering other shards
+   */
+  public close(): void {
+    if (this.timer !== null) clearInterval(this.timer)
+    this.timer = null
+    this.state.stopped = true
+    this.link
+      .unhandle(this.state.topic('claims'))
+      .unhandle(this.state.topic('adopt'))
+      .unhandle(this.state.topic('holds'))
+      .unhandle(this.state.topic('table'))
+      .off(this.state.topic('owner'))
+      .off(this.state.topic('load'))
+      .off(this.state.topic('override'))
+      .off(this.state.topic('drain'))
+      .offJoin(this.joined)
+      .offLeave(this.left)
+      .offFence(this.fenced)
+    this.emptied?.resolve(undefined)
+    this.emptied = null
+  }
+
+  /**
+   * Checks the options
+   * @param options what the caller passed in
+   */
+  private static refusal(options: ShardSlotsOptions): string | null {
+    if (!options.link.isOpen) return 'Link is closed'
+    if (options.name === '') return 'Name is empty'
+
+    const concurrency = options.concurrency ?? 4
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      return 'Concurrency is invalid'
+    }
+
+    const settle = options.settle ?? 0
+    if (!Number.isFinite(settle) || settle < 0) return 'Settle is invalid'
+
+    const interval = options.interval ?? 2000
+    if (!Number.isInteger(interval) || interval < 10) {
+      return 'Interval is invalid'
+    }
+
+    return null
+  }
+
+  /**
+   * Answers the other shards
+   */
+  private listen(): void {
+    this.link
+      .handle(
+        this.state.topic('claims'),
+        (data: unknown, from: number): number[] =>
+          this.survey.claims(data, from),
+      )
+      .handle(
+        this.state.topic('adopt'),
+        (data: unknown, from: number): boolean[] =>
+          this.transfer.adopt(data, from),
+      )
+      .handle(this.state.topic('holds'), (data: unknown): SlotAnswer =>
+        this.transfer.answer(String(data)),
+      )
+      .handle(this.state.topic('table'), (): SlotSnapshot =>
+        this.state.snapshot(),
+      )
+      .on(this.state.topic('owner'), (data: unknown, from: number): void => {
+        this.state.hear(data, from)
+      })
+      .on(this.state.topic('load'), (data: unknown, from: number): void => {
+        this.rebalance.record(from, data)
+      })
+      .on(this.state.topic('override'), (data: unknown, from: number): void => {
+        if (from !== this.state.coordinator()) return
+
+        this.state.steer(data)
+      })
+      .on(this.state.topic('drain'), (data: unknown): void => {
+        if (typeof data !== 'number' || !this.link.has(data)) return
+
+        this.state.draining.add(data)
+        this.state.retarget()
+      })
+      .onJoin(this.joined)
+      .onLeave(this.left)
+      .onFence(this.fenced)
+  }
+
+  /**
+   * Learns where slots live from the first shard that answers
+   */
+  private async catchUp(): Promise<void> {
+    const others = this.state.others()
+    if (others.length === 0) return
+
+    const snapshot = await Promise.any<SlotSnapshot>(
+      others.map((shard: number): Promise<SlotSnapshot> =>
+        this.link.request<SlotSnapshot>(shard, this.state.topic('table'), null),
+      ),
+    ).catch((): null => null)
+    if (snapshot === null || this.state.stopped) return
+
+    this.state.applySnapshot(snapshot)
+  }
+
+  /**
+   * Notes a change of members
+   */
+  private changed(): void {
+    this.survey.noteChange()
+    this.state.retarget()
+  }
+
+  /**
+   * One round of upkeep
+   */
+  private tick(): void {
+    if (this.state.stopped) return
+
+    const now = performance.now()
+    this.transfer.shed()
+    this.checkEmpty()
+    if (this.survey.shouldRun(now)) void this.survey.run(now)
+
+    if (!this.rebalance.due(now)) return
+
+    this.rebalance.run(now)
+    this.transfer.prune(now)
+    this.survey.prune(now)
+  }
+
+  /**
+   * Settles drain once nothing is held, or once there's nowhere left to go
+   */
+  private checkEmpty(): void {
+    const emptied = this.emptied
+    if (emptied === null) return
+
+    const nowhere = this.link.members.every((shard: number): boolean =>
+      this.state.draining.has(shard),
+    )
+    if (this.state.count > 0 && !nowhere) return
+
+    this.emptied = null
+    emptied.resolve(undefined)
+  }
+
+  /**
+   * Throws everything away after this shard lost its place
+   */
+  private fence(): void {
+    this.state.fence()
+    this.close()
+  }
+}
