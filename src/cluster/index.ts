@@ -1,4 +1,6 @@
 import { ConsoleLogger } from '../logger/index.ts'
+import { Runtime } from '../runtime/index.ts'
+import type { RuntimeProcess } from '../runtime/types/index.ts'
 import { RestartPolicy } from './restart/index.ts'
 
 export { RestartPolicy } from './restart/index.ts'
@@ -8,7 +10,7 @@ export { RestartPolicy } from './restart/index.ts'
  */
 export type ClusterOptions = {
   /**
-   * Path to the entry file, run with bun
+   * Path to the entry file
    */
   readonly script: string
 
@@ -62,11 +64,6 @@ export type ClusterStats = {
  * How reload replaces each worker
  */
 export type ReloadOrder = 'start-first' | 'stop-first'
-
-/**
- * Whatever Bun.spawn hands back
- */
-type Worker = ReturnType<typeof Bun.spawn>
 
 /**
  * Forks one script across a shared port
@@ -141,22 +138,22 @@ export class Cluster {
   /**
    * One slot per worker index, null while nothing is running there
    */
-  private readonly processes: (Worker | null)[]
+  private readonly processes: (RuntimeProcess | null)[]
 
   /**
    * Readiness of every live worker
    */
-  private readonly readiness: Map<Worker, PromiseWithResolvers<boolean>>
+  private readonly readiness: Map<RuntimeProcess, PromiseWithResolvers<boolean>>
 
   /**
    * When each worker started
    */
-  private readonly births: Map<Worker, number>
+  private readonly births: Map<RuntimeProcess, number>
 
   /**
    * When each worker called ready
    */
-  private readonly readied: Map<Worker, number>
+  private readonly readied: Map<RuntimeProcess, number>
 
   /**
    * Backoff for crashed workers
@@ -191,9 +188,9 @@ export class Cluster {
     this.name = crypto.randomUUID().slice(0, 8)
     this.secret = crypto.randomUUID() + crypto.randomUUID()
     this.processes = Array.from({ length: this.count }, (): null => null)
-    this.readiness = new Map<Worker, PromiseWithResolvers<boolean>>()
-    this.births = new Map<Worker, number>()
-    this.readied = new Map<Worker, number>()
+    this.readiness = new Map<RuntimeProcess, PromiseWithResolvers<boolean>>()
+    this.births = new Map<RuntimeProcess, number>()
+    this.readied = new Map<RuntimeProcess, number>()
     this.policy = new RestartPolicy(this.count, true)
     this.running = false
     this.reloading = false
@@ -221,7 +218,7 @@ export class Cluster {
    * Call from inside a worker to find out which one you are, null if not in a cluster
    */
   public static get workerId(): number | null {
-    const value = Bun.env[Cluster.workerVariable]
+    const value = process.env[Cluster.workerVariable]
 
     return value === undefined ? null : Number(value)
   }
@@ -230,7 +227,7 @@ export class Cluster {
    * How many siblings this worker has, null if not in a cluster
    */
   public static get workerCount(): number | null {
-    const value = Bun.env[Cluster.countVariable]
+    const value = process.env[Cluster.countVariable]
 
     return value === undefined ? null : Number(value)
   }
@@ -239,14 +236,14 @@ export class Cluster {
    * Name of the cluster this worker is in, null if not in a cluster
    */
   public static get clusterId(): string | null {
-    return Bun.env[Cluster.clusterVariable] ?? null
+    return process.env[Cluster.clusterVariable] ?? null
   }
 
   /**
    * Link secret from the cluster, or null
    */
   public static get secret(): string | null {
-    return Bun.env[Cluster.secretVariable] ?? null
+    return process.env[Cluster.secretVariable] ?? null
   }
 
   /**
@@ -334,8 +331,13 @@ export class Cluster {
   public async whenReady(): Promise<void> {
     await Promise.all(
       this.processes
-        .filter((child: Worker | null): child is Worker => child !== null)
-        .map((child: Worker): Promise<boolean> => this.waitReady(child)),
+        .filter(
+          (child: RuntimeProcess | null): child is RuntimeProcess =>
+            child !== null,
+        )
+        .map((child: RuntimeProcess): Promise<boolean> =>
+          this.waitReady(child),
+        ),
     )
   }
 
@@ -350,7 +352,9 @@ export class Cluster {
     const children = [...this.readiness.keys()]
     this.processes.fill(null)
     await Promise.all(
-      children.map((child: Worker): Promise<void> => this.retire(child)),
+      children.map((child: RuntimeProcess): Promise<void> =>
+        this.retire(child),
+      ),
     )
   }
 
@@ -418,17 +422,21 @@ export class Cluster {
    * Launches one worker with its index in the environment
    * @param index which slot it fills, passed through as NETIFY_WORKER
    */
-  private spawn(index: number): Worker {
-    const child: Worker = Bun.spawn({
+  private spawn(index: number): RuntimeProcess {
+    const child: RuntimeProcess = Runtime.current.spawnProcess({
       /**
-       * Runs the worker script with Bun, plus any extra args
+       * Entry file to run
        */
-      cmd: ['bun', this.options.script, ...(this.options.argv ?? [])],
+      script: this.options.script,
       /**
-       * Our env plus the worker's index, the cluster size and its name
+       * Extra command-line arguments
+       */
+      argv: this.options.argv,
+      /**
+       * Parent env plus worker id, cluster size, name and secret
        */
       env: {
-        ...Bun.env,
+        ...process.env,
         ...this.options.env,
         [Cluster.workerVariable]: String(index),
         [Cluster.countVariable]: String(this.count),
@@ -436,21 +444,9 @@ export class Cluster {
         [Cluster.secretVariable]: this.secret,
       },
       /**
-       * Workers get no stdin
-       */
-      stdin: 'ignore',
-      /**
-       * Worker output goes to this terminal
-       */
-      stdout: 'inherit',
-      /**
-       * Same for errors
-       */
-      stderr: 'inherit',
-      /**
        * Notes a ready worker
        */
-      ipc: (message: unknown): void => {
+      onMessage: (message: unknown): void => {
         if (message === Cluster.readyMessage) {
           this.readiness.get(child)?.resolve(true)
           this.readied.set(child, performance.now())
@@ -482,7 +478,7 @@ export class Cluster {
    * Whether a worker lived long enough
    * @param child the worker
    */
-  private started(child: Worker): boolean {
+  private started(child: RuntimeProcess): boolean {
     const now = performance.now()
     const readied = this.readied.get(child)
     if (readied !== undefined) return now - readied >= Cluster.settledAfter
@@ -509,7 +505,7 @@ export class Cluster {
    * Waits for ready, false if it never comes
    * @param child the worker
    */
-  private async waitReady(child: Worker): Promise<boolean> {
+  private async waitReady(child: RuntimeProcess): Promise<boolean> {
     const readiness = this.readiness.get(child)
     if (readiness === undefined) return false
 
@@ -526,7 +522,7 @@ export class Cluster {
    * Asks a worker to stop and kills it after the stop timeout
    * @param child the worker
    */
-  private async retire(child: Worker): Promise<void> {
+  private async retire(child: RuntimeProcess): Promise<void> {
     if (child.exitCode !== null || child.killed) {
       await child.exited
       return

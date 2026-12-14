@@ -1,3 +1,5 @@
+import { Runtime } from '../../../runtime/index.ts'
+
 /**
  * Where every slot lives and where it ought to live
  * @class
@@ -46,7 +48,7 @@ export class SlotTable {
       return ((key % SlotTable.size) + SlotTable.size) % SlotTable.size
     }
 
-    return Bun.hash.xxHash32(String(key)) % SlotTable.size
+    return Runtime.current.xxHash32(String(key)) % SlotTable.size
   }
 
   /**

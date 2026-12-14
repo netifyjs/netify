@@ -1,6 +1,7 @@
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import type { Outcome } from '../../channel/handler/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 
 /**
  * Reads only, writes only, or neither
@@ -71,7 +72,7 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
   /**
    * At most one pending setTimeout per state
    */
-  private readonly timers: Map<IdleState, Timer>
+  private readonly timers: Map<IdleState, RuntimeTimeout>
 
   /**
    * Stamps flushed bytes reaching the socket
@@ -173,7 +174,7 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
     ])
     this.watchReads = readerIdle > 0 || allIdle > 0
     this.watchWrites = writerIdle > 0 || allIdle > 0
-    this.timers = new Map<IdleState, Timer>()
+    this.timers = new Map<IdleState, RuntimeTimeout>()
     this.readerFirst = true
     this.writerFirst = true
     this.allFirst = true

@@ -1,7 +1,10 @@
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
 import { SocketTransport } from '../../channel/transport/index.ts'
+import type {
+  RuntimeSocket,
+  RuntimeSocketHandler,
+} from '../../runtime/types/index.ts'
 import { FirstReadHandler } from '../deadline/index.ts'
-import type { Socket, SocketHandler } from 'bun'
 
 /**
  * Your hook for adding handlers to each new channel, may be async
@@ -74,7 +77,7 @@ export type DispatcherEvents = {
 }
 
 /**
- * Glue between Bun's socket callbacks and channels
+ * Glue between runtime socket callbacks and channels
  * @class
  */
 export class Dispatcher {
@@ -121,54 +124,50 @@ export class Dispatcher {
   }
 
   /**
-   * The callbacks object Bun.listen and Bun.connect want
+   * Socket callbacks passed to the runtime listener and client
    */
-  public handler(): SocketHandler<SocketData> {
+  public handler(): RuntimeSocketHandler<SocketData> {
     return {
       /**
-       * Plain Uint8Arrays, so every buffer in the pipeline has the same shape
+       * Builds a channel for the new socket
        */
-      binaryType: 'uint8array',
-      /**
-       * New socket, so build it a channel
-       */
-      open: (socket: Socket<SocketData>): void => {
+      open: (socket: RuntimeSocket<SocketData>): void => {
         this.open(socket)
       },
       /**
        * Incoming bytes go to the channel's pipeline
        */
-      data: (socket: Socket<SocketData>, bytes: Uint8Array): void => {
+      data: (socket: RuntimeSocket<SocketData>, bytes: Uint8Array): void => {
         socket.data?.receiveBytes(bytes)
       },
       /**
-       * Socket has room again, so the channel can write what it held back
+       * Socket has room again for held-back writes
        */
-      drain: (socket: Socket<SocketData>): void => {
+      drain: (socket: RuntimeSocket<SocketData>): void => {
         socket.data?.drained()
       },
       /**
        * Socket errors end up in exceptionCaught
        */
-      error: (socket: Socket<SocketData>, error: Error): void => {
+      error: (socket: RuntimeSocket<SocketData>, error: Error): void => {
         socket.data?.failed(error)
       },
       /**
        * Never connected at all
        */
-      connectError: (socket: Socket<SocketData>, error: Error): void => {
+      connectError: (socket: RuntimeSocket<SocketData>, error: Error): void => {
         this.events.failed(error)
       },
       /**
-       * Nothing happened for idleTimeout, so hang up
+       * Closes an idle socket
        */
-      timeout: (socket: Socket<SocketData>): void => {
+      timeout: (socket: RuntimeSocket<SocketData>): void => {
         void socket.data?.close()
       },
       /**
        * Counts as a failure if the channel never got built
        */
-      close: (socket: Socket<SocketData>, error?: Error): void => {
+      close: (socket: RuntimeSocket<SocketData>, error?: Error): void => {
         this.close(socket, error)
       },
     }
@@ -176,9 +175,9 @@ export class Dispatcher {
 
   /**
    * Builds the channel, runs the initializer and closes it again if that throws
-   * @param socket freshly opened by Bun
+   * @param socket freshly opened socket
    */
-  protected open(socket: Socket<SocketData>): void {
+  protected open(socket: RuntimeSocket<SocketData>): void {
     const channel = this.prepare(socket)
     if (channel === null) return
 
@@ -187,9 +186,9 @@ export class Dispatcher {
 
   /**
    * Admits the socket, builds its channel and applies socket options, or null
-   * @param socket freshly opened by Bun
+   * @param socket freshly opened socket
    */
-  protected prepare(socket: Socket<SocketData>): Channel | null {
+  protected prepare(socket: RuntimeSocket<SocketData>): Channel | null {
     const address = socket.remoteAddress
     if (this.events.admit?.(address) === false) {
       socket.terminate()
@@ -245,10 +244,10 @@ export class Dispatcher {
 
   /**
    * Ends the channel, or reports a socket that never got one
-   * @param socket closed by Bun
+   * @param socket closed socket
    * @param error why it closed, if it failed
    */
-  protected close(socket: Socket<SocketData>, error?: Error): void {
+  protected close(socket: RuntimeSocket<SocketData>, error?: Error): void {
     const channel = socket.data
     if (channel === undefined) {
       this.events.failed(error ?? new Error('Connection was closed'))

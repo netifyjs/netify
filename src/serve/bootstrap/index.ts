@@ -1,5 +1,3 @@
-import type { Server, ServerWebSocket, TLSOptions } from 'bun'
-
 import { ByteBuf } from '../../buffer/index.ts'
 import { ServerChannel } from '../../bootstrap/listener/index.ts'
 import type { ChannelOptions } from '../../channel/index.ts'
@@ -9,6 +7,12 @@ import { PingWebSocketFrame } from '../../codec/websocket/frame/ping/index.ts'
 import { PongWebSocketFrame } from '../../codec/websocket/frame/pong/index.ts'
 import { WebSocketHandshakeComplete } from '../../codec/websocket/handshake/index.ts'
 import { ConsoleLogger } from '../../logger/index.ts'
+import { Runtime } from '../../runtime/index.ts'
+import type {
+  RuntimeTlsOptions,
+  RuntimeWebSocket,
+  RuntimeWebSocketServer,
+} from '../../runtime/types/index.ts'
 import { WebSocketChannel } from '../channel/index.ts'
 import { UpgradeGate, type UpgradeHandler } from '../gate/index.ts'
 import { WebSocketOutbound } from '../outbound/index.ts'
@@ -42,7 +46,7 @@ export type WebSocketBootstrapOptions = {
   /**
    * Certificates for wss
    */
-  readonly tls?: TLSOptions
+  readonly tls?: RuntimeTlsOptions
 
   /**
    * Lets several processes share the port
@@ -65,17 +69,17 @@ export type WebSocketBootstrapOptions = {
   readonly maxPayloadLength?: number
 
   /**
-   * Seconds of silence before Bun closes the socket, 120 by default
+   * Seconds of silence before an idle socket closes, 120 by default
    */
   readonly idleTimeout?: number
 
   /**
-   * Bytes Bun queues per socket before it drops messages, 16 MiB by default
+   * Bytes queued per socket before messages drop, 16 MiB by default
    */
   readonly backpressureLimit?: number
 
   /**
-   * Bytes Bun may hold for a socket before netify queues its topics itself, 1 MiB by default
+   * Bytes held for a socket before topics queue here, 1 MiB by default
    */
   readonly parkLimit?: number
 
@@ -115,14 +119,18 @@ export type WebSocketBootstrapOptions = {
  */
 export type WebSocketReloadOptions = {
   /**
-   * Starts a replacement Bun server with updated TLS settings
+   * Starts a replacement server with updated TLS settings
    */
-  readonly restart?: (tls: TLSOptions) => Server<WebSocketState>
+  readonly restart?: (
+    tls: RuntimeTlsOptions,
+  ) =>
+    | RuntimeWebSocketServer<WebSocketState>
+    | Promise<RuntimeWebSocketServer<WebSocketState>>
 
   /**
    * Active TLS settings used for rollback on failure
    */
-  readonly tls?: TLSOptions
+  readonly tls?: RuntimeTlsOptions
 
   /**
    * Whether several listeners can bind the port together
@@ -136,14 +144,25 @@ export type WebSocketReloadOptions = {
 }
 
 /**
- * A running native WebSocket server
+ * Server shape whose stop call may return a promise
+ */
+type StoppableServer = {
+  /**
+   * Stops accepting requests
+   * @param closeActiveConnections drop open sockets as well
+   */
+  stop(closeActiveConnections?: boolean): unknown
+}
+
+/**
+ * A running WebSocket server
  * @class
  */
 export class WebSocketServer extends ServerChannel {
   /**
-   * The Bun server underneath
+   * Runtime WebSocket server underneath
    */
-  private server: Server<WebSocketState>
+  private server: RuntimeWebSocketServer<WebSocketState>
 
   /**
    * Every open channel
@@ -158,17 +177,23 @@ export class WebSocketServer extends ServerChannel {
   /**
    * Earlier servers still draining open sockets after a TLS reload
    */
-  private readonly retired: Set<Server<WebSocketState>>
+  private readonly retired: Set<RuntimeWebSocketServer<WebSocketState>>
 
   /**
    * Starts a replacement server with new TLS settings, or null
    */
-  private readonly restart: ((tls: TLSOptions) => Server<WebSocketState>) | null
+  private readonly restart:
+    | ((
+        tls: RuntimeTlsOptions,
+      ) =>
+        | RuntimeWebSocketServer<WebSocketState>
+        | Promise<RuntimeWebSocketServer<WebSocketState>>)
+    | null
 
   /**
    * Active TLS settings used for rollback on failure, or null
    */
-  private currentTls: TLSOptions | null
+  private currentTls: RuntimeTlsOptions | null
 
   /**
    * Whether several listeners can bind the port together
@@ -181,30 +206,30 @@ export class WebSocketServer extends ServerChannel {
   private readonly onStop: (() => void) | null
 
   /**
-   * Wraps the Bun server
-   * @param server the Bun server
+   * Wraps the runtime WebSocket server
+   * @param server runtime WebSocket server
    * @param children shared with the bootstrap
    * @param topics shared with every channel
    * @param options optional hooks such as TLS reload
    */
   public constructor(
-    server: Server<WebSocketState>,
+    server: RuntimeWebSocketServer<WebSocketState>,
     children: ReadonlySet<WebSocketChannel>,
     topics: WebSocketTopics,
     options: WebSocketReloadOptions = {},
   ) {
     super(
-      { hostname: server.hostname ?? '', port: server.port ?? 0 },
+      { hostname: server.hostname, port: server.port },
       children,
       (): void => {
-        void server.stop(false)
+        server.stop(false)
       },
     )
 
     this.server = server
     this.sockets = children
     this.topics = topics
-    this.retired = new Set<Server<WebSocketState>>()
+    this.retired = new Set<RuntimeWebSocketServer<WebSocketState>>()
     this.restart = options.restart ?? null
     this.currentTls = options.tls ?? null
     this.reusePort = options.reusePort ?? false
@@ -223,27 +248,40 @@ export class WebSocketServer extends ServerChannel {
    * Whether TLS reload is configured on this WebSocket server
    */
   protected override canReloadTls(): boolean {
-    return this.restart !== null
+    return this.server.reloadTls !== undefined || this.restart !== null
   }
 
   /**
    * Swaps TLS certificates for new connections while open sockets stay alive
    * @param tls replacement certificates and TLS settings
    */
-  protected override performReloadTls(tls: TLSOptions): void {
+  protected override async performReloadTls(
+    tls: RuntimeTlsOptions,
+  ): Promise<void> {
+    if (this.server.reloadTls !== undefined) {
+      try {
+        this.server.reloadTls(tls)
+        this.currentTls = tls
+      } catch (cause) {
+        throw new Error('TLS reload failed', { cause })
+      }
+
+      return
+    }
+
     const restart = this.restart
     if (restart === null) throw new Error('TLS is not enabled')
 
     if (this.reusePort) {
-      let next: Server<WebSocketState>
+      let next: RuntimeWebSocketServer<WebSocketState>
       try {
-        next = restart(tls)
+        next = await restart(tls)
       } catch (cause) {
         throw new Error('TLS reload failed', { cause })
       }
 
       if (!this.isOpen) {
-        void next.stop(false)
+        next.stop(false)
         throw new Error('Server is closed')
       }
 
@@ -260,9 +298,9 @@ export class WebSocketServer extends ServerChannel {
     this.retire(previous)
 
     try {
-      const next = restart(tls)
+      const next = await restart(tls)
       if (!this.isOpen) {
-        void next.stop(false)
+        next.stop(false)
         throw new Error('Server is closed')
       }
 
@@ -276,7 +314,7 @@ export class WebSocketServer extends ServerChannel {
 
       if (this.isOpen && previousTls !== null) {
         try {
-          const rollback = restart(previousTls)
+          const rollback = await restart(previousTls)
           this.server = rollback
           this.topics.addServer(rollback)
         } catch (rollbackCause) {
@@ -331,9 +369,9 @@ export class WebSocketServer extends ServerChannel {
    */
   protected override stopAccepting(): void {
     this.onStop?.()
-    void this.server.stop(false)
+    WebSocketServer.stopQuietly(this.server)
     for (const stale of this.retired) {
-      void stale.stop(false)
+      WebSocketServer.stopQuietly(stale)
     }
   }
 
@@ -341,19 +379,64 @@ export class WebSocketServer extends ServerChannel {
    * Stops accepting on an earlier server and forgets it once its sockets drain
    * @param previous server replaced by a reload
    */
-  private retire(previous: Server<WebSocketState>): void {
+  private retire(previous: RuntimeWebSocketServer<WebSocketState>): void {
     this.retired.add(previous)
     const cleanup = (): void => {
       this.retired.delete(previous)
       this.topics.removeServer(previous)
     }
 
-    void previous.stop(false).then(cleanup, cleanup)
+    const stopping = WebSocketServer.stopServer(previous)
+    if (stopping !== null) {
+      void stopping.then(cleanup, cleanup)
+      return
+    }
+
+    const waitForOwned = (): void => {
+      const owned: Promise<void>[] = []
+      for (const channel of this.sockets) {
+        if (channel.belongsTo(previous)) owned.push(channel.closed)
+      }
+
+      if (owned.length === 0) {
+        cleanup()
+        return
+      }
+
+      void Promise.all(owned).then(waitForOwned, cleanup)
+    }
+
+    waitForOwned()
+  }
+
+  /**
+   * Stops a server and swallows any rejected stop promise
+   * @param target server to stop
+   */
+  private static stopQuietly(
+    target: RuntimeWebSocketServer<WebSocketState>,
+  ): void {
+    const stopping = WebSocketServer.stopServer(target)
+    if (stopping !== null) {
+      void stopping.catch((): undefined => undefined)
+    }
+  }
+
+  /**
+   * Stops a server and returns its stop promise if one was returned, or null
+   * @param target server to stop
+   */
+  private static stopServer(
+    target: RuntimeWebSocketServer<WebSocketState>,
+  ): Promise<unknown> | null {
+    const server: StoppableServer = target
+    const result = server.stop(false)
+    return result instanceof Promise ? result : null
   }
 }
 
 /**
- * Builder for WebSocket servers on Bun.serve, framing runs natively and each socket gets a channel
+ * Builder for WebSocket servers where each accepted socket gets a channel
  * @class
  */
 export class WebSocketBootstrap {
@@ -363,12 +446,12 @@ export class WebSocketBootstrap {
   public static readonly defaultMaxPayloadLength = 1024 * 1024
 
   /**
-   * Bytes Bun queues per socket by default
+   * Bytes queued per socket by default
    */
   public static readonly defaultBackpressureLimit = 16 * 1024 * 1024
 
   /**
-   * Bytes Bun may hold for a socket by default before its topics are parked
+   * Bytes held for a socket by default before its topics are parked
    */
   public static readonly defaultParkLimit = 1024 * 1024
 
@@ -427,11 +510,9 @@ export class WebSocketBootstrap {
    * Starts listening
    * @param address host and port
    */
-  public bind(address: WebSocketBindOptions): Promise<WebSocketServer> {
+  public async bind(address: WebSocketBindOptions): Promise<WebSocketServer> {
     const initializer = this.initializer
-    if (initializer === null) {
-      return Promise.reject(new Error('Handler is not set'))
-    }
+    if (initializer === null) throw new Error('Handler is not set')
 
     const settings = this.serverSettings
     const childSettings = this.childSettings
@@ -470,9 +551,9 @@ export class WebSocketBootstrap {
       WebSocketOutbound.settle,
       ceiling,
     )
-    let server: Server<WebSocketState>
+    let server: RuntimeWebSocketServer<WebSocketState>
     try {
-      server = this.serve(
+      server = await this.serve(
         address,
         initializer,
         children,
@@ -482,59 +563,57 @@ export class WebSocketBootstrap {
         settings.tls,
       )
     } catch (cause) {
-      return Promise.reject(new Error('Bind failed', { cause }))
+      throw new Error('Bind failed', { cause })
     }
 
     const onStop = (): void => {
       gate.stop()
     }
     if (settings.tls === undefined) {
-      return Promise.resolve(
-        new WebSocketServer(server, children, topics, {
-          /**
-           * Stops pending upgrades as the server shuts down
-           */
-          onStop,
-        }),
-      )
+      return new WebSocketServer(server, children, topics, {
+        /**
+         * Stops pending upgrades as the server shuts down
+         */
+        onStop,
+      })
     }
 
     const bound: WebSocketBindOptions = {
       /**
        * Resolved interface
        */
-      hostname: server.hostname ?? address.hostname ?? '0.0.0.0',
+      hostname: server.hostname,
       /**
        * Resolved port
        */
-      port: server.port ?? address.port,
+      port: server.port,
     }
-    return Promise.resolve(
-      new WebSocketServer(server, children, topics, {
-        /**
-         * Starts a replacement server on the bound address
-         * @param tls replacement certificates
-         */
-        restart: (tls: TLSOptions): Server<WebSocketState> =>
-          this.serve(bound, initializer, children, topics, gate, settings, tls),
-        /**
-         * Active TLS settings for rollback
-         */
-        tls: settings.tls,
-        /**
-         * Whether simultaneous binds are allowed
-         */
-        reusePort: settings.reusePort ?? false,
-        /**
-         * Stops pending upgrades as the server shuts down
-         */
-        onStop,
-      }),
-    )
+    return new WebSocketServer(server, children, topics, {
+      /**
+       * Starts a replacement server on the bound address
+       * @param tls replacement certificates
+       */
+      restart: (
+        tls: RuntimeTlsOptions,
+      ): Promise<RuntimeWebSocketServer<WebSocketState>> =>
+        this.serve(bound, initializer, children, topics, gate, settings, tls),
+      /**
+       * Active TLS settings for rollback
+       */
+      tls: settings.tls,
+      /**
+       * Whether simultaneous binds are allowed
+       */
+      reusePort: settings.reusePort ?? false,
+      /**
+       * Stops pending upgrades as the server shuts down
+       */
+      onStop,
+    })
   }
 
   /**
-   * Calls Bun.serve with the upgrade and socket callbacks wired to channels
+   * Starts a runtime WebSocket server with upgrade and socket callbacks wired to channels
    * @param address host and port
    * @param initializer builds each pipeline
    * @param children open channels
@@ -543,20 +622,20 @@ export class WebSocketBootstrap {
    * @param settings captured server settings
    * @param tls certificates for wss, or undefined
    */
-  private serve(
+  private async serve(
     address: WebSocketBindOptions,
     initializer: ChannelSetup<WebSocketChannel>,
     children: Set<WebSocketChannel>,
     topics: WebSocketTopics,
     gate: UpgradeGate,
     settings: WebSocketBootstrapOptions,
-    tls: TLSOptions | undefined,
-  ): Server<WebSocketState> {
+    tls: RuntimeTlsOptions | undefined,
+  ): Promise<RuntimeWebSocketServer<WebSocketState>> {
     const controlFrames = settings.controlFrames ?? false
     const pooled = settings.pooled ?? true
-    let owner: Server<WebSocketState> | null = null
+    let owner: RuntimeWebSocketServer<WebSocketState> | null = null
 
-    owner = Bun.serve<WebSocketState>({
+    owner = await Runtime.current.serveWebSocket<WebSocketState>({
       /**
        * Interface to bind
        */
@@ -573,13 +652,18 @@ export class WebSocketBootstrap {
       /**
        * Upgrades requests for the path and turns away the rest
        * @param request the HTTP request
-       * @param server the Bun server
+       * @param server runtime WebSocket server
        */
       fetch: (
         request: Request,
-        server: Server<WebSocketState>,
-      ): Response | undefined | Promise<Response | undefined> =>
-        gate.handle(request, server),
+        server: RuntimeWebSocketServer<WebSocketState>,
+      ): Response | undefined | Promise<Response | undefined> => {
+        owner ??= server
+        return gate.handle(request, server)
+      },
+      /**
+       * WebSocket protocol settings and lifecycle callbacks
+       */
       websocket: {
         /**
          * Biggest message a client may send
@@ -611,7 +695,7 @@ export class WebSocketBootstrap {
          * Builds the channel and its pipeline
          * @param socket the new socket
          */
-        open: (socket: ServerWebSocket<WebSocketState>): void => {
+        open: (socket: RuntimeWebSocket<WebSocketState>): void => {
           this.open(socket, initializer, children, topics, pooled, owner)
         },
         /**
@@ -620,8 +704,8 @@ export class WebSocketBootstrap {
          * @param message text or binary
          */
         message: (
-          socket: ServerWebSocket<WebSocketState>,
-          message: string | Buffer<ArrayBuffer>,
+          socket: RuntimeWebSocket<WebSocketState>,
+          message: string | Uint8Array,
         ): void => {
           const channel = socket.data.channel
           if (channel === null) return
@@ -634,7 +718,10 @@ export class WebSocketBootstrap {
          * @param socket the socket
          * @param data the ping payload
          */
-        ping: (socket: ServerWebSocket<WebSocketState>, data: Buffer): void => {
+        ping: (
+          socket: RuntimeWebSocket<WebSocketState>,
+          data: Uint8Array,
+        ): void => {
           if (!controlFrames) return
           socket.data.channel?.receive(
             new PingWebSocketFrame(ByteBuf.wrap(data)),
@@ -646,7 +733,10 @@ export class WebSocketBootstrap {
          * @param socket the socket
          * @param data the pong payload
          */
-        pong: (socket: ServerWebSocket<WebSocketState>, data: Buffer): void => {
+        pong: (
+          socket: RuntimeWebSocket<WebSocketState>,
+          data: Uint8Array,
+        ): void => {
           if (!controlFrames) return
           socket.data.channel?.receive(
             new PongWebSocketFrame(ByteBuf.wrap(data)),
@@ -657,14 +747,14 @@ export class WebSocketBootstrap {
          * Room to send again
          * @param socket the socket
          */
-        drain: (socket: ServerWebSocket<WebSocketState>): void => {
+        drain: (socket: RuntimeWebSocket<WebSocketState>): void => {
           socket.data.channel?.drained()
         },
         /**
          * Winds the channel down
          * @param socket the socket
          */
-        close: (socket: ServerWebSocket<WebSocketState>): void => {
+        close: (socket: RuntimeWebSocket<WebSocketState>): void => {
           gate.release(socket.data.address)
           socket.data.channel?.ended()
         },
@@ -683,12 +773,12 @@ export class WebSocketBootstrap {
    * @param owner server generation owning this socket, or null
    */
   private open(
-    socket: ServerWebSocket<WebSocketState>,
+    socket: RuntimeWebSocket<WebSocketState>,
     initializer: ChannelSetup<WebSocketChannel>,
     children: Set<WebSocketChannel>,
     topics: WebSocketTopics,
     pooled: boolean,
-    owner: Server<WebSocketState> | null,
+    owner: RuntimeWebSocketServer<WebSocketState> | null,
   ): void {
     const channel = new WebSocketChannel(
       socket,

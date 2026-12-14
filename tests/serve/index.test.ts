@@ -1,4 +1,3 @@
-import type { Server } from 'bun'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { connect as dial } from 'node:net'
 import { connect as dialTls } from 'node:tls'
@@ -26,6 +25,7 @@ import {
   type WebSocketBootstrapOptions,
   type WebSocketState,
 } from '../../src/serve/index.ts'
+import type { RuntimeWebSocketServer } from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
@@ -905,7 +905,7 @@ describe('WebSocketBootstrap', (): void => {
        * Reports one active subscriber
        */
       subscriberCount: (): number => 1,
-    } as unknown as Server<WebSocketState>
+    } as unknown as RuntimeWebSocketServer<WebSocketState>
     const second = {
       /**
        * Bound host
@@ -930,7 +930,7 @@ describe('WebSocketBootstrap', (): void => {
        * Reports two active subscribers
        */
       subscriberCount: (): number => 2,
-    } as unknown as Server<WebSocketState>
+    } as unknown as RuntimeWebSocketServer<WebSocketState>
 
     try {
       const topics = new WebSocketTopics(1024, (): void => undefined)
@@ -942,7 +942,7 @@ describe('WebSocketBootstrap', (): void => {
           /**
            * Returns the replacement server on reload
            */
-          restart: (): Server<WebSocketState> => second,
+          restart: (): RuntimeWebSocketServer<WebSocketState> => second,
           /**
            * Allows overlap during reload
            */

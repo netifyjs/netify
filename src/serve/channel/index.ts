@@ -1,15 +1,14 @@
-import type { ServerWebSocket } from 'bun'
-
 import { ByteBuf, ByteBufPool } from '../../buffer/index.ts'
 import { Channel, type ChannelOptions } from '../../channel/index.ts'
 import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.ts'
 import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
+import type { RuntimeWebSocket } from '../../runtime/types/index.ts'
 import { WebSocketOutbound } from '../outbound/index.ts'
 import type { TopicPublisher, WebSocketTopics } from '../topics/index.ts'
 import { WebSocketTransport, type WebSocketState } from '../transport/index.ts'
 
 /**
- * A connection on a native Bun WebSocket server, with topics for cheap fan-out
+ * A connection on a WebSocket server, with topics for cheap fan-out
  * @class
  */
 export class WebSocketChannel extends Channel {
@@ -19,12 +18,12 @@ export class WebSocketChannel extends Channel {
   private static readonly discard: ByteBufPool = new ByteBufPool(0)
 
   /**
-   * The native socket
+   * Underlying runtime WebSocket
    */
-  private readonly socket: ServerWebSocket<WebSocketState>
+  private readonly socket: RuntimeWebSocket<WebSocketState>
 
   /**
-   * Where messages wait for Bun
+   * Outbound message queue
    */
   private readonly sender: WebSocketOutbound
 
@@ -55,14 +54,14 @@ export class WebSocketChannel extends Channel {
 
   /**
    * Normally built by WebSocketBootstrap
-   * @param socket the native socket
+   * @param socket underlying runtime WebSocket
    * @param options same knobs as any other channel
    * @param topics shared by every channel on the server
    * @param pooled whether binary frames are reused
    * @param owner server generation owning this socket, or null
    */
   public constructor(
-    socket: ServerWebSocket<WebSocketState>,
+    socket: RuntimeWebSocket<WebSocketState>,
     options: ChannelOptions,
     topics: WebSocketTopics,
     pooled = true,
@@ -98,10 +97,18 @@ export class WebSocketChannel extends Channel {
   }
 
   /**
-   * Bytes Bun is still holding for this socket
+   * Outbound bytes still held by the runtime for this socket
    */
   public get bufferedAmount(): number {
     return this.sender.bufferedAmount
+  }
+
+  /**
+   * Whether this channel belongs to a given server generation
+   * @param server candidate owning server
+   */
+  public belongsTo(server: TopicPublisher): boolean {
+    return this.owner === server
   }
 
   /**

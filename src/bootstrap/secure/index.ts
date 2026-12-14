@@ -1,4 +1,8 @@
-import type { Socket, SocketHandler } from 'bun'
+import type {
+  RuntimeSocket,
+  RuntimeSocketHandler,
+  RuntimeTimeout,
+} from '../../runtime/types/index.ts'
 
 import {
   Dispatcher,
@@ -21,7 +25,7 @@ export class SecureDispatcher extends Dispatcher {
   /**
    * Clocks for sockets still shaking hands
    */
-  private readonly handshaking: Map<Socket<SocketData>, Timer>
+  private readonly handshaking: Map<RuntimeSocket<SocketData>, RuntimeTimeout>
 
   /**
    * One per TLS listener, shared by every socket it accepts
@@ -39,26 +43,26 @@ export class SecureDispatcher extends Dispatcher {
     super(initializer, options, events)
 
     this.handshakeTimeout = handshakeTimeout
-    this.handshaking = new Map<Socket<SocketData>, Timer>()
+    this.handshaking = new Map<RuntimeSocket<SocketData>, RuntimeTimeout>()
   }
 
   /**
    * The usual callbacks plus handshake gating and a clock on the handshake
    */
-  public override handler(): SocketHandler<SocketData> {
+  public override handler(): RuntimeSocketHandler<SocketData> {
     return {
       ...super.handler(),
       /**
        * Prepares the channel and arms the handshake clock
        */
-      open: (socket: Socket<SocketData>): void => {
+      open: (socket: RuntimeSocket<SocketData>): void => {
         const channel = this.prepare(socket)
         if (channel !== null) this.arm(socket)
       },
       /**
        * Forwards decrypted bytes only once the channel is active
        */
-      data: (socket: Socket<SocketData>, bytes: Uint8Array): void => {
+      data: (socket: RuntimeSocket<SocketData>, bytes: Uint8Array): void => {
         if (socket.data?.isActive !== true) return
 
         socket.data.receiveBytes(bytes)
@@ -67,7 +71,7 @@ export class SecureDispatcher extends Dispatcher {
        * Activates the channel after a successful TLS handshake, or drops the socket
        */
       handshake: (
-        socket: Socket<SocketData>,
+        socket: RuntimeSocket<SocketData>,
         success: boolean,
         authorizationError: Error | null,
       ): void => {
@@ -88,7 +92,7 @@ export class SecureDispatcher extends Dispatcher {
       /**
        * Stops the clock and ends the channel
        */
-      close: (socket: Socket<SocketData>, error?: Error): void => {
+      close: (socket: RuntimeSocket<SocketData>, error?: Error): void => {
         this.disarm(socket)
         this.close(socket, error)
       },
@@ -99,7 +103,7 @@ export class SecureDispatcher extends Dispatcher {
    * Starts the handshake clock for a socket
    * @param socket freshly accepted
    */
-  private arm(socket: Socket<SocketData>): void {
+  private arm(socket: RuntimeSocket<SocketData>): void {
     if (this.handshakeTimeout <= 0) return
 
     const timer = setTimeout((): void => {
@@ -115,7 +119,7 @@ export class SecureDispatcher extends Dispatcher {
    * Stops a socket's handshake clock
    * @param socket the socket
    */
-  private disarm(socket: Socket<SocketData>): void {
+  private disarm(socket: RuntimeSocket<SocketData>): void {
     const timer = this.handshaking.get(socket)
     if (timer === undefined) return
 

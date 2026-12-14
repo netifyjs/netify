@@ -1,3 +1,5 @@
+import { Runtime } from '../../../runtime/index.ts'
+
 /**
  * The Sec-WebSocket-Key sent in the handshake
  * @class
@@ -18,7 +20,9 @@ export class WebSocketKey {
    * @param value leave it out for a fresh random key
    */
   public constructor(
-    value: string = crypto.getRandomValues(new Uint8Array(16)).toBase64(),
+    value: string = Runtime.current.bytes.toBase64(
+      crypto.getRandomValues(new Uint8Array(16)),
+    ),
   ) {
     this.value = value
   }
@@ -34,8 +38,6 @@ export class WebSocketKey {
    * Base64 SHA-1 of the key plus the GUID, for Sec-WebSocket-Accept
    */
   public accept(): string {
-    return new Bun.CryptoHasher('sha1')
-      .update(`${this.value}${WebSocketKey.GUID}`)
-      .digest('base64')
+    return Runtime.current.sha1Base64(`${this.value}${WebSocketKey.GUID}`)
   }
 }

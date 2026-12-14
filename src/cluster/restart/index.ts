@@ -1,3 +1,5 @@
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
+
 /**
  * Backoff for bringing crashed workers back
  * @class
@@ -26,7 +28,7 @@ export class RestartPolicy {
   /**
    * Restarts waiting out their backoff, per slot
    */
-  private readonly timers: (Timer | null)[]
+  private readonly timers: (RuntimeTimeout | null)[]
 
   /**
    * Whether a waiting restart keeps the process alive

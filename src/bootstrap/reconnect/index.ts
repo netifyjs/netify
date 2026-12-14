@@ -5,6 +5,7 @@ import {
   type Channel,
 } from '../../channel/index.ts'
 import type { ChannelSetup } from '../../channel/setup/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 
 /**
  * Exponential backoff settings, all optional
@@ -150,7 +151,7 @@ export class ReconnectingClient {
   /**
    * Pending retry so stop can cancel it
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Failures since the last good connect

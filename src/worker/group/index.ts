@@ -1,6 +1,10 @@
+import { fileURLToPath } from 'node:url'
+
 import { Cluster } from '../../cluster/index.ts'
 import { RestartPolicy } from '../../cluster/restart/index.ts'
 import { type Logger, ConsoleLogger } from '../../logger/index.ts'
+import { Runtime } from '../../runtime/index.ts'
+import type { RuntimeThread } from '../../runtime/types/index.ts'
 
 /**
  * Settings for a group of server threads
@@ -27,7 +31,7 @@ export type WorkerGroupOptions = {
   readonly env?: Readonly<Record<string, string>>
 
   /**
-   * Extra arguments, they show up at the end of Bun.argv in each thread
+   * Extra arguments passed into each thread
    */
   readonly argv?: readonly string[]
 
@@ -120,7 +124,7 @@ export class WorkerGroup {
   /**
    * Thread in each slot, or null
    */
-  private readonly threads: (Worker | null)[]
+  private readonly threads: (RuntimeThread | null)[]
 
   /**
    * When the thread in each slot started
@@ -135,7 +139,7 @@ export class WorkerGroup {
   /**
    * Threads with a stop callback
    */
-  private readonly stoppable: Set<Worker>
+  private readonly stoppable: Set<RuntimeThread>
 
   /**
    * True between start and stop
@@ -163,7 +167,7 @@ export class WorkerGroup {
     this.threads = Array.from({ length: this.count }, (): null => null)
     this.births = Array.from({ length: this.count }, (): number => 0)
     this.policy = new RestartPolicy(this.count, false)
-    this.stoppable = new Set<Worker>()
+    this.stoppable = new Set<RuntimeThread>()
     this.running = false
     this.restarts = 0
   }
@@ -188,14 +192,19 @@ export class WorkerGroup {
    * Waits for the shared memory, call it from inside a thread
    */
   public static shared(): Promise<SharedArrayBuffer> {
-    const { promise, resolve } = Promise.withResolvers<SharedArrayBuffer>()
-
-    const listener = (event: MessageEvent<unknown>): void => {
-      if (!WorkerGroup.isShared(event.data)) return
-      removeEventListener('message', listener)
-      resolve(event.data.buffer)
+    const channel = Runtime.current.workerChannel()
+    if (channel === null) {
+      return Promise.reject(new Error('Not running in a worker thread'))
     }
-    addEventListener('message', listener)
+
+    const { promise, resolve } = Promise.withResolvers<SharedArrayBuffer>()
+    let settled = false
+
+    channel.onMessage((data: unknown): void => {
+      if (settled || !WorkerGroup.isShared(data)) return
+      settled = true
+      resolve(data.buffer)
+    })
     return promise
   }
 
@@ -204,9 +213,13 @@ export class WorkerGroup {
    * @param callback cleanup to run
    */
   public static onStop(callback: () => void | Promise<void>): void {
-    const listener = (event: MessageEvent<unknown>): void => {
-      if (event.data !== WorkerGroup.stopMessage) return
-      removeEventListener('message', listener)
+    const channel = Runtime.current.workerChannel()
+    if (channel === null) return
+
+    let stopped = false
+    channel.onMessage((data: unknown): void => {
+      if (stopped || data !== WorkerGroup.stopMessage) return
+      stopped = true
       void Promise.resolve()
         .then(callback)
         .then(
@@ -218,9 +231,8 @@ export class WorkerGroup {
             process.exit(1)
           },
         )
-    }
-    addEventListener('message', listener)
-    postMessage(WorkerGroup.stoppableMessage)
+    })
+    channel.postMessage(WorkerGroup.stoppableMessage)
   }
 
   /**
@@ -248,7 +260,7 @@ export class WorkerGroup {
    */
   public get stats(): WorkerGroupStats {
     const alive = this.threads.filter(
-      (thread: Worker | null): boolean => thread !== null,
+      (thread: RuntimeThread | null): boolean => thread !== null,
     ).length
 
     return { alive, restarts: this.restarts }
@@ -277,11 +289,14 @@ export class WorkerGroup {
     this.policy.cancel()
 
     const threads = this.threads.filter(
-      (thread: Worker | null): thread is Worker => thread !== null,
+      (thread: RuntimeThread | null): thread is RuntimeThread =>
+        thread !== null,
     )
     this.threads.fill(null)
     await Promise.all(
-      threads.map((thread: Worker): Promise<void> => this.retire(thread)),
+      threads.map((thread: RuntimeThread): Promise<void> =>
+        this.retire(thread),
+      ),
     )
   }
 
@@ -289,15 +304,19 @@ export class WorkerGroup {
    * Starts one thread with its id and the shared memory
    * @param index the thread's id
    */
-  private spawn(index: number): Worker {
+  private spawn(index: number): RuntimeThread {
     const inherited: Record<string, string> = {}
-    for (const [key, value] of Object.entries(Bun.env)) {
+    for (const [key, value] of Object.entries(process.env)) {
       if (value !== undefined) inherited[key] = value
     }
 
-    const thread = new Worker(this.options.script, {
+    const thread = Runtime.current.spawnThread({
       /**
-       * Our env plus the thread's id, the group size and its name
+       * Entry file to run
+       */
+      script: WorkerGroup.scriptPath(this.options.script),
+      /**
+       * Parent env plus thread id, group size, name and secret
        */
       env: {
         ...inherited,
@@ -308,20 +327,19 @@ export class WorkerGroup {
         [Cluster.secretVariable]: this.secret,
       },
       /**
-       * Appended to Bun.argv inside the thread
+       * Extra arguments for the thread
        */
       argv: [...(this.options.argv ?? [])],
     })
-    thread.addEventListener('message', (event: MessageEvent<unknown>): void => {
-      if (event.data === WorkerGroup.stoppableMessage) {
+    thread.onMessage((data: unknown): void => {
+      if (data === WorkerGroup.stoppableMessage) {
         this.stoppable.add(thread)
       }
     })
-    thread.addEventListener('error', (event: ErrorEvent): void => {
-      const err: unknown = event.error ?? new Error(event.message)
+    thread.onError((err: unknown): void => {
       this.died(index, thread, err)
     })
-    thread.addEventListener('close', (): void => {
+    thread.onClose((): void => {
       this.died(index, thread, null)
     })
 
@@ -338,16 +356,30 @@ export class WorkerGroup {
   }
 
   /**
+   * Resolves a script path or URL to a filesystem path
+   * @param script entry path or URL
+   */
+  private static scriptPath(script: string | URL): string {
+    if (script instanceof URL) {
+      return script.protocol === 'file:' ? fileURLToPath(script) : script.href
+    }
+
+    if (script.startsWith('file://')) return fileURLToPath(script)
+
+    return script
+  }
+
+  /**
    * Reports a dead thread and refills its slot
    * @param index the thread's id
    * @param thread the one that died
    * @param err what killed it, or null
    */
-  private died(index: number, thread: Worker, err: unknown): void {
+  private died(index: number, thread: RuntimeThread, err: unknown): void {
     this.stoppable.delete(thread)
     if (this.threads[index] !== thread) return
     this.threads[index] = null
-    thread.terminate()
+    void thread.terminate()
 
     if (err === null) this.logger.warn({ worker: index }, 'Worker exited')
     else this.logger.warn({ err, worker: index }, 'Worker failed')
@@ -374,18 +406,18 @@ export class WorkerGroup {
    * Asks a thread to stop
    * @param thread one to stop
    */
-  private async retire(thread: Worker): Promise<void> {
+  private async retire(thread: RuntimeThread): Promise<void> {
     if (!this.stoppable.has(thread)) {
-      thread.terminate()
+      await thread.terminate()
       return
     }
 
     const gone = Promise.withResolvers<undefined>()
-    thread.addEventListener('close', (): void => {
+    thread.onClose((): void => {
       gone.resolve(undefined)
     })
     const timer = setTimeout((): void => {
-      thread.terminate()
+      void thread.terminate()
       gone.resolve(undefined)
     }, this.options.stopTimeout ?? 10000)
 

@@ -1,3 +1,5 @@
+import type { Transferable } from 'node:worker_threads'
+
 import { ByteBuf } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
@@ -6,7 +8,6 @@ import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
 import { DatagramPacket } from '../../datagram/packet/index.ts'
 import { RingQueue } from '../../queue/index.ts'
 import type { WorkerPool } from '../../worker/pool/index.ts'
-import type { Transferable } from 'bun'
 
 /**
  * Settings for handing work to a pool

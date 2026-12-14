@@ -1,3 +1,5 @@
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
+
 /**
  * Something with written bytes that a later flush sends
  */
@@ -20,7 +22,7 @@ type Delayed = {
   /**
    * Timer firing at the end of the delay
    */
-  readonly timer: Timer
+  readonly timer: RuntimeTimeout
 }
 
 /**

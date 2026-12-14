@@ -4,6 +4,7 @@ import { ByteBuf } from '../../buffer/index.ts'
 import { AttributeKey } from '../../channel/attribute/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 import { DecoderError } from '../error/index.ts'
 
 /**
@@ -230,7 +231,7 @@ export class ProxyProtocolHandler extends InboundHandlerAdapter {
   /**
    * Active header deadline timer, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Bytes held across reads for the header, or null

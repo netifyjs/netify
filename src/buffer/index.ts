@@ -1,57 +1,13 @@
 import { Buffer } from 'node:buffer'
 
+import { RuntimeBytesHelper } from '../runtime/bytes/index.ts'
+import type { RuntimeBytes } from '../runtime/types/index.ts'
 import type { ByteBufPool } from './pool/index.ts'
 
 /**
  * Network order is big, which is the default everywhere here
  */
 export type Endian = 'big' | 'little'
-
-/**
- * Reads UTF-8 out of part of a byte array
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Writes UTF-8 into part of a byte array
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
-
-/**
- * Copies bytes from one byte array into another
- */
-type ByteCopy = (
-  this: Uint8Array,
-  target: Uint8Array,
-  targetStart: number,
-  sourceStart: number,
-  sourceEnd: number,
-) => number
-
-/**
- * Something that lends out its native byte methods
- */
-type BufferMethods = {
-  /**
-   * Decodes a UTF-8 range from any byte array
-   */
-  readonly utf8Slice: Utf8Slice
-
-  /**
-   * Encodes UTF-8 directly into any byte array
-   */
-  readonly utf8Write: Utf8Write
-
-  /**
-   * Copies a byte range into another array
-   */
-  readonly copy: ByteCopy
-}
 
 /**
  * Growable byte buffer with separate read and write positions, modelled on Netty's
@@ -86,7 +42,8 @@ export class ByteBuf {
   /**
    * Released frames throw on use instead of being reused, set by NETIFY_DEBUG_FRAMES
    */
-  public static debugFrames: boolean = Bun.env['NETIFY_DEBUG_FRAMES'] === '1'
+  public static debugFrames: boolean =
+    process.env['NETIFY_DEBUG_FRAMES'] === '1'
 
   /**
    * Largest a buffer can grow by default, 64 MiB, pass more to allocate if you need it
@@ -109,25 +66,9 @@ export class ByteBuf {
   private static trusted = false
 
   /**
-   * Reads UTF-8 out of part of any byte array
+   * Runtime byte helpers cached for buffer operations
    */
-  private static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as unknown as BufferMethods
-  ).utf8Slice
-
-  /**
-   * Writes UTF-8 into part of any byte array
-   */
-  private static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as unknown as BufferMethods
-  ).utf8Write
-
-  /**
-   * Copies byte ranges natively across any Uint8Array
-   */
-  private static readonly copyRange: ByteCopy = (
-    Buffer.prototype as unknown as BufferMethods
-  ).copy
+  private static readonly bytes: RuntimeBytes = RuntimeBytesHelper.shared
 
   /**
    * Underlying bytes, swapped for a bigger array on growth
@@ -418,7 +359,7 @@ export class ByteBuf {
 
     const size = Buffer.byteLength(value, 'utf8')
     const bytes = new Uint8Array(size)
-    ByteBuf.utf8Write.call(bytes, value, 0, size)
+    ByteBuf.bytes.utf8Write(bytes, value, 0, size)
     return ByteBuf.wrap(bytes)
   }
 
@@ -1202,7 +1143,7 @@ export class ByteBuf {
     if (this.storage === ByteBuf.released) throw new Error('Frame was released')
 
     const start = this.base + this.advanceReader(size)
-    return ByteBuf.utf8Slice.call(this.storage, start, start + size)
+    return ByteBuf.bytes.utf8Slice(this.storage, start, start + size)
   }
 
   /**
@@ -1419,7 +1360,7 @@ export class ByteBuf {
         return
       }
 
-      ByteBuf.copyRange.call(source, target, to, from, from + size)
+      ByteBuf.bytes.copyRange(source, target, to, from, from + size)
       return
     }
 
@@ -1452,7 +1393,7 @@ export class ByteBuf {
       return length
     }
 
-    return ByteBuf.utf8Write.call(target, value, offset, length)
+    return ByteBuf.bytes.utf8Write(target, value, offset, length)
   }
 
   /**
@@ -1489,7 +1430,7 @@ export class ByteBuf {
     const size = Buffer.byteLength(value, 'utf8')
     const start = this.advanceWriter(size) + this.base
 
-    return ByteBuf.utf8Write.call(this.storage, value, start, size)
+    return ByteBuf.bytes.utf8Write(this.storage, value, start, size)
   }
 
   /**
@@ -1575,7 +1516,7 @@ export class ByteBuf {
     if (this.storage === ByteBuf.released) throw new Error('Frame was released')
 
     const base = this.base
-    return ByteBuf.utf8Slice.call(
+    return ByteBuf.bytes.utf8Slice(
       this.storage,
       base + this.readerPosition,
       base + this.writerPosition,

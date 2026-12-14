@@ -1,3 +1,5 @@
+import { Runtime } from '../../runtime/index.ts'
+import type { RuntimeWorkerChannel } from '../../runtime/types/index.ts'
 import type { WorkerReply, WorkerRequest } from '../pool/index.ts'
 
 /**
@@ -27,19 +29,23 @@ export class WorkerService<I, O> {
    * Starts answering jobs sent to this thread
    */
   public listen(): void {
-    addEventListener(
-      'message',
-      (event: MessageEvent<WorkerRequest<I>>): void => {
-        void this.answer(event.data)
-      },
-    )
+    const channel = Runtime.current.workerChannel()
+    if (channel === null) return
+
+    channel.onMessage((data: unknown): void => {
+      void this.answer(channel, data as WorkerRequest<I>)
+    })
   }
 
   /**
    * Runs one job and posts the result or the error back
+   * @param channel parent message channel
    * @param request the job
    */
-  private async answer(request: WorkerRequest<I>): Promise<void> {
+  private async answer(
+    channel: RuntimeWorkerChannel,
+    request: WorkerRequest<I>,
+  ): Promise<void> {
     let reply: WorkerReply<O>
     try {
       reply = { id: request.id, output: await this.task(request.input) }
@@ -51,13 +57,13 @@ export class WorkerService<I, O> {
     }
 
     try {
-      postMessage(reply)
+      channel.postMessage(reply)
     } catch {
       const refusal: WorkerReply<O> = {
         id: request.id,
         error: 'Output is invalid',
       }
-      postMessage(refusal)
+      channel.postMessage(refusal)
     }
   }
 }

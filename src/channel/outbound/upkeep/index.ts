@@ -1,3 +1,5 @@
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
+
 /**
  * Something that tidies itself on a slow shared timer
  */
@@ -31,7 +33,7 @@ export class Upkeep {
   /**
    * The next visit, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Visits everyone once and books the next round

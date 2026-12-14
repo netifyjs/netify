@@ -1,7 +1,6 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { MessageToMessageDecoder } from '../../message/decoder/index.ts'
-import type { Encoding } from 'bun'
 
 /**
  * Turns each inbound buffer into a string
@@ -17,7 +16,9 @@ export class StringDecoder extends MessageToMessageDecoder<ByteBuf, string> {
    * Sets up a decoder for the given text encoding
    * @param encoding any label TextDecoder knows, UTF-8 by default
    */
-  public constructor(encoding: Encoding = 'utf-8') {
+  public constructor(
+    encoding: ConstructorParameters<typeof TextDecoder>[0] = 'utf-8',
+  ) {
     super()
 
     const label = encoding.toLowerCase()

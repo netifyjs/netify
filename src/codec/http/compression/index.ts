@@ -2,6 +2,7 @@ import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
 import { RingQueue } from '../../../queue/index.ts'
+import { Runtime } from '../../../runtime/index.ts'
 import type { CompressionAlgorithm } from '../../compression/index.ts'
 import { DecoderError, EncoderError } from '../../error/index.ts'
 import { HttpHeaders } from '../headers/index.ts'
@@ -94,24 +95,9 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   private readonly minBytes: number
 
   /**
-   * Pre-allocated zstd compression level options, or null
+   * Optional compression effort level
    */
-  private readonly zstdLevelOption: {
-    /**
-     * Compression effort level
-     */
-    readonly level: number
-  } | null
-
-  /**
-   * Pre-allocated gzip compression level options, or null
-   */
-  private readonly gzipLevelOption: {
-    /**
-     * Compression effort level
-     */
-    readonly level: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
-  } | null
+  private readonly level: number | undefined
 
   /**
    * Optional predicate controlling compression per exchange, or null
@@ -173,25 +159,7 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
 
     this.algorithms = unique
     this.minBytes = options.minBytes ?? HttpCompressionHandler.defaultMinBytes
-    const level = options.level ?? null
-    this.zstdLevelOption =
-      level === null
-        ? null
-        : {
-            /**
-             * Compression effort level
-             */
-            level,
-          }
-    this.gzipLevelOption =
-      level === null
-        ? null
-        : {
-            /**
-             * Compression effort level
-             */
-            level: level as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
-          }
+    this.level = options.level
     this.filter = options.filter ?? null
     this.maxPending =
       options.maxPending ?? HttpCompressionHandler.defaultMaxPending
@@ -511,12 +479,10 @@ export class HttpCompressionHandler extends DuplexHandlerAdapter {
   ): Uint8Array {
     try {
       if (algorithm === 'zstd') {
-        if (this.zstdLevelOption === null) return Bun.zstdCompressSync(raw)
-        return Bun.zstdCompressSync(raw, this.zstdLevelOption)
+        return Runtime.current.zstdCompressSync(raw, this.level)
       }
 
-      if (this.gzipLevelOption === null) return Bun.gzipSync(raw)
-      return Bun.gzipSync(raw, this.gzipLevelOption)
+      return Runtime.current.gzipCompressSync(raw, this.level)
     } catch (cause) {
       throw new EncoderError('Compression failed', { cause })
     }

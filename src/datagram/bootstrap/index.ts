@@ -1,11 +1,16 @@
+import { isIPv6 } from 'node:net'
+
 import type { ChannelOptions } from '../../channel/index.ts'
-import { ConsoleLogger } from '../../logger/index.ts'
 import type { ChannelSetup } from '../../channel/setup/index.ts'
-import { SocketBuffers, type SocketBufferKind } from '../buffers/index.ts'
+import { ConsoleLogger } from '../../logger/index.ts'
+import { Runtime } from '../../runtime/index.ts'
+import type {
+  RuntimeUdpBufferKind,
+  RuntimeUdpHandler,
+  RuntimeUdpSocket,
+} from '../../runtime/types/index.ts'
 import { DatagramChannel } from '../channel/index.ts'
 import { DatagramTransport, type UdpHandle } from '../transport/index.ts'
-import type { udp } from 'bun'
-import { isIPv6 } from 'node:net'
 
 /**
  * Local side of a UDP socket, both parts optional
@@ -53,7 +58,7 @@ export type DatagramConnectOptions = {
 } & DatagramBindOptions
 
 /**
- * Lets Bun's callbacks find the channel built after the socket opens
+ * Lets socket callbacks find the channel built after the socket opens
  */
 type Binding = {
   /**
@@ -123,9 +128,9 @@ export class DatagramBootstrap {
     const initializer = this.require()
     const binding: Binding = { channel: null }
 
-    let socket: udp.Socket<'uint8array'>
+    let socket: RuntimeUdpSocket
     try {
-      socket = await Bun.udpSocket<'uint8array'>({
+      socket = await Runtime.current.udpSocket({
         /**
          * Falls back to every interface
          */
@@ -135,11 +140,7 @@ export class DatagramBootstrap {
          */
         port: options.port ?? 0,
         /**
-         * Ask Bun for Uint8Arrays so ByteBuf can wrap them
-         */
-        binaryType: 'uint8array',
-        /**
-         * Bun callbacks that forward to the channel
+         * Runtime callbacks that forward to the channel
          */
         socket: DatagramBootstrap.handler(binding),
       })
@@ -167,9 +168,9 @@ export class DatagramBootstrap {
     const initializer = this.require()
     const binding: Binding = { channel: null }
 
-    let socket: udp.ConnectedSocket<'uint8array'>
+    let socket: RuntimeUdpSocket
     try {
-      socket = await Bun.udpSocket<'uint8array'>({
+      socket = await Runtime.current.udpSocket({
         /**
          * Falls back to every interface of the peer's family
          */
@@ -179,11 +180,7 @@ export class DatagramBootstrap {
          */
         port: options.port ?? 0,
         /**
-         * Ask Bun for Uint8Arrays so ByteBuf can wrap them
-         */
-        binaryType: 'uint8array',
-        /**
-         * Bun callbacks that forward to the channel
+         * Runtime callbacks that forward to the channel
          */
         socket: DatagramBootstrap.handler(binding),
         /**
@@ -207,37 +204,35 @@ export class DatagramBootstrap {
 
   /**
    * Sizes the socket's kernel buffers as the options ask
-   * @param socket what Bun just opened
+   * @param socket newly opened runtime UDP socket
    * @param options local address and buffer sizes
    */
-  private tune(socket: object, options: DatagramBindOptions): void {
+  private tune(socket: RuntimeUdpSocket, options: DatagramBindOptions): void {
     this.resize(socket, 'receive', options.receiveBufferSize)
     this.resize(socket, 'send', options.sendBufferSize)
   }
 
   /**
    * Sizes one kernel buffer and warns if the system gave less
-   * @param socket what Bun just opened
+   * @param socket newly opened runtime UDP socket
    * @param kind which buffer
    * @param size bytes to ask for, or undefined
    */
   private resize(
-    socket: object,
-    kind: SocketBufferKind,
+    socket: RuntimeUdpSocket,
+    kind: RuntimeUdpBufferKind,
     size: number | undefined,
   ): void {
     if (size === undefined) return
 
     const logger = this.settings.logger ?? new ConsoleLogger()
     try {
-      if (!('fd' in socket) || typeof socket.fd !== 'number') {
-        throw new Error('Socket has no descriptor')
-      }
+      const result = socket.resizeBuffer(kind, size)
+      if (result === null) throw new Error('Socket has no descriptor')
 
-      const granted = SocketBuffers.of(socket.fd).resize(kind, size)
-      if (granted >= size) return
+      if (result.applied >= size) return
       logger.warn(
-        { kind, asked: size, granted },
+        { kind, asked: size, granted: result.applied },
         'Socket buffer is smaller than asked',
       )
     } catch (err) {
@@ -258,16 +253,16 @@ export class DatagramBootstrap {
   }
 
   /**
-   * Bun wants callbacks before the channel exists, so they go through binding
+   * Forwards runtime socket callbacks through binding to the channel
    * @param binding filled in with the channel once it's built
    */
-  private static handler(binding: Binding): udp.SocketHandler<'uint8array'> {
+  private static handler(binding: Binding): RuntimeUdpHandler {
     return {
       /**
        * Hands the bytes and their sender to the channel
        */
       data: (
-        socket: udp.Socket<'uint8array'>,
+        _socket: RuntimeUdpSocket,
         bytes: Uint8Array,
         port: number,
         address: string,
@@ -275,7 +270,7 @@ export class DatagramBootstrap {
         binding.channel?.receiveDatagram(bytes, address, port)
       },
       /**
-       * Socket has room again, so held-back writes can go
+       * Socket has room again for held-back writes
        */
       drain: (): void => {
         binding.channel?.drained()
@@ -283,13 +278,10 @@ export class DatagramBootstrap {
       /**
        * Socket errors go to exceptionCaught, apart from refused ports
        */
-      error: (...args: readonly unknown[]): void => {
-        const error = args.find(
-          (value: unknown): value is Error => value instanceof Error,
-        )
+      error: (_socket: RuntimeUdpSocket, error: Error): void => {
         const channel = binding.channel
         if (channel === null || DatagramTransport.isRefused(error)) return
-        channel.failed(error ?? new Error('Socket failed'))
+        channel.failed(error)
       },
     }
   }
@@ -305,7 +297,7 @@ export class DatagramBootstrap {
 
   /**
    * Builds the channel and runs setup, closing it again if setup throws
-   * @param socket tagged socket Bun just opened
+   * @param socket tagged runtime UDP socket
    * @param binding gets pointed at the new channel
    * @param setup adds the handlers
    * @param pooled whether received packets are reused

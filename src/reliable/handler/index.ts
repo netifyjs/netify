@@ -6,6 +6,7 @@ import {
   DatagramPacket,
   type PacketAddress,
 } from '../../datagram/packet/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 import { type KeyPair, PacketCipher } from '../cipher/index.ts'
 import { CookieJar } from '../cookie/index.ts'
 import {
@@ -528,12 +529,12 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   /**
    * Tick timer, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Delayed ack timer, or null
    */
-  private ackTimer: Timer | null
+  private ackTimer: RuntimeTimeout | null
 
   /**
    * Whether a flush is already on its way

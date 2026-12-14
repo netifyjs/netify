@@ -8,28 +8,6 @@ import { HttpDecoderError } from '../error/index.ts'
 import { HttpObjectDecoder } from '../object/index.ts'
 
 /**
- * Native UTF-8 slice method on Bun's Buffer prototype
- */
-const utf8Slice = (
-  Buffer.prototype as unknown as {
-    readonly utf8Slice: (this: Uint8Array, start: number, end: number) => string
-  }
-).utf8Slice
-
-/**
- * Native Latin-1 slice method on Bun's Buffer prototype
- */
-const latin1Slice = (
-  Buffer.prototype as unknown as {
-    readonly latin1Slice: (
-      this: Uint8Array,
-      start: number,
-      end: number,
-    ) => string
-  }
-).latin1Slice
-
-/**
  * Server side decoder that reads HTTP/1.x requests
  * @class
  */
@@ -91,8 +69,8 @@ export class HttpRequestDecoder extends HttpObjectDecoder {
 
       uri =
         (high & 0x80) === 0
-          ? latin1Slice.call(bytes, uriStart, second)
-          : utf8Slice.call(bytes, uriStart, second)
+          ? HttpObjectDecoder.bytes.latin1Slice(bytes, uriStart, second)
+          : HttpObjectDecoder.bytes.utf8Slice(bytes, uriStart, second)
     }
 
     return new HttpRequest(method, uri, version)
@@ -190,7 +168,7 @@ export class HttpRequestDecoder extends HttpObjectDecoder {
       if (byte >= 128 || table[byte] !== 1) return null
     }
 
-    return HttpMethod.of(latin1Slice.call(bytes, start, end))
+    return HttpMethod.of(HttpObjectDecoder.bytes.latin1Slice(bytes, start, end))
   }
 
   /**
@@ -221,7 +199,9 @@ export class HttpRequestDecoder extends HttpObjectDecoder {
       return null
     }
 
-    return HttpVersion.parse(latin1Slice.call(bytes, start, start + 8))
+    return HttpVersion.parse(
+      HttpObjectDecoder.bytes.latin1Slice(bytes, start, start + 8),
+    )
   }
 
   /**

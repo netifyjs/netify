@@ -1,3 +1,6 @@
+import { Runtime } from '../../runtime/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
+
 /**
  * Snapshot of the event loop monitor state
  */
@@ -157,7 +160,7 @@ export class EventLoopMonitor {
   /**
    * Active sample timer, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Monotonic timestamp in nanoseconds of the pending timer schedule
@@ -382,7 +385,7 @@ export class EventLoopMonitor {
    * Schedules the next unreffed sample timer
    */
   private schedule(): void {
-    this.scheduledAtNs = Bun.nanoseconds()
+    this.scheduledAtNs = Runtime.current.nanoseconds()
     const timer = setTimeout(this.onTick, this.interval)
     timer.unref()
     this.timer = timer
@@ -395,7 +398,8 @@ export class EventLoopMonitor {
     this.timer = null
     if (!this.running) return
 
-    const elapsedMs = (Bun.nanoseconds() - this.scheduledAtNs) / 1_000_000
+    const elapsedMs =
+      (Runtime.current.nanoseconds() - this.scheduledAtNs) / 1_000_000
     const lag = Math.max(0, elapsedMs - this.interval)
 
     this.recordSample(lag)

@@ -1,3 +1,6 @@
+import { timingSafeEqual } from 'node:crypto'
+
+import { Runtime } from '../../runtime/index.ts'
 import { LinkCipher } from '../cipher/index.ts'
 
 /**
@@ -231,7 +234,7 @@ export class LinkHandshake {
     const answered = frame.slice(2, 2 + LinkHandshake.nonceSize)
     const proof = frame.subarray(2 + LinkHandshake.nonceSize)
     const expected = this.sign('listener', version, dialled, answered)
-    if (!crypto.timingSafeEqual(proof, expected)) return null
+    if (!timingSafeEqual(proof, expected)) return null
 
     return { answered, version }
   }
@@ -268,7 +271,7 @@ export class LinkHandshake {
       hello.dialled,
       answered,
     )
-    return crypto.timingSafeEqual(frame.subarray(1), expected)
+    return timingSafeEqual(frame.subarray(1), expected)
   }
 
   /**
@@ -300,10 +303,10 @@ export class LinkHandshake {
     dialled: Uint8Array,
     answered: Uint8Array,
   ): Uint8Array {
-    return new Bun.CryptoHasher('sha256', this.secret)
-      .update(`netify:link:${side}:${String(version)}`)
-      .update(dialled)
-      .update(answered)
-      .digest()
+    return Runtime.current.hmacSha256(this.secret, [
+      `netify:link:${side}:${String(version)}`,
+      dialled,
+      answered,
+    ])
   }
 }

@@ -13,6 +13,7 @@ import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts
 import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
 import { TextWebSocketFrame } from '../../../codec/websocket/frame/text/index.ts'
 import { RingQueue } from '../../../queue/index.ts'
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { TokenBucket } from '../bucket/index.ts'
 
 /**
@@ -118,7 +119,7 @@ export class ShapedOutbound implements Outbound {
   /**
    * Timer for the oldest held write, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Settles once nothing is held, or null

@@ -2,6 +2,7 @@ import type { Bootstrap, ConnectOptions } from '../bootstrap/client/index.ts'
 import type { DrainOptions } from '../bootstrap/listener/index.ts'
 import type { Channel } from '../channel/index.ts'
 import { RingQueue } from '../queue/index.ts'
+import type { RuntimeTimeout } from '../runtime/types/index.ts'
 
 /**
  * Settings for an outbound channel pool
@@ -276,7 +277,7 @@ export class ChannelPool {
   /**
    * Shared timer for waiter acquire timeouts, or null
    */
-  private waiterTimer: Timer | null
+  private waiterTimer: RuntimeTimeout | null
 
   /**
    * Monotonic timestamp the waiter timer is set for
@@ -286,7 +287,7 @@ export class ChannelPool {
   /**
    * Shared timer for idle connection eviction, or null
    */
-  private idleTimer: Timer | null
+  private idleTimer: RuntimeTimeout | null
 
   /**
    * In-flight connection dials
@@ -643,7 +644,7 @@ export class ChannelPool {
 
     const controller = new AbortController()
     let timedOut = false
-    let timer: Timer | null = null
+    let timer: RuntimeTimeout | null = null
     let onCloseAbort: (() => void) | null = null
     let onCallerAbort: (() => void) | null = null
 

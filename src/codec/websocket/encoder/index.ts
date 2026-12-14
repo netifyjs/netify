@@ -49,7 +49,9 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
   /**
    * Pool of random bytes for mask keys
    */
-  private static readonly entropy: Uint8Array = new Uint8Array(4096)
+  private static readonly entropy: Uint8Array<ArrayBuffer> = new Uint8Array(
+    4096,
+  )
 
   /**
    * Offset of the next fresh byte, past the end to start with

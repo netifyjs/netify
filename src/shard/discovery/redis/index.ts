@@ -1,6 +1,8 @@
-import type { RedisClient } from 'bun'
-
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
+import type {
+  RuntimeRedisClient,
+  RuntimeTimeout,
+} from '../../../runtime/types/index.ts'
 import { DiscoveryAdapter } from '../adapter/index.ts'
 import type { Discovery, ShardMember, ShardSelf } from '../../member/index.ts'
 
@@ -11,7 +13,7 @@ export type RedisDiscoveryOptions = {
   /**
    * Connection the commands run on
    */
-  readonly redis: RedisClient
+  readonly redis: RuntimeRedisClient
 
   /**
    * Names the cluster, so several can share one Redis
@@ -124,7 +126,7 @@ return 1`
   /**
    * Connection the commands run on
    */
-  private readonly redis: RedisClient
+  private readonly redis: RuntimeRedisClient
 
   /**
    * Who holds a lease, by expiry
@@ -159,7 +161,7 @@ return 1`
   /**
    * Renews the lease, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Set once the id was lost or given up

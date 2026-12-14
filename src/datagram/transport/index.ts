@@ -1,11 +1,11 @@
 import type { Channel } from '../../channel/index.ts'
 import type { Transport } from '../../channel/transport/index.ts'
+import type { RuntimeUdpSocket } from '../../runtime/types/index.ts'
 import type { DatagramOutbound } from '../outbound/index.ts'
 import type { PacketAddress } from '../packet/index.ts'
-import type { udp } from 'bun'
 
 /**
- * Bun's UDP socket tagged with whether it's tied to one peer
+ * Runtime UDP socket tagged with whether it's tied to one peer
  */
 export type UdpHandle =
   | {
@@ -14,9 +14,9 @@ export type UdpHandle =
        */
       readonly kind: 'bound'
       /**
-       * Bun socket from udpSocket without a connect target
+       * Unconnected runtime UDP socket
        */
-      readonly socket: udp.Socket<'uint8array'>
+      readonly socket: RuntimeUdpSocket
     }
   | {
       /**
@@ -24,13 +24,13 @@ export type UdpHandle =
        */
       readonly kind: 'connected'
       /**
-       * Bun socket from udpSocket with a connect target
+       * Connected runtime UDP socket
        */
-      readonly socket: udp.ConnectedSocket<'uint8array'>
+      readonly socket: RuntimeUdpSocket
     }
 
 /**
- * Lets a Bun UDP socket sit behind a channel
+ * Lets a runtime UDP socket sit behind a channel
  * @class
  */
 export class DatagramTransport implements Transport {
@@ -88,9 +88,9 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Raw Bun socket, for things like multicast and TTL
+   * Underlying runtime UDP socket for multicast and TTL
    */
-  public get socket(): udp.BaseUDPSocket {
+  public get socket(): RuntimeUdpSocket {
     return this.handle.socket
   }
 
@@ -106,7 +106,7 @@ export class DatagramTransport implements Transport {
    */
   public get remoteAddress(): string {
     return this.handle.kind === 'connected'
-      ? this.handle.socket.remoteAddress.address
+      ? (this.handle.socket.remoteAddress?.address ?? '')
       : ''
   }
 
@@ -115,7 +115,7 @@ export class DatagramTransport implements Transport {
    */
   public get remotePort(): number {
     return this.handle.kind === 'connected'
-      ? this.handle.socket.remoteAddress.port
+      ? (this.handle.socket.remoteAddress?.port ?? 0)
       : 0
   }
 
@@ -158,7 +158,7 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Sends one datagram to the connected peer, full length, 0 if Bun refused or -1 once closed
+   * Sends one datagram to the connected peer, full length, 0 on backpressure or -1 once closed
    * @param bytes one whole datagram
    */
   public write(bytes: Uint8Array): number {
@@ -272,7 +272,7 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Bun can't stop a UDP socket reading
+   * UDP sockets cannot pause kernel reads
    */
   public pause(): boolean {
     return false
@@ -291,7 +291,7 @@ export class DatagramTransport implements Transport {
    * @param packets payload, port and host triples
    */
   private static burst(
-    socket: udp.Socket<'uint8array'>,
+    socket: RuntimeUdpSocket,
     packets: (Uint8Array | number | string)[],
   ): number {
     try {
@@ -371,7 +371,7 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Sends packets one by one and says how many are done with, stopping where Bun pushes back
+   * Sends packets one by one and says how many are done with, stopping on backpressure
    * @param packets ring buffer of payloads
    * @param recipients ring buffer of targets lined up with packets
    * @param head first ring index
@@ -406,7 +406,7 @@ export class DatagramTransport implements Transport {
   }
 
   /**
-   * Sends one packet, false if Bun pushed back, a refused port counts as sent
+   * Sends one packet, false on backpressure, a refused port counts as sent
    * @param bytes one whole datagram
    * @param recipient target for bound sockets
    */

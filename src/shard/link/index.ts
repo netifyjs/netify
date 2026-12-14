@@ -12,8 +12,6 @@ import { isIPv4 } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { deserialize, serialize } from 'bun:jsc'
-
 import { Admission } from '../../bootstrap/admission/index.ts'
 import { Bootstrap } from '../../bootstrap/client/index.ts'
 import { ServerBootstrap } from '../../bootstrap/server/index.ts'
@@ -28,6 +26,8 @@ import { Cluster } from '../../cluster/index.ts'
 import { LengthFieldBasedFrameDecoder } from '../../codec/length/index.ts'
 import { LengthFieldPrepender } from '../../codec/prepender/index.ts'
 import { ConsoleLogger, type Logger } from '../../logger/index.ts'
+import { Runtime } from '../../runtime/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 import type { ShardMessage } from '../envelope/index.ts'
 import { LinkCipher } from '../cipher/index.ts'
 import {
@@ -37,15 +37,6 @@ import {
 } from '../handshake/index.ts'
 import type { Discovery, ShardMember, ShardPeer } from '../member/index.ts'
 import { ShardStoppedError } from './error/index.ts'
-
-/**
- * Native UTF-8 slice method on Bun's Buffer prototype
- */
-const utf8Slice = (
-  Buffer.prototype as unknown as {
-    readonly utf8Slice: (this: Uint8Array, start: number, end: number) => string
-  }
-).utf8Slice
 
 /**
  * Cached UTF-8 topic bytes and decoded name
@@ -340,7 +331,7 @@ type Departure = {
   /**
    * Drops them if nobody claims in time
    */
-  readonly timer: Timer
+  readonly timer: RuntimeTimeout
 }
 
 /**
@@ -420,7 +411,7 @@ type Peer = {
   /**
    * Gives up on a slow dial, or null
    */
-  timer: Timer | null
+  timer: RuntimeTimeout | null
 }
 
 /**
@@ -435,7 +426,7 @@ type Stranger = {
   /**
    * Gives up on them
    */
-  readonly timer: Timer
+  readonly timer: RuntimeTimeout
 }
 
 /**
@@ -645,7 +636,7 @@ class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
   /**
    * Handshake deadline, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Whether the gate counts this connection
@@ -1102,7 +1093,7 @@ export class ShardLink {
   /**
    * Runs discovery checks, or null
    */
-  private poller: Timer | null
+  private poller: RuntimeTimeout | null
 
   /**
    * Whether a discovery check is running
@@ -1252,7 +1243,7 @@ export class ShardLink {
   /**
    * Fails requests that waited too long, or null
    */
-  private sweeper: Timer | null
+  private sweeper: RuntimeTimeout | null
 
   /**
    * Bound flush for the microtask
@@ -1962,7 +1953,7 @@ export class ShardLink {
     if (bytes === null) return null
 
     if (!this.closed) this.send(from, ShardLink.settledTopic, token)
-    return deserialize(bytes) as T
+    return Runtime.current.deserialize(bytes) as T
   }
 
   /**
@@ -1980,7 +1971,7 @@ export class ShardLink {
 
     this.forget(token)
     this.tally.recalled += 1
-    return deserialize(departure.bytes) as T
+    return Runtime.current.deserialize(departure.bytes) as T
   }
 
   /**
@@ -2040,7 +2031,7 @@ export class ShardLink {
   private batchOf(body: Uint8Array): readonly ShardMessage[] | null {
     let batch: unknown
     try {
-      batch = deserialize(body)
+      batch = Runtime.current.deserialize(body)
     } catch (error) {
       this.logger.warn({ err: error }, 'Shard batch is invalid')
       return null
@@ -2649,7 +2640,7 @@ export class ShardLink {
         queue.length <= limit ? queue : queue.slice(start, start + limit)
       let bytes: Uint8Array
       try {
-        bytes = serialize(batch, { binaryType: 'nodebuffer' })
+        bytes = Runtime.current.serialize(batch)
       } catch {
         this.frameSingly(peer, batch)
         continue
@@ -2672,7 +2663,7 @@ export class ShardLink {
     for (const message of batch) {
       let single: Uint8Array
       try {
-        single = serialize([message], { binaryType: 'nodebuffer' })
+        single = Runtime.current.serialize([message])
       } catch (err) {
         this.logger.warn({ err }, 'Shard message could not be serialised')
         if (message.kind === 'request') {
@@ -2716,7 +2707,7 @@ export class ShardLink {
     }
     let bytes: Uint8Array
     try {
-      bytes = serialize([compact], { binaryType: 'nodebuffer' })
+      bytes = Runtime.current.serialize([compact])
     } catch {
       return
     }
@@ -2939,7 +2930,7 @@ export class ShardLink {
       return cached.name
     }
 
-    const name = utf8Slice.call(body, start, start + size)
+    const name = Runtime.current.bytes.utf8Slice(body, start, start + size)
     const copy = body.slice(start, start + size)
     if (this.heardCache.size >= ShardLink.headLimit) this.heardCache.clear()
 
@@ -3290,7 +3281,7 @@ export class ShardLink {
   private pack(state: unknown): Uint8Array {
     let bytes: Uint8Array
     try {
-      bytes = serialize(state, { binaryType: 'nodebuffer' })
+      bytes = Runtime.current.serialize(state)
     } catch (cause) {
       throw new Error('State is invalid', { cause })
     }
@@ -3349,7 +3340,7 @@ export class ShardLink {
         if (!down || performance.now() >= deadline) throw error
       }
 
-      await Bun.sleep(ShardLink.retryDelay)
+      await Runtime.current.sleep(ShardLink.retryDelay)
     }
   }
 

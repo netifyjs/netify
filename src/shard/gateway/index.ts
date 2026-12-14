@@ -4,6 +4,7 @@ import {
   SlowConsumerGuard,
   type SlowConsumerOptions,
 } from '../../channel/group/slow/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 import type { ShardLink } from '../link/index.ts'
 
 /**
@@ -194,7 +195,7 @@ export class Gateway {
   /**
    * Tries the owed shards again, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Closed yet
@@ -307,11 +308,7 @@ export class Gateway {
    * @param topic any name, like a zone id
    */
   public subscribe(channel: Channel, topic: string): void {
-    if (
-      this.closed ||
-      topic.length === 0 ||
-      (!channel.isActive && Bun.peek.status(channel.closed) !== 'pending')
-    ) {
+    if (this.closed || topic.length === 0 || channel.isClosed) {
       return
     }
 

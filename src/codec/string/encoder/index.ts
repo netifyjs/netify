@@ -1,16 +1,8 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
+import type { RuntimeBytes } from '../../../runtime/types/index.ts'
 import { MessageToByteEncoder } from '../../encoder/index.ts'
-
-/**
- * Writes UTF-8 into part of a byte array
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
 
 /**
  * Writes strings out as UTF-8
@@ -23,16 +15,9 @@ export class StringEncoder extends MessageToByteEncoder<string> {
   public static readonly inPlace: number = 4096
 
   /**
-   * Native UTF-8 writer borrowed from Buffer
+   * Runtime byte helpers cached for encoding
    */
-  private static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as unknown as {
-      /**
-       * Encodes UTF-8 directly into any byte array
-       */
-      readonly utf8Write: Utf8Write
-    }
-  ).utf8Write
+  private static readonly bytes: RuntimeBytes = RuntimeBytesHelper.shared
 
   /**
    * Sets up a UTF-8 string encoder
@@ -81,7 +66,7 @@ export class StringEncoder extends MessageToByteEncoder<string> {
     target: Uint8Array,
     offset: number,
   ): number {
-    return StringEncoder.utf8Write.call(
+    return StringEncoder.bytes.utf8Write(
       target,
       message,
       offset,

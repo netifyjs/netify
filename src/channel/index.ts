@@ -413,6 +413,13 @@ export class Channel {
   }
 
   /**
+   * Whether the channel has finished closing
+   */
+  public get isClosed(): boolean {
+    return this.finished
+  }
+
+  /**
    * Whether channelActive fired and the channel isn't closed yet
    */
   public get isActive(): boolean {

@@ -1,6 +1,12 @@
-import type { Transferable } from 'bun'
+import { fileURLToPath } from 'node:url'
+import type { Transferable } from 'node:worker_threads'
 
 import { RestartPolicy } from '../../cluster/restart/index.ts'
+import { Runtime } from '../../runtime/index.ts'
+import type {
+  RuntimeThread,
+  RuntimeTimeout,
+} from '../../runtime/types/index.ts'
 
 /**
  * Settings for a pool of worker threads
@@ -129,7 +135,7 @@ type Job<O> = {
   /**
    * Gives up on the thread, or null
    */
-  readonly timer: Timer | null
+  readonly timer: RuntimeTimeout | null
 }
 
 /**
@@ -160,7 +166,7 @@ export class WorkerPool<I, O> {
   /**
    * Each thread, or null
    */
-  private readonly workers: (Worker | null)[]
+  private readonly workers: (RuntimeThread | null)[]
 
   /**
    * Backoff for threads that keep dying
@@ -264,7 +270,7 @@ export class WorkerPool<I, O> {
     this.policy = new RestartPolicy(count, false)
     this.workers = Array.from(
       { length: count },
-      (_: unknown, index: number): Worker => this.spawn(index),
+      (_: unknown, index: number): RuntimeThread => this.spawn(index),
     )
   }
 
@@ -360,7 +366,13 @@ export class WorkerPool<I, O> {
     this.pendingRestarts = 0
 
     this.policy.cancel()
-    for (const worker of this.workers) worker?.terminate()
+    const terminations: Promise<void>[] = []
+    for (const worker of this.workers) {
+      if (worker === null) continue
+      const closing = worker.terminate()
+      if (closing !== undefined) terminations.push(closing)
+    }
+
     for (const job of this.jobs.values()) {
       if (job.timer !== null) clearTimeout(job.timer)
       job.result.reject(new Error('Pool is closed'))
@@ -374,27 +386,47 @@ export class WorkerPool<I, O> {
     this.backlog = []
     this.head = 0
     this.release()
-    return Promise.resolve()
+    return terminations.length === 0
+      ? Promise.resolve()
+      : Promise.all(terminations).then((): void => undefined)
   }
 
   /**
    * Starts one thread and wires up its replies
    * @param index its slot in the pool
    */
-  private spawn(index: number): Worker {
-    const worker = new Worker(this.script)
+  private spawn(index: number): RuntimeThread {
+    const worker = Runtime.current.spawnThread({
+      /**
+       * Entry file to run
+       */
+      script: WorkerPool.scriptPath(this.script),
+    })
 
-    worker.onmessage = (event: MessageEvent<WorkerReply<O>>): void => {
-      this.settle(event.data)
-    }
-    worker.onerror = (event: ErrorEvent): void => {
-      const cause: unknown = event.error ?? new Error(event.message)
+    worker.onMessage((data: unknown): void => {
+      this.settle(data as WorkerReply<O>)
+    })
+    worker.onError((cause: unknown): void => {
       this.replace(index, worker, new Error('Worker failed', { cause }))
-    }
-    worker.addEventListener('close', (): void => {
+    })
+    worker.onClose((): void => {
       this.replace(index, worker, new Error('Worker failed'))
     })
     return worker
+  }
+
+  /**
+   * Resolves a script path or URL to a filesystem path
+   * @param script entry path or URL
+   */
+  private static scriptPath(script: string | URL): string {
+    if (script instanceof URL) {
+      return script.protocol === 'file:' ? fileURLToPath(script) : script.href
+    }
+
+    if (script.startsWith('file://')) return fileURLToPath(script)
+
+    return script
   }
 
   /**
@@ -403,10 +435,10 @@ export class WorkerPool<I, O> {
    * @param worker the thread that died
    * @param error why it failed
    */
-  private replace(index: number, worker: Worker, error: Error): void {
+  private replace(index: number, worker: RuntimeThread, error: Error): void {
     if (this.closed || this.workers[index] !== worker) return
     this.workers[index] = null
-    worker.terminate()
+    void worker.terminate()
     this.fail(index, error)
     this.restarts += 1
     this.pendingRestarts += 1
@@ -475,7 +507,7 @@ export class WorkerPool<I, O> {
 
     try {
       if (queued.transfer.length === 0) thread.postMessage(queued.request)
-      else thread.postMessage(queued.request, [...queued.transfer])
+      else thread.postMessage(queued.request, queued.transfer)
     } catch (cause) {
       queued.result.reject(new Error('Input is invalid', { cause }))
       return false
@@ -532,7 +564,7 @@ export class WorkerPool<I, O> {
    * @param worker which slot
    * @param thread the thread handed the job
    */
-  private watch(worker: number, thread: Worker): Timer {
+  private watch(worker: number, thread: RuntimeThread): RuntimeTimeout {
     const timer = setTimeout((): void => {
       this.replace(worker, thread, new Error('Job timed out'))
     }, this.jobTimeout)

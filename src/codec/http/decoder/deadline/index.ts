@@ -1,4 +1,5 @@
 import type { HandlerContext } from '../../../../channel/context/index.ts'
+import type { RuntimeTimeout } from '../../../../runtime/types/index.ts'
 
 /**
  * Called once a head runs out of time
@@ -38,7 +39,7 @@ export class HeadDeadline {
   /**
    * Pending timer, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Slot the head came through, or null

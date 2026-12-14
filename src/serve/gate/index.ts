@@ -1,7 +1,9 @@
-import type { HeadersInit, Server } from 'bun'
-
 import { Admission } from '../../bootstrap/admission/index.ts'
 import type { Logger } from '../../logger/index.ts'
+import type {
+  RuntimeHeadersInit,
+  RuntimeWebSocketServer,
+} from '../../runtime/types/index.ts'
 import type { WebSocketState } from '../transport/index.ts'
 
 /**
@@ -22,7 +24,7 @@ export type UpgradeVerdict =
       /**
        * Extra headers on the 101
        */
-      readonly headers?: HeadersInit
+      readonly headers?: RuntimeHeadersInit
     }
   | {
       /**
@@ -135,7 +137,7 @@ export class UpgradeGate {
    */
   public handle(
     request: Request,
-    server: Server<WebSocketState>,
+    server: RuntimeWebSocketServer<WebSocketState>,
   ): Response | undefined | Promise<Response | undefined> {
     if (this.stopped) return new Response(null, { status: 503 })
 
@@ -177,7 +179,7 @@ export class UpgradeGate {
    */
   private async decide(
     request: Request,
-    server: Server<WebSocketState>,
+    server: RuntimeWebSocketServer<WebSocketState>,
     url: URL,
     address: string,
     upgrade: UpgradeHandler,
@@ -217,11 +219,11 @@ export class UpgradeGate {
    */
   private accept(
     request: Request,
-    server: Server<WebSocketState>,
+    server: RuntimeWebSocketServer<WebSocketState>,
     url: URL,
     address: string,
     data: unknown,
-    headers: HeadersInit | null,
+    headers: RuntimeHeadersInit | null,
   ): Response | undefined {
     if (this.stopped) {
       this.release(address)
@@ -262,16 +264,38 @@ export class UpgradeGate {
    */
   private static subprotocolOf(
     request: Request,
-    headers: HeadersInit | null,
+    headers: RuntimeHeadersInit | null,
   ): string | null {
-    const chosen =
-      headers === null
-        ? null
-        : new Headers(headers).get('sec-websocket-protocol')
+    const chosen = UpgradeGate.headerValue(headers, 'sec-websocket-protocol')
     if (chosen !== null) return chosen
 
     const offered = request.headers.get('sec-websocket-protocol')
     const first = offered?.split(',')[0]?.trim() ?? ''
     return first === '' ? null : first
+  }
+
+  /**
+   * Reads one header from a RuntimeHeadersInit value, or null
+   * @param headers extra response headers, or null
+   * @param name header name to look up
+   */
+  private static headerValue(
+    headers: RuntimeHeadersInit | null,
+    name: string,
+  ): string | null {
+    if (headers === null) return null
+    if (headers instanceof Headers) return headers.get(name)
+
+    if (Array.isArray(headers)) {
+      const pairs = headers.map(
+        ([key, value]: readonly [string, string]): [string, string] => [
+          key,
+          value,
+        ],
+      )
+      return new Headers(pairs).get(name)
+    }
+
+    return new Headers(Object.entries(headers)).get(name)
   }
 }

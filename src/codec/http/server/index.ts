@@ -12,6 +12,7 @@ import { HttpResponse } from '../message/response/index.ts'
 import { HttpResponseStatus } from '../status/index.ts'
 import type { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 
 /**
  * Server codec settings, with headerTimeout at 10 s unless set
@@ -231,7 +232,7 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   /**
    * Active keep-alive idle timer, or null
    */
-  private idleTimer: Timer | null
+  private idleTimer: RuntimeTimeout | null
 
   /**
    * Timestamp from performance.now at which the connection became idle, or -1

@@ -1,5 +1,6 @@
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../channel/handler/inbound/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 
 /**
  * Hangs up on a connection that sends nothing in time, then steps aside
@@ -19,7 +20,7 @@ export class FirstReadHandler extends InboundHandlerAdapter {
   /**
    * Running clock, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * @param timeout milliseconds the peer gets to send something

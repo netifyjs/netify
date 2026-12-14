@@ -1,6 +1,5 @@
-import type { ServerWebSocket } from 'bun'
-
 import type { Transport } from '../../channel/transport/index.ts'
+import type { RuntimeWebSocket } from '../../runtime/types/index.ts'
 import type { WebSocketChannel } from '../channel/index.ts'
 import type { WebSocketOutbound } from '../outbound/index.ts'
 import type { WebSocketTopics } from '../topics/index.ts'
@@ -41,19 +40,19 @@ export type WebSocketState = {
 }
 
 /**
- * A native Bun WebSocket under a channel
+ * A runtime WebSocket under a channel
  * @class
  */
 export class WebSocketTransport implements Transport {
   /**
-   * Bun doesn't give the peer port for WebSockets
+   * WebSockets do not expose the peer port
    */
   public readonly remotePort: number
 
   /**
-   * The native socket
+   * Underlying runtime WebSocket
    */
-  public readonly socket: ServerWebSocket<WebSocketState>
+  public readonly socket: RuntimeWebSocket<WebSocketState>
 
   /**
    * Topic bookkeeping shared across the server
@@ -66,11 +65,11 @@ export class WebSocketTransport implements Transport {
   private side: WebSocketOutbound | null
 
   /**
-   * @param socket the native socket
+   * @param socket underlying runtime WebSocket
    * @param topics shared by every channel on the server
    */
   public constructor(
-    socket: ServerWebSocket<WebSocketState>,
+    socket: RuntimeWebSocket<WebSocketState>,
     topics: WebSocketTopics,
   ) {
     this.remotePort = 0
@@ -125,7 +124,7 @@ export class WebSocketTransport implements Transport {
   }
 
   /**
-   * Stops reading, Bun holds the peer back
+   * Stops reading so the peer backs off
    */
   public pause(): boolean {
     this.socket.pause()

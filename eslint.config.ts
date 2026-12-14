@@ -12,7 +12,7 @@ export default defineConfig(
     /**
      * Ignored paths
      */
-    ignores: ['node_modules'],
+    ignores: ['node_modules', 'dist'],
   },
   eslint.configs.recommended,
   typescript.configs.strictTypeChecked,

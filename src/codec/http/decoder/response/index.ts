@@ -6,28 +6,6 @@ import { HttpVersion } from '../../version/index.ts'
 import { HttpObjectDecoder } from '../object/index.ts'
 
 /**
- * Native UTF-8 slice method on Bun's Buffer prototype
- */
-const utf8Slice = (
-  Buffer.prototype as unknown as {
-    readonly utf8Slice: (this: Uint8Array, start: number, end: number) => string
-  }
-).utf8Slice
-
-/**
- * Native Latin-1 slice method on Bun's Buffer prototype
- */
-const latin1Slice = (
-  Buffer.prototype as unknown as {
-    readonly latin1Slice: (
-      this: Uint8Array,
-      start: number,
-      end: number,
-    ) => string
-  }
-).latin1Slice
-
-/**
  * Client side decoder that reads HTTP/1.x responses
  * @class
  */
@@ -198,8 +176,8 @@ export class HttpResponseDecoder extends HttpObjectDecoder {
 
     const reason =
       (high & 0x80) === 0
-        ? latin1Slice.call(bytes, start, end)
-        : utf8Slice.call(bytes, start, end)
+        ? HttpObjectDecoder.bytes.latin1Slice(bytes, start, end)
+        : HttpObjectDecoder.bytes.utf8Slice(bytes, start, end)
     return HttpResponseStatus.valueOf(code, reason)
   }
 

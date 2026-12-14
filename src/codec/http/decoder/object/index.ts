@@ -12,29 +12,9 @@ import type { HttpMessage } from '../../message/head/index.ts'
 import { LastHttpContent } from '../../message/last/index.ts'
 import { HttpRequest } from '../../message/request/index.ts'
 import type { ByteBuf } from '../../../../buffer/index.ts'
+import { RuntimeBytesHelper } from '../../../../runtime/bytes/index.ts'
+import type { RuntimeBytes } from '../../../../runtime/types/index.ts'
 import { HeadDeadline } from '../deadline/index.ts'
-
-/**
- * Native UTF-8 slice method on Bun's Buffer prototype
- */
-const utf8Slice = (
-  Buffer.prototype as unknown as {
-    readonly utf8Slice: (this: Uint8Array, start: number, end: number) => string
-  }
-).utf8Slice
-
-/**
- * Native Latin-1 slice method on Bun's Buffer prototype
- */
-const latin1Slice = (
-  Buffer.prototype as unknown as {
-    readonly latin1Slice: (
-      this: Uint8Array,
-      start: number,
-      end: number,
-    ) => string
-  }
-).latin1Slice
 
 /**
  * Size limits for HttpObjectDecoder
@@ -120,6 +100,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
    * Default cap on trailers per chunked message
    */
   public static readonly defaultMaxTrailerCount: number = 32
+
+  /**
+   * Runtime byte helpers cached for HTTP line and header decoding
+   */
+  protected static readonly bytes: RuntimeBytes = RuntimeBytesHelper.shared
 
   /**
    * Most leading blank lines allowed before a request or status line
@@ -698,8 +683,8 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         valueStart === valueEnd
           ? ''
           : ascii
-            ? latin1Slice.call(bytes, valueStart, valueEnd)
-            : utf8Slice.call(bytes, valueStart, valueEnd)
+            ? HttpObjectDecoder.bytes.latin1Slice(bytes, valueStart, valueEnd)
+            : HttpObjectDecoder.bytes.utf8Slice(bytes, valueStart, valueEnd)
       const nameLength = colon - absStart
       const firstByte = bytes[absStart] ?? 0
       let name: string
@@ -732,7 +717,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'ETag'
               key = 'etag'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -763,7 +748,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Server'
               key = 'server'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -782,7 +767,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'User-Agent'
               key = 'user-agent'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -795,7 +780,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Content-Type'
               key = 'content-type'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -822,7 +807,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Cache-Control'
               key = 'cache-control'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -839,7 +824,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Content-Length'
               key = 'content-length'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -856,7 +841,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Accept-Encoding'
               key = 'accept-encoding'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -873,7 +858,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Content-Encoding'
               key = 'content-encoding'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
@@ -890,13 +875,13 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               name = 'Transfer-Encoding'
               key = 'transfer-encoding'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
               key = name.toLowerCase()
             }
 
             break
           default:
-            name = latin1Slice.call(bytes, absStart, colon)
+            name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             key = name.toLowerCase()
         }
       } else {
@@ -923,7 +908,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
             ) {
               name = 'etag'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             }
 
             break
@@ -949,7 +934,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
             ) {
               name = 'server'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             }
 
             break
@@ -965,7 +950,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
             ) {
               name = 'user-agent'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             }
 
             break
@@ -974,7 +959,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
               firstByte === 0x63 &&
               HttpObjectDecoder.matchesAscii(bytes, absStart + 1, 'ontent-type')
                 ? 'content-type'
-                : latin1Slice.call(bytes, absStart, colon)
+                : HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             break
           case 13:
             if (
@@ -996,7 +981,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
             ) {
               name = 'cache-control'
             } else {
-              name = latin1Slice.call(bytes, absStart, colon)
+              name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             }
 
             break
@@ -1009,7 +994,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
                 'ontent-length',
               )
                 ? 'content-length'
-                : latin1Slice.call(bytes, absStart, colon)
+                : HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             break
           case 15:
             name =
@@ -1020,7 +1005,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
                 'ccept-encoding',
               )
                 ? 'accept-encoding'
-                : latin1Slice.call(bytes, absStart, colon)
+                : HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             break
           case 16:
             name =
@@ -1031,7 +1016,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
                 'ontent-encoding',
               )
                 ? 'content-encoding'
-                : latin1Slice.call(bytes, absStart, colon)
+                : HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             break
           case 17:
             name =
@@ -1042,10 +1027,10 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
                 'ransfer-encoding',
               )
                 ? 'transfer-encoding'
-                : latin1Slice.call(bytes, absStart, colon)
+                : HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
             break
           default:
-            name = latin1Slice.call(bytes, absStart, colon)
+            name = HttpObjectDecoder.bytes.latin1Slice(bytes, absStart, colon)
         }
 
         key = name
@@ -1320,7 +1305,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     start: number,
     length: number,
   ): string {
-    return utf8Slice.call(bytes, start, start + length)
+    return HttpObjectDecoder.bytes.utf8Slice(bytes, start, start + length)
   }
 
   /**

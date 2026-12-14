@@ -1,6 +1,7 @@
 import { OutboundHandlerAdapter } from '../../../channel/handler/outbound/index.ts'
 import { WriteTimeoutError } from '../error/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 
 /**
  * Closes the channel on a slow write
@@ -20,7 +21,7 @@ export class WriteTimeoutHandler extends OutboundHandlerAdapter {
   /**
    * Timer for the batch being watched, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Settles once the watched batch is on the socket, or null

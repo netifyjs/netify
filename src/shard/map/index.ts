@@ -1,3 +1,5 @@
+import { Runtime } from '../../runtime/index.ts'
+
 /**
  * How many shards and where they listen
  */
@@ -66,7 +68,7 @@ export class ShardMap {
       return ((key % this.count) + this.count) % this.count
     }
 
-    return Bun.hash.xxHash32(String(key)) % this.count
+    return Runtime.current.xxHash32(String(key)) % this.count
   }
 
   /**

@@ -1,4 +1,6 @@
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
+import { Runtime } from '../../../runtime/index.ts'
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { ShardStoppedError } from '../../link/error/index.ts'
 import { ShardLink } from '../../link/index.ts'
 import { SlotBalancer, type SlotLoad } from '../balancer/index.ts'
@@ -404,7 +406,7 @@ export class ShardSlots {
   /**
    * Runs upkeep
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * When the members last changed
@@ -1038,7 +1040,7 @@ export class ShardSlots {
         if (error instanceof ShardStoppedError) return 'lost'
       }
 
-      await Bun.sleep(delay)
+      await Runtime.current.sleep(delay)
     }
   }
 

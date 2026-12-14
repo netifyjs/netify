@@ -6,6 +6,7 @@ import type {
   OutboundEvents,
   OutboundLimits,
 } from '../../channel/outbound/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 import { TokenBucket } from './bucket/index.ts'
 import { ShapedOutbound } from './outbound/index.ts'
 
@@ -50,7 +51,7 @@ type Lane = {
   /**
    * Timer that resumes reads, or null
    */
-  resume: Timer | null
+  resume: RuntimeTimeout | null
 
   /**
    * Outbound side holding writes to the rate, or null

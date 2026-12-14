@@ -1,4 +1,5 @@
 import type { DrainOptions } from '../bootstrap/listener/index.ts'
+import type { RuntimeTimeout } from '../runtime/types/index.ts'
 
 /**
  * Anything that can drain or close during shutdown
@@ -262,7 +263,7 @@ export class Shutdown {
     remaining: number,
   ): Promise<void> {
     const closing = target.close()
-    let timer: ReturnType<typeof setTimeout> | null = null
+    let timer: RuntimeTimeout | null = null
     let timedOut = false
 
     return new Promise<void>(

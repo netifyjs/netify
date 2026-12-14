@@ -1,5 +1,3 @@
-import type { Socket, TLSOptions } from 'bun'
-
 import {
   Dispatcher,
   type SocketData,
@@ -7,6 +5,12 @@ import {
 } from '../dispatcher/index.ts'
 import type { Channel } from '../../channel/index.ts'
 import type { ChannelSetup } from '../../channel/setup/index.ts'
+import { Runtime } from '../../runtime/index.ts'
+import type {
+  RuntimeSocket,
+  RuntimeTimeout,
+  RuntimeTlsOptions,
+} from '../../runtime/types/index.ts'
 
 /**
  * Connect over TCP
@@ -58,9 +62,9 @@ export type ConnectCallOptions = {
  */
 export type ClientOptions = {
   /**
-   * TLS settings, true for Bun's defaults
+   * TLS settings, true for runtime defaults
    */
-  readonly tls?: TLSOptions | boolean
+  readonly tls?: RuntimeTlsOptions | boolean
 
   /**
    * Milliseconds to wait for the connection to open, off by default
@@ -141,8 +145,8 @@ export class Bootstrap {
 
     let settled = false
     let aborted = false
-    let socket: Socket<SocketData> | null = null
-    let timer: Timer | null = null
+    let socket: RuntimeSocket<SocketData> | null = null
+    let timer: RuntimeTimeout | null = null
     let onAbort: (() => void) | null = null
 
     const clear = (): void => {
@@ -219,7 +223,7 @@ export class Bootstrap {
       },
     })
 
-    let pending: Promise<Socket<SocketData>>
+    let pending: Promise<RuntimeSocket<SocketData>>
     try {
       pending = this.open(address, dispatcher)
     } catch (cause) {
@@ -229,7 +233,7 @@ export class Bootstrap {
     }
 
     pending.then(
-      (opened: Socket<SocketData>): void => {
+      (opened: RuntimeSocket<SocketData>): void => {
         socket = opened
         if (aborted) opened.terminate()
       },
@@ -261,19 +265,22 @@ export class Bootstrap {
   }
 
   /**
-   * Calls Bun.connect for a TCP or Unix address
+   * Connects via the active runtime for a TCP or Unix address
    * @param address TCP host and port, or a Unix socket path
    * @param dispatcher turns socket callbacks into channel events
    */
   private open(
     address: ConnectOptions,
     dispatcher: Dispatcher,
-  ): Promise<Socket<SocketData>> {
+  ): Promise<RuntimeSocket<SocketData>> {
+    const tlsSetting = this.settings.tls
     const tls =
-      this.settings.tls === undefined ? {} : { tls: this.settings.tls }
+      tlsSetting === undefined || tlsSetting === false
+        ? {}
+        : { tls: tlsSetting === true ? {} : tlsSetting }
 
     if ('unix' in address) {
-      return Bun.connect<SocketData>({
+      return Runtime.current.connect<SocketData>({
         /**
          * Socket file to connect to
          */
@@ -286,7 +293,7 @@ export class Bootstrap {
       })
     }
 
-    return Bun.connect<SocketData>({
+    return Runtime.current.connect<SocketData>({
       /**
        * Server host
        */

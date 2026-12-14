@@ -3,6 +3,7 @@ import { gunzipSync, zstdDecompressSync } from 'node:zlib'
 import { ByteBuf } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
+import { Runtime } from '../../runtime/index.ts'
 import { DecoderError, EncoderError } from '../error/index.ts'
 
 /**
@@ -101,24 +102,9 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   private readonly maxCompressionRatio: number
 
   /**
-   * Pre-allocated zstd compression level options, or null
+   * Optional compression effort level
    */
-  private readonly zstdLevelOption: {
-    /**
-     * Compression effort level
-     */
-    readonly level: number
-  } | null
-
-  /**
-   * Pre-allocated gzip compression level options, or null
-   */
-  private readonly gzipLevelOption: {
-    /**
-     * Compression effort level
-     */
-    readonly level: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
-  } | null
+  private readonly level: number | undefined
 
   /**
    * Reusable options object passed to native decompression calls
@@ -147,25 +133,7 @@ export class CompressionCodec extends DuplexHandlerAdapter {
       CompressionCodec.defaultMaxDecompressedBytes
     this.maxCompressionRatio =
       options.maxCompressionRatio ?? CompressionCodec.defaultMaxCompressionRatio
-    const level = options.level ?? null
-    this.zstdLevelOption =
-      level === null || this.algorithm !== 'zstd'
-        ? null
-        : {
-            /**
-             * Compression effort level
-             */
-            level,
-          }
-    this.gzipLevelOption =
-      level === null || this.algorithm !== 'gzip'
-        ? null
-        : {
-            /**
-             * Compression effort level
-             */
-            level: level as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
-          }
+    this.level = options.level
     this.decompressOptions = {
       /**
        * Hard output cap for native decompression
@@ -515,12 +483,10 @@ export class CompressionCodec extends DuplexHandlerAdapter {
   private compress(raw: Uint8Array<ArrayBuffer>): Uint8Array {
     try {
       if (this.algorithm === 'zstd') {
-        if (this.zstdLevelOption === null) return Bun.zstdCompressSync(raw)
-        return Bun.zstdCompressSync(raw, this.zstdLevelOption)
+        return Runtime.current.zstdCompressSync(raw, this.level)
       }
 
-      if (this.gzipLevelOption === null) return Bun.gzipSync(raw)
-      return Bun.gzipSync(raw, this.gzipLevelOption)
+      return Runtime.current.gzipCompressSync(raw, this.level)
     } catch (cause) {
       throw new EncoderError('Compression failed', { cause })
     }

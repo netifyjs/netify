@@ -1,4 +1,3 @@
-import type { Socket } from 'bun'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -25,6 +24,7 @@ import {
   type HandlerContext,
   type InboundHandler,
 } from '../../src/channel/index.ts'
+import type { RuntimeSocket } from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { Collector } from '../fixtures/collector/index.ts'
 import { EchoHandler } from '../fixtures/handlers/index.ts'
@@ -716,9 +716,9 @@ describe('Bootstrap', (): void => {
       terminate: (): void => {
         terminated = true
       },
-    } as unknown as Socket<SocketData>
+    } as unknown as RuntimeSocket<SocketData>
 
-    void dispatcher.handler().open?.(brokenSocket)
+    dispatcher.handler().open?.(brokenSocket)
     expect<string[]>(released).toEqual(['10.0.0.5'])
     expect<boolean>(terminated).toBe(true)
     expect<SocketData>(brokenSocket.data).toBeUndefined()
@@ -777,9 +777,9 @@ describe('Bootstrap', (): void => {
       terminate: (): void => {
         secureTerminated = true
       },
-    } as unknown as Socket<SocketData>
+    } as unknown as RuntimeSocket<SocketData>
     const secureHandler = secureDispatcher.handler()
-    void secureHandler.open?.(tlsSocket)
+    secureHandler.open?.(tlsSocket)
     expect<number>(secureActivations).toBe(0)
     expect<boolean>(tlsSocket.data?.isActive ?? false).toBe(false)
 

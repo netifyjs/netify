@@ -1,3 +1,4 @@
+import { Runtime } from '../../../runtime/index.ts'
 import { DiscoveryAdapter, type ListedShard } from '../adapter/index.ts'
 
 /**
@@ -40,7 +41,7 @@ export class FileDiscovery extends DiscoveryAdapter {
   protected async list(): Promise<readonly ListedShard[]> {
     let parsed: unknown
     try {
-      parsed = await Bun.file(this.path).json()
+      parsed = await Runtime.current.readJsonFile(this.path)
     } catch (cause) {
       throw new Error('Shard list is unreadable', { cause })
     }

@@ -341,3 +341,42 @@ export type {
 } from './pool/index.ts'
 export { ProbeServer } from './probe/index.ts'
 export type { ProbeCheck, ProbeServerOptions } from './probe/index.ts'
+export {
+  BunRuntime,
+  NodeRuntime,
+  Runtime,
+  RuntimeBytesHelper,
+} from './runtime/index.ts'
+export type {
+  RuntimeAdapter,
+  RuntimeBytes,
+  RuntimeConnectOptions,
+  RuntimeHeadersInit,
+  RuntimeListenOptions,
+  RuntimeListener,
+  RuntimeProcess,
+  RuntimeRedisClient,
+  RuntimeServeWebSocketOptions,
+  RuntimeSocket,
+  RuntimeSocketHandler,
+  RuntimeSpawnOptions,
+  RuntimeThread,
+  RuntimeThreadOptions,
+  RuntimeTimeout,
+  RuntimeTlsOptions,
+  RuntimeTlsSource,
+  RuntimeUdpBufferKind,
+  RuntimeUdpBufferResize,
+  RuntimeUdpHandler,
+  RuntimeUdpOptions,
+  RuntimeUdpRemoteAddress,
+  RuntimeUdpSocket,
+  RuntimeWebSocket,
+  RuntimeWebSocketHandler,
+  RuntimeWebSocketServer,
+  RuntimeWebSocketUpgradeOptions,
+  RuntimeWorkerChannel,
+  RuntimeXmlDocument,
+  RuntimeXmlElement,
+  RuntimeXmlValue,
+} from './runtime/index.ts'

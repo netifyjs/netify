@@ -1,7 +1,6 @@
-import type { TLSOptions } from 'bun'
-
 import type { Channel } from '../../channel/index.ts'
 import { ShutdownEvent } from '../../channel/shutdown/index.ts'
+import type { RuntimeTlsOptions } from '../../runtime/types/index.ts'
 
 /**
  * Where a server listens
@@ -47,7 +46,7 @@ export type ServerChannelOptions = {
   /**
    * Swaps TLS settings for future connections
    */
-  readonly reloadTls?: (tls: TLSOptions) => void | Promise<void>
+  readonly reloadTls?: (tls: RuntimeTlsOptions) => void | Promise<void>
 }
 
 /**
@@ -74,7 +73,7 @@ export class ServerChannel {
    * Swaps TLS settings for future connections, or null
    */
   private readonly tlsReloader:
-    ((tls: TLSOptions) => void | Promise<void>) | null
+    ((tls: RuntimeTlsOptions) => void | Promise<void>) | null
 
   /**
    * Where it listens
@@ -277,7 +276,7 @@ export class ServerChannel {
    * Swaps TLS certificates for new connections while open channels stay alive
    * @param tls replacement certificates and TLS settings
    */
-  public async reloadTls(tls: TLSOptions): Promise<void> {
+  public async reloadTls(tls: RuntimeTlsOptions): Promise<void> {
     if (this.hasStopped()) throw new Error('Server is closed')
     if (!this.canReloadTls()) throw new Error('TLS is not enabled')
 
@@ -331,7 +330,7 @@ export class ServerChannel {
    * Executes the configured TLS reload hook
    * @param tls replacement certificates and TLS settings
    */
-  protected performReloadTls(tls: TLSOptions): void | Promise<void> {
+  protected performReloadTls(tls: RuntimeTlsOptions): void | Promise<void> {
     return this.tlsReloader?.(tls)
   }
 

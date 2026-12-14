@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 
 import type { PacketAddress } from '../../datagram/packet/index.ts'
+import { Runtime } from '../../runtime/index.ts'
 import { cookieSize } from '../packet/index.ts'
 import { SubnetTally } from '../subnet/index.ts'
 
@@ -30,9 +31,9 @@ export class CookieJar {
   private static readonly digestSize: number = 64
 
   /**
-   * HMAC keyed with a random per-server secret, copied for each cookie
+   * Random per-server HMAC secret
    */
-  private readonly keyed: Bun.CryptoHasher
+  private readonly secret: Uint8Array
 
   /**
    * Reused input buffer
@@ -74,7 +75,7 @@ export class CookieJar {
    * @param perHost cookies each host may spend per stretch
    */
   public constructor(perHost: number = CookieJar.hostCapacity) {
-    this.keyed = new Bun.CryptoHasher('sha256', randomBytes(32))
+    this.secret = randomBytes(32)
     this.input = Buffer.alloc(10)
     this.output = new Uint8Array(CookieJar.digestSize)
     this.perHost = perHost
@@ -174,7 +175,11 @@ export class CookieJar {
     input.writeUInt16BE(address.port & 0xffff, 8)
 
     const output = this.output
-    this.keyed.copy().update(input).update(address.hostname).digest(output)
+    Runtime.current.hmacSha256Into(
+      this.secret,
+      [input, address.hostname],
+      output,
+    )
 
     return output
   }

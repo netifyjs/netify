@@ -1,20 +1,20 @@
+import type { RuntimeSocket } from '../../../runtime/types/index.ts'
 import type { Transport } from '../index.ts'
-import type { Socket } from 'bun'
 
 /**
- * A Bun TCP or unix socket under a channel
+ * A TCP or Unix socket under a channel
  * @class
  */
 export class SocketTransport implements Transport {
   /**
-   * The Bun socket
+   * Underlying runtime socket
    */
-  private readonly socket: Socket<unknown>
+  private readonly socket: RuntimeSocket<unknown>
 
   /**
-   * @param socket the Bun socket
+   * @param socket runtime stream socket
    */
-  public constructor(socket: Socket<unknown>) {
+  public constructor(socket: RuntimeSocket<unknown>) {
     this.socket = socket
   }
 
@@ -22,8 +22,7 @@ export class SocketTransport implements Transport {
    * Peer IP, or empty for Unix sockets
    */
   public get remoteAddress(): string {
-    const address: unknown = this.socket.remoteAddress
-    return typeof address === 'string' ? address : ''
+    return this.socket.remoteAddress
   }
 
   /**
@@ -48,7 +47,7 @@ export class SocketTransport implements Transport {
    * @param length how many bytes
    */
   public writeRange(bytes: Uint8Array, offset: number, length: number): number {
-    return this.socket.write(bytes, offset, length)
+    return this.socket.writeRange(bytes, offset, length)
   }
 
   /**
