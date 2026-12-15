@@ -1,6 +1,21 @@
 import { isIPv6 } from 'node:net'
 
 /**
+ * Cached group key and active count for one admitted address
+ */
+type ActiveGroup = {
+  /**
+   * Normalised peer group key
+   */
+  readonly group: string
+
+  /**
+   * Open connections currently admitted under this raw address
+   */
+  count: number
+}
+
+/**
  * Counts open connections overall and per peer, IPv6 peers by /64
  * @class
  */
@@ -31,6 +46,11 @@ export class Admission {
   private readonly perAddress: Map<string, number>
 
   /**
+   * Cached group keys for currently open scoped or IPv6 addresses
+   */
+  private readonly activeGroups: Map<string, ActiveGroup>
+
+  /**
    * Open connections in total
    */
   private open: number
@@ -43,6 +63,7 @@ export class Admission {
     this.maxTotal = maxTotal
     this.maxPerAddress = maxPerAddress
     this.perAddress = new Map<string, number>()
+    this.activeGroups = new Map<string, ActiveGroup>()
     this.open = 0
   }
 
@@ -116,14 +137,30 @@ export class Admission {
    * @param address the peer's IP
    */
   public admit(address: string): boolean {
-    const group = Admission.groupOf(address)
-    const fromAddress = this.perAddress.get(group) ?? 0
-    if (this.open >= this.maxTotal || fromAddress >= this.maxPerAddress) {
-      return false
+    if (this.open >= this.maxTotal) return false
+
+    if (!address.includes(':') && !address.includes('%')) {
+      const fromAddress = this.perAddress.get(address) ?? 0
+      if (fromAddress >= this.maxPerAddress) return false
+
+      this.open += 1
+      this.perAddress.set(address, fromAddress + 1)
+      return true
     }
+
+    const cached = this.activeGroups.get(address)
+    const group = cached?.group ?? Admission.groupOf(address)
+    const fromAddress = this.perAddress.get(group) ?? 0
+    if (fromAddress >= this.maxPerAddress) return false
 
     this.open += 1
     this.perAddress.set(group, fromAddress + 1)
+    if (cached !== undefined) {
+      cached.count += 1
+    } else if (group !== address) {
+      this.activeGroups.set(address, { group, count: 1 })
+    }
+
     return true
   }
 
@@ -132,7 +169,20 @@ export class Admission {
    * @param address the peer's IP, same as admit saw
    */
   public release(address: string): void {
-    const group = Admission.groupOf(address)
+    let group: string
+    if (!address.includes(':') && !address.includes('%')) {
+      group = address
+    } else {
+      const cached = this.activeGroups.get(address)
+      if (cached !== undefined) {
+        group = cached.group
+        cached.count -= 1
+        if (cached.count <= 0) this.activeGroups.delete(address)
+      } else {
+        group = Admission.groupOf(address)
+      }
+    }
+
     const left = (this.perAddress.get(group) ?? 1) - 1
     this.open -= 1
 

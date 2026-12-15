@@ -20,6 +20,13 @@ export type WebSocketSink = {
   sendText(text: string): number
 
   /**
+   * Sends a text message using a precomputed UTF-8 byte length
+   * @param text the message
+   * @param byteLength exact UTF-8 byte length
+   */
+  sendTextSized?(text: string, byteLength: number): number
+
+  /**
    * Sends a ping
    * @param bytes its payload
    */

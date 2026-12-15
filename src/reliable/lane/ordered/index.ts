@@ -82,8 +82,10 @@ export class OrderedReceiver {
    * @param id its id
    * @param index fragment position
    * @param count fragments in the whole message
-   * @param payload the bytes
+   * @param payload backing byte array
    * @param deliver gets each message in order
+   * @param offset start index inside payload
+   * @param length message byte count
    */
   public receive(
     id: number,
@@ -91,8 +93,10 @@ export class OrderedReceiver {
     count: number,
     payload: Uint8Array,
     deliver: Deliver,
+    offset = 0,
+    length: number = payload.length,
   ): boolean {
-    if (payload.length > this.maxMessageSize) return false
+    if (length > this.maxMessageSize) return false
 
     const ahead = (id - this.nextDeliver) & 0xffff
     if (ahead >= 0x8000) return true
@@ -108,17 +112,21 @@ export class OrderedReceiver {
     }
 
     if (ahead === 0 && count === 1 && index === 0) {
-      deliver(payload)
+      deliver(payload, offset, length)
       this.nextDeliver = (this.nextDeliver + 1) & 0xffff
       if (this.heldCount > 0) this.release(deliver)
       return true
     }
 
-    if (this.heldBytes + payload.length > this.maxHeldBytes) return false
+    if (this.heldBytes + length > this.maxHeldBytes) return false
 
     const slot = id & (this.held.length - 1)
-    this.held[slot] = { index, count, payload: payload.slice() }
-    this.heldBytes += payload.length
+    this.held[slot] = {
+      index,
+      count,
+      payload: payload.slice(offset, offset + length),
+    }
+    this.heldBytes += length
     this.heldCount += 1
     if (ahead !== this.ready) return true
 
@@ -161,7 +169,7 @@ export class OrderedReceiver {
         this.heldBytes -= head.payload.length
         this.nextDeliver = (first + 1) & 0xffff
         ready -= 1
-        deliver(head.payload)
+        deliver(head.payload, 0, head.payload.length)
         continue
       }
 
@@ -196,7 +204,10 @@ export class OrderedReceiver {
       this.heldBytes -= total
       this.nextDeliver = (first + head.count) & 0xffff
       ready -= head.count
-      if (total <= this.maxMessageSize) deliver(OrderedReceiver.join(pieces))
+      if (total <= this.maxMessageSize) {
+        const whole = OrderedReceiver.join(pieces)
+        deliver(whole, 0, whole.length)
+      }
     }
 
     this.ready = ready

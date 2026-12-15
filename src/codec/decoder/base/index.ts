@@ -274,17 +274,18 @@ export abstract class ByteToMessageDecoder<
   }
 
   /**
-   * True if cumulation was replaced, resized or extended during a direct delivery
-   * @param input original buffer being scanned
-   * @param bytes backing array observed before delivery
-   * @param limit writer index observed before delivery
+   * Current revision counter for the active cumulation buffer
    */
-  protected hasCumulationChanged(
-    input: ByteBuf,
-    bytes: Uint8Array,
-    limit: number,
-  ): boolean {
-    return this.buffer.hasChanged(input, bytes, limit)
+  protected get cumulationVersion(): number {
+    return this.buffer.version
+  }
+
+  /**
+   * True if cumulation was replaced, resized or extended during a direct delivery
+   * @param version cumulation version observed before delivery
+   */
+  protected hasCumulationChanged(version: number): boolean {
+    return this.buffer.version !== version
   }
 
   /**

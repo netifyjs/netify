@@ -146,7 +146,7 @@ export class PacketTransport {
 
     if (outbox.length === 0) return 0
 
-    for (const bytes of outbox) this.emit(context, bytes, peer.address)
+    for (const bytes of outbox) this.emit(context, bytes, peer.address, true)
 
     outbox.length = 0
     return 1
@@ -157,15 +157,17 @@ export class PacketTransport {
    * @param context pipeline slot to reply from
    * @param bytes the packet
    * @param address where it goes
+   * @param owned whether bytes will not be mutated afterwards
    */
   public emit(
     context: HandlerContext,
     bytes: Uint8Array,
     address: PacketAddress,
+    owned = false,
   ): void {
     const simulate = this.simulate
     if (simulate === null) {
-      this.writePacket(context, bytes, address)
+      this.writePacket(context, bytes, address, owned)
       return
     }
 
@@ -175,13 +177,13 @@ export class PacketTransport {
     for (let copy = 0; copy < copies; copy++) {
       const delay = simulate.latency + Math.random() * simulate.jitter
       if (delay <= 0) {
-        this.writePacket(context, bytes, address)
+        this.writePacket(context, bytes, address, owned)
         continue
       }
 
       setTimeout((): void => {
         if (context.channel.isActive) {
-          this.writePacket(context, bytes, address)
+          this.writePacket(context, bytes, address, owned)
           context.flush()
         }
       }, delay)
@@ -193,15 +195,17 @@ export class PacketTransport {
    * @param context pipeline slot to reply from
    * @param bytes finished packet bytes
    * @param address destination address
+   * @param owned whether bytes will not be mutated afterwards
    */
   public writePacket(
     context: HandlerContext,
     bytes: Uint8Array,
     address: PacketAddress,
+    owned = false,
   ): void {
     if (
       context.writesToSocket &&
-      this.datagram?.queueRaw(bytes, address) === true
+      this.datagram?.queueRaw(bytes, address, owned) === true
     ) {
       return
     }
@@ -217,7 +221,7 @@ export class PacketTransport {
   public sendDisconnect(context: HandlerContext, peer: ReliablePeer): void {
     const bytes = disconnectPacket(peer.session)
     if (peer.cipher === null) {
-      this.writePacket(context, bytes, peer.address)
+      this.writePacket(context, bytes, peer.address, true)
       return
     }
 
@@ -228,7 +232,7 @@ export class PacketTransport {
       return
     }
 
-    this.writePacket(context, sealed, peer.address)
+    this.writePacket(context, sealed, peer.address, true)
   }
 
   /**

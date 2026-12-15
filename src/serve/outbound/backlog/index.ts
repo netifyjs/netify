@@ -78,6 +78,13 @@ export class MessageBacklog {
   }
 
   /**
+   * Returns the byte length of the oldest queued message
+   */
+  public peekSize(): number {
+    return this.sizes.peek() ?? 0
+  }
+
+  /**
    * Removes the oldest queued message and returns its byte length
    */
   public shift(): number {

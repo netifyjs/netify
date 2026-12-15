@@ -1,5 +1,6 @@
 import { RuntimeBytesHelper } from '../../../../../runtime/bytes/index.ts'
 import type { RuntimeBytes } from '../../../../../runtime/types/index.ts'
+import { HeaderSyntax } from '../../../headers/syntax/index.ts'
 
 /**
  * Matches common HTTP header names and ASCII runs straight from raw bytes
@@ -12,128 +13,154 @@ export class HttpHeaderNames {
   public static readonly shared: HttpHeaderNames = new HttpHeaderNames()
 
   /**
-   * Host header pair
+   * Host header entry
    */
-  private static readonly host: readonly [string, string] = ['Host', 'host']
+  private static readonly host: readonly [string, string, number] = [
+    'Host',
+    'host',
+    0,
+  ]
 
   /**
-   * Date header pair
+   * Date header entry
    */
-  private static readonly date: readonly [string, string] = ['Date', 'date']
+  private static readonly date: readonly [string, string, number] = [
+    'Date',
+    'date',
+    0,
+  ]
 
   /**
-   * Vary header pair
+   * Vary header entry
    */
-  private static readonly vary: readonly [string, string] = ['Vary', 'vary']
+  private static readonly vary: readonly [string, string, number] = [
+    'Vary',
+    'vary',
+    HeaderSyntax.bitVary,
+  ]
 
   /**
-   * ETag header pair
+   * ETag header entry
    */
-  private static readonly etag: readonly [string, string] = ['ETag', 'etag']
+  private static readonly etag: readonly [string, string, number] = [
+    'ETag',
+    'etag',
+    HeaderSyntax.bitEtag,
+  ]
 
   /**
-   * Accept header pair
+   * Accept header entry
    */
-  private static readonly accept: readonly [string, string] = [
+  private static readonly accept: readonly [string, string, number] = [
     'Accept',
     'accept',
+    0,
   ]
 
   /**
-   * Cookie header pair
+   * Cookie header entry
    */
-  private static readonly cookie: readonly [string, string] = [
+  private static readonly cookie: readonly [string, string, number] = [
     'Cookie',
     'cookie',
+    0,
   ]
 
   /**
-   * Origin header pair
+   * Origin header entry
    */
-  private static readonly origin: readonly [string, string] = [
+  private static readonly origin: readonly [string, string, number] = [
     'Origin',
     'origin',
+    0,
   ]
 
   /**
-   * Server header pair
+   * Server header entry
    */
-  private static readonly server: readonly [string, string] = [
+  private static readonly server: readonly [string, string, number] = [
     'Server',
     'server',
+    0,
   ]
 
   /**
-   * Connection header pair
+   * Connection header entry
    */
-  private static readonly connection: readonly [string, string] = [
+  private static readonly connection: readonly [string, string, number] = [
     'Connection',
     'connection',
+    HeaderSyntax.bitConnection,
   ]
 
   /**
-   * User-Agent header pair
+   * User-Agent header entry
    */
-  private static readonly userAgent: readonly [string, string] = [
+  private static readonly userAgent: readonly [string, string, number] = [
     'User-Agent',
     'user-agent',
+    0,
   ]
 
   /**
-   * Content-Type header pair
+   * Content-Type header entry
    */
-  private static readonly contentType: readonly [string, string] = [
+  private static readonly contentType: readonly [string, string, number] = [
     'Content-Type',
     'content-type',
+    HeaderSyntax.bitContentType,
   ]
 
   /**
-   * Authorization header pair
+   * Authorization header entry
    */
-  private static readonly authorization: readonly [string, string] = [
+  private static readonly authorization: readonly [string, string, number] = [
     'Authorization',
     'authorization',
+    0,
   ]
 
   /**
-   * Cache-Control header pair
+   * Cache-Control header entry
    */
-  private static readonly cacheControl: readonly [string, string] = [
+  private static readonly cacheControl: readonly [string, string, number] = [
     'Cache-Control',
     'cache-control',
+    HeaderSyntax.bitCacheControl,
   ]
 
   /**
-   * Content-Length header pair
+   * Content-Length header entry
    */
-  private static readonly contentLength: readonly [string, string] = [
+  private static readonly contentLength: readonly [string, string, number] = [
     'Content-Length',
     'content-length',
+    HeaderSyntax.bitContentLength,
   ]
 
   /**
-   * Accept-Encoding header pair
+   * Accept-Encoding header entry
    */
-  private static readonly acceptEncoding: readonly [string, string] = [
+  private static readonly acceptEncoding: readonly [string, string, number] = [
     'Accept-Encoding',
     'accept-encoding',
+    0,
   ]
 
   /**
-   * Content-Encoding header pair
+   * Content-Encoding header entry
    */
-  private static readonly contentEncoding: readonly [string, string] = [
+  private static readonly contentEncoding: readonly [string, string, number] = [
     'Content-Encoding',
     'content-encoding',
+    HeaderSyntax.bitContentEncoding,
   ]
 
   /**
-   * Transfer-Encoding header pair
+   * Transfer-Encoding header entry
    */
-  private static readonly transferEncoding: readonly [string, string] = [
-    'Transfer-Encoding',
-    'transfer-encoding',
-  ]
+  private static readonly transferEncoding: readonly [string, string, number] =
+    ['Transfer-Encoding', 'transfer-encoding', HeaderSyntax.bitTransferEncoding]
 
   /**
    * Runtime byte helpers for zero-copy ASCII slicing
@@ -141,11 +168,24 @@ export class HttpHeaderNames {
   private readonly bytes: RuntimeBytes
 
   /**
+   * Syntax bit produced by the most recent matchLower call, or -1
+   */
+  private matchedBit: number
+
+  /**
    * Creates a header name matcher backed by the given byte helper
    * @param bytes byte slicing helper
    */
   public constructor(bytes: RuntimeBytes = RuntimeBytesHelper.shared) {
     this.bytes = bytes
+    this.matchedBit = -1
+  }
+
+  /**
+   * Syntax bit from the latest matchLower call, or -1 if unknown
+   */
+  public get lastBit(): number {
+    return this.matchedBit
   }
 
   /**
@@ -199,7 +239,7 @@ export class HttpHeaderNames {
     start: number,
     length: number,
     firstByte: number,
-  ): readonly [string, string] | null {
+  ): readonly [string, string, number] | null {
     switch (length) {
       case 4:
         if (firstByte === 0x48 && this.matchesAscii(bytes, start + 1, 'ost')) {
@@ -347,27 +387,33 @@ export class HttpHeaderNames {
     switch (end - start) {
       case 4:
         if (firstByte === 0x68 && this.matchesAscii(bytes, start + 1, 'ost')) {
+          this.matchedBit = 0
           return 'host'
         }
 
         if (firstByte === 0x64 && this.matchesAscii(bytes, start + 1, 'ate')) {
+          this.matchedBit = 0
           return 'date'
         }
 
         if (firstByte === 0x76 && this.matchesAscii(bytes, start + 1, 'ary')) {
+          this.matchedBit = HeaderSyntax.bitVary
           return 'vary'
         }
 
         if (firstByte === 0x65 && this.matchesAscii(bytes, start + 1, 'tag')) {
+          this.matchedBit = HeaderSyntax.bitEtag
           return 'etag'
         }
 
+        this.matchedBit = -1
         return this.bytes.latin1Slice(bytes, start, end)
       case 6:
         if (
           firstByte === 0x61 &&
           this.matchesAscii(bytes, start + 1, 'ccept')
         ) {
+          this.matchedBit = 0
           return 'accept'
         }
 
@@ -375,6 +421,7 @@ export class HttpHeaderNames {
           firstByte === 0x63 &&
           this.matchesAscii(bytes, start + 1, 'ookie')
         ) {
+          this.matchedBit = 0
           return 'cookie'
         }
 
@@ -382,6 +429,7 @@ export class HttpHeaderNames {
           firstByte === 0x6f &&
           this.matchesAscii(bytes, start + 1, 'rigin')
         ) {
+          this.matchedBit = 0
           return 'origin'
         }
 
@@ -389,15 +437,18 @@ export class HttpHeaderNames {
           firstByte === 0x73 &&
           this.matchesAscii(bytes, start + 1, 'erver')
         ) {
+          this.matchedBit = 0
           return 'server'
         }
 
+        this.matchedBit = -1
         return this.bytes.latin1Slice(bytes, start, end)
       case 10:
         if (
           firstByte === 0x63 &&
           this.matchesAscii(bytes, start + 1, 'onnection')
         ) {
+          this.matchedBit = HeaderSyntax.bitConnection
           return 'connection'
         }
 
@@ -405,20 +456,29 @@ export class HttpHeaderNames {
           firstByte === 0x75 &&
           this.matchesAscii(bytes, start + 1, 'ser-agent')
         ) {
+          this.matchedBit = 0
           return 'user-agent'
         }
 
+        this.matchedBit = -1
         return this.bytes.latin1Slice(bytes, start, end)
       case 12:
-        return firstByte === 0x63 &&
+        if (
+          firstByte === 0x63 &&
           this.matchesAscii(bytes, start + 1, 'ontent-type')
-          ? 'content-type'
-          : this.bytes.latin1Slice(bytes, start, end)
+        ) {
+          this.matchedBit = HeaderSyntax.bitContentType
+          return 'content-type'
+        }
+
+        this.matchedBit = -1
+        return this.bytes.latin1Slice(bytes, start, end)
       case 13:
         if (
           firstByte === 0x61 &&
           this.matchesAscii(bytes, start + 1, 'uthorization')
         ) {
+          this.matchedBit = 0
           return 'authorization'
         }
 
@@ -426,31 +486,58 @@ export class HttpHeaderNames {
           firstByte === 0x63 &&
           this.matchesAscii(bytes, start + 1, 'ache-control')
         ) {
+          this.matchedBit = HeaderSyntax.bitCacheControl
           return 'cache-control'
         }
 
+        this.matchedBit = -1
         return this.bytes.latin1Slice(bytes, start, end)
       case 14:
-        return firstByte === 0x63 &&
+        if (
+          firstByte === 0x63 &&
           this.matchesAscii(bytes, start + 1, 'ontent-length')
-          ? 'content-length'
-          : this.bytes.latin1Slice(bytes, start, end)
+        ) {
+          this.matchedBit = HeaderSyntax.bitContentLength
+          return 'content-length'
+        }
+
+        this.matchedBit = -1
+        return this.bytes.latin1Slice(bytes, start, end)
       case 15:
-        return firstByte === 0x61 &&
+        if (
+          firstByte === 0x61 &&
           this.matchesAscii(bytes, start + 1, 'ccept-encoding')
-          ? 'accept-encoding'
-          : this.bytes.latin1Slice(bytes, start, end)
+        ) {
+          this.matchedBit = 0
+          return 'accept-encoding'
+        }
+
+        this.matchedBit = -1
+        return this.bytes.latin1Slice(bytes, start, end)
       case 16:
-        return firstByte === 0x63 &&
+        if (
+          firstByte === 0x63 &&
           this.matchesAscii(bytes, start + 1, 'ontent-encoding')
-          ? 'content-encoding'
-          : this.bytes.latin1Slice(bytes, start, end)
+        ) {
+          this.matchedBit = HeaderSyntax.bitContentEncoding
+          return 'content-encoding'
+        }
+
+        this.matchedBit = -1
+        return this.bytes.latin1Slice(bytes, start, end)
       case 17:
-        return firstByte === 0x74 &&
+        if (
+          firstByte === 0x74 &&
           this.matchesAscii(bytes, start + 1, 'ransfer-encoding')
-          ? 'transfer-encoding'
-          : this.bytes.latin1Slice(bytes, start, end)
+        ) {
+          this.matchedBit = HeaderSyntax.bitTransferEncoding
+          return 'transfer-encoding'
+        }
+
+        this.matchedBit = -1
+        return this.bytes.latin1Slice(bytes, start, end)
       default:
+        this.matchedBit = -1
         return this.bytes.latin1Slice(bytes, start, end)
     }
   }

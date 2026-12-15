@@ -10,6 +10,11 @@ import type { Transport } from '../../../../channel/transport/index.ts'
  */
 export class NodeChannelTransport implements Transport {
   /**
+   * Node sockets retain write buffers asynchronously after write returns
+   */
+  public readonly asyncWrite: boolean = true
+
+  /**
    * Underlying Node socket
    */
   private readonly raw: net.Socket
@@ -20,11 +25,24 @@ export class NodeChannelTransport implements Transport {
   private backpressured: boolean
 
   /**
+   * Whether the Node socket is open for writes
+   */
+  private writableOpen: boolean
+
+  /**
    * @param raw Node TCP or TLS socket
    */
   public constructor(raw: net.Socket) {
     this.raw = raw
     this.backpressured = false
+    this.writableOpen = !raw.destroyed && raw.writable
+
+    const markClosed = (): void => {
+      this.writableOpen = false
+    }
+    raw.once('close', markClosed)
+    raw.once('finish', markClosed)
+    raw.once('error', markClosed)
   }
 
   /**
@@ -42,6 +60,13 @@ export class NodeChannelTransport implements Transport {
   }
 
   /**
+   * Whether the underlying socket is currently backpressured
+   */
+  public get isBackpressured(): boolean {
+    return this.backpressured
+  }
+
+  /**
    * Clears backpressure after Node emits drain
    */
   public markDrained(): void {
@@ -49,11 +74,25 @@ export class NodeChannelTransport implements Transport {
   }
 
   /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  public cork(): void {
+    this.raw.cork()
+  }
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  public uncork(): void {
+    this.raw.uncork()
+  }
+
+  /**
    * Writes bytes to the underlying Node socket
    * @param bytes payload to transmit
    */
   public write(bytes: Uint8Array): number {
-    if (this.raw.destroyed || !this.raw.writable) return -1
+    if (!this.writableOpen) return -1
 
     const length = bytes.byteLength
     if (length === 0) return 0
@@ -74,7 +113,7 @@ export class NodeChannelTransport implements Transport {
    * @param length byte count
    */
   public writeRange(bytes: Uint8Array, offset: number, length: number): number {
-    if (this.raw.destroyed || !this.raw.writable) return -1
+    if (!this.writableOpen) return -1
     if (length <= 0) return 0
     if (this.backpressured) return 0
 
@@ -91,7 +130,7 @@ export class NodeChannelTransport implements Transport {
    * @param bytes immutable payload to transmit
    */
   public writeOwned(bytes: Uint8Array): number {
-    if (this.raw.destroyed || !this.raw.writable) return -1
+    if (!this.writableOpen) return -1
 
     const length = bytes.byteLength
     if (length === 0) return 0
@@ -107,7 +146,16 @@ export class NodeChannelTransport implements Transport {
    * Half-closes the socket
    */
   public end(): void {
+    this.writableOpen = false
     this.raw.end()
+  }
+
+  /**
+   * Destroys the underlying socket immediately
+   */
+  public terminate(): void {
+    this.writableOpen = false
+    this.raw.destroy()
   }
 
   /**

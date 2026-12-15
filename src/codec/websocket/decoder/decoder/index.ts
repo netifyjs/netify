@@ -14,6 +14,7 @@ import { WebSocketCloseStatus } from '../../status/index.ts'
 import { WebSocketFrameValidator } from '../frame/index.ts'
 import type { FrameHead } from '../head/index.ts'
 import type { WebSocketDecoderOptions } from '../options/index.ts'
+import type { WebSocketFrameReceiver } from '../receiver/index.ts'
 import { WebSocketMask } from '../unmask/index.ts'
 
 /**
@@ -97,6 +98,41 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   private readonly head: FrameHead
 
   /**
+   * Direct frame receiver bypassing wrapper allocations, or null
+   */
+  private receiver: WebSocketFrameReceiver | null
+
+  /**
+   * Extended length field size of the frame being read
+   */
+  private extendedLength: number
+
+  /**
+   * Total wire header size of the frame being read
+   */
+  private headerLength: number
+
+  /**
+   * Direct payload backing array for the active decoded frame, or null
+   */
+  private directBytes: Uint8Array | null
+
+  /**
+   * Direct payload start offset for the active decoded frame
+   */
+  private directStart: number
+
+  /**
+   * Direct payload byte length for the active decoded frame
+   */
+  private directLength: number
+
+  /**
+   * Whether the active direct frame is proven 7-bit ASCII
+   */
+  private directAscii: boolean
+
+  /**
    * Sets up a decoder for one side of the connection
    * @param options masking rule and payload cap of at least 125
    */
@@ -152,11 +188,26 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       masked: false,
       shortLength: 0,
     }
+    this.receiver = null
+    this.extendedLength = 0
+    this.headerLength = 0
+    this.directBytes = null
+    this.directStart = 0
+    this.directLength = 0
+    this.directAscii = false
+  }
+
+  /**
+   * Installs a direct receiver for decoded frames, or null to emit frame objects
+   * @param receiver callback receiving unmasked frame slices, or null
+   */
+  public attachReceiver(receiver: WebSocketFrameReceiver | null): void {
+    this.receiver = receiver
   }
 
   /**
    * Reads one frame, giving up on the stream after any protocol error
-   * @param context unused here
+   * @param context pipeline context for direct delivery and errors
    * @param input bytes gathered so far
    * @param out where finished frames go
    */
@@ -167,6 +218,12 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   ): void {
     if (this.failed || this.closed) {
       input.skipBytes(input.readableBytes)
+      return
+    }
+
+    const receiver = this.receiver
+    if (receiver !== null) {
+      this.decodeDirect(context, input, out, receiver)
       return
     }
 
@@ -212,12 +269,207 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   }
 
   /**
+   * Decodes frames straight into the attached receiver without frame wrapper allocations
+   * @param context pipeline context for error forwarding and state checks
+   * @param input bytes gathered so far
+   * @param out receives close frames
+   * @param receiver direct frame callback
+   */
+  private decodeDirect(
+    context: HandlerContext,
+    input: ByteBuf,
+    out: WebSocketFrame[],
+    receiver: WebSocketFrameReceiver,
+  ): void {
+    for (;;) {
+      let status: 'none' | 'frame' | 'close'
+      try {
+        status = this.readDirectFrame(input, out)
+      } catch (error) {
+        this.failed = true
+        this.fragmentCount = 0
+        this.directBytes = null
+        input.skipBytes(input.readableBytes)
+        throw error
+      }
+
+      if (status === 'none') {
+        this.markExhausted()
+        return
+      }
+
+      if (status === 'close') {
+        if (input.isReadable()) input.skipBytes(input.readableBytes)
+        return
+      }
+
+      const payloadBytes = this.directBytes
+      const payloadStart = this.directStart
+      const payloadLength = this.directLength
+      const ascii = this.directAscii
+      const opcode = this.head.opcode
+      const finalFragment = this.head.finalFragment
+      this.directBytes = null
+
+      if (payloadBytes !== null) {
+        try {
+          receiver(
+            opcode,
+            finalFragment,
+            payloadBytes,
+            payloadStart,
+            payloadLength,
+            ascii,
+          )
+        } catch (error) {
+          context.fireExceptionCaught(error)
+        }
+      }
+
+      if (
+        this.isRemoved ||
+        this.isClosed(context.channel) ||
+        context.channel.isReadPaused
+      ) {
+        return
+      }
+    }
+  }
+
+  /**
+   * Reads and validates one frame into the direct staging fields, or pushes close to out
+   * @param input bytes gathered so far
+   * @param out receives close frames
+   */
+  private readDirectFrame(
+    input: ByteBuf,
+    out: WebSocketFrame[],
+  ): 'none' | 'frame' | 'close' {
+    const length = this.parseFrameHeader(input)
+    if (length < 0) return 'none'
+
+    const start = input.readerIndex
+    const bytes = input.array
+    const at = input.arrayOffset + start
+    const head = this.head
+    const extended = this.extendedLength
+    const headerLength = this.headerLength
+    const final = head.finalFragment
+    const opcode = head.opcode
+
+    let payloadBytes: Uint8Array
+    let payloadStart: number
+    let ascii = length === 0
+
+    if (this.inPlace) {
+      payloadBytes = bytes
+      payloadStart = at + headerLength
+      if (head.masked && length > 0) {
+        if (opcode === WebSocketOpcode.TEXT && final && !this.textual) {
+          ascii = WebSocketMask.shared.unmaskTextInPlace(
+            bytes,
+            at + 2 + extended,
+            length,
+          )
+        } else {
+          WebSocketMask.shared.unmaskBinaryInPlace(
+            bytes,
+            at + 2 + extended,
+            length,
+          )
+        }
+      }
+
+      input.readerIndex = start + headerLength + length
+    } else if (!head.masked) {
+      input.readerIndex = start + headerLength
+      payloadBytes = input.readBytes(length)
+      payloadStart = 0
+    } else {
+      payloadBytes = WebSocketMask.shared.unmask(
+        bytes,
+        at + 2 + extended,
+        length,
+      )
+      payloadStart = 0
+      input.readerIndex = start + headerLength + length
+    }
+
+    this.advanceFragmentState(opcode, final, length)
+
+    if (opcode === WebSocketOpcode.TEXT) {
+      if (!(ascii && final && !this.textual)) {
+        this.validator.checkText(
+          payloadBytes.subarray(payloadStart, payloadStart + length),
+          final,
+          this.textual,
+        )
+      }
+
+      this.textual = !final
+    } else if (opcode === WebSocketOpcode.CONTINUATION) {
+      if (this.textual) {
+        this.validator.checkText(
+          payloadBytes.subarray(payloadStart, payloadStart + length),
+          final,
+          this.textual,
+        )
+        this.textual = !final
+      }
+    } else if (opcode === WebSocketOpcode.CLOSE) {
+      out.push(
+        this.createClose(
+          payloadBytes.subarray(payloadStart, payloadStart + length),
+        ),
+      )
+      return 'close'
+    }
+
+    this.directBytes = payloadBytes
+    this.directStart = payloadStart
+    this.directLength = length
+    this.directAscii = ascii
+    return 'frame'
+  }
+
+  /**
    * Waits for the whole frame before reading anything, or returns null
    * @param input bytes gathered so far
    */
   private readFrame(input: ByteBuf): WebSocketFrame | null {
+    const length = this.parseFrameHeader(input)
+    if (length < 0) return null
+
+    const start = input.readerIndex
+    const bytes = input.array
+    const at = input.arrayOffset + start
+    const head = this.head
+    const extended = this.extendedLength
+    const headerLength = this.headerLength
+
+    input.readerIndex = start + 2 + extended
+    if (this.inPlace) return this.sliceFrame(head, input, length)
+    if (!head.masked) {
+      const payload = input.readBytes(length)
+      return this.createFrame(head, ByteBuf.wrap(payload), payload, false)
+    }
+
+    const payload = WebSocketMask.shared.unmask(
+      bytes,
+      at + 2 + extended,
+      length,
+    )
+    input.readerIndex = start + headerLength + length
+    return this.createFrame(head, ByteBuf.wrap(payload), payload, false)
+  }
+
+  /**
+   * Parses and validates the next frame header and returns its payload length, or -1
+   * @param input bytes gathered so far
+   */
+  private parseFrameHeader(input: ByteBuf): number {
     const readable = input.readableBytes
-    if (readable < 2) return null
+    if (readable < 2) return -1
 
     const start = input.readerIndex
     const bytes = input.array
@@ -238,7 +490,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     const shortLength = head.shortLength
     const extended = shortLength === 126 ? 2 : shortLength === 127 ? 8 : 0
     const headerLength = 2 + extended + (head.masked ? 4 : 0)
-    if (readable < headerLength) return null
+    if (readable < headerLength) return -1
 
     let length: number
     if (shortLength < 126) {
@@ -294,22 +546,11 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
       )
     }
 
-    if (readable < headerLength + length) return null
+    if (readable < headerLength + length) return -1
 
-    input.readerIndex = start + 2 + extended
-    if (this.inPlace) return this.sliceFrame(head, input, length)
-    if (!head.masked) {
-      const payload = input.readBytes(length)
-      return this.createFrame(head, ByteBuf.wrap(payload), payload, false)
-    }
-
-    const payload = WebSocketMask.shared.unmask(
-      bytes,
-      at + 2 + extended,
-      length,
-    )
-    input.readerIndex = start + headerLength + length
-    return this.createFrame(head, ByteBuf.wrap(payload), payload, false)
+    this.extendedLength = extended
+    this.headerLength = headerLength
+    return length
   }
 
   /**
@@ -325,11 +566,26 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   ): WebSocketFrame {
     let ascii = length === 0
     if (head.masked) {
-      ascii = WebSocketMask.shared.unmaskInPlace(
-        input.array,
-        input.arrayOffset + input.readerIndex,
-        length,
-      )
+      if (length > 0) {
+        if (
+          head.opcode === WebSocketOpcode.TEXT &&
+          head.finalFragment &&
+          !this.textual
+        ) {
+          ascii = WebSocketMask.shared.unmaskTextInPlace(
+            input.array,
+            input.arrayOffset + input.readerIndex,
+            length,
+          )
+        } else {
+          WebSocketMask.shared.unmaskBinaryInPlace(
+            input.array,
+            input.arrayOffset + input.readerIndex,
+            length,
+          )
+        }
+      }
+
       input.skipBytes(4)
     }
 
@@ -353,6 +609,30 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
   }
 
   /**
+   * Updates fragmentation counters for non-control frames
+   * @param opcode four bit frame opcode
+   * @param final whether the FIN bit is set
+   * @param length payload byte count
+   */
+  private advanceFragmentState(
+    opcode: number,
+    final: boolean,
+    length: number,
+  ): void {
+    if (WebSocketFrameValidator.isControl(opcode)) return
+
+    this.fragmented = !final
+    this.messagePayloadLength = final ? 0 : this.messagePayloadLength + length
+    if (final) {
+      this.fragmentCount = 0
+    } else if (opcode === WebSocketOpcode.CONTINUATION) {
+      this.fragmentCount += 1
+    } else {
+      this.fragmentCount = 1
+    }
+  }
+
+  /**
    * Wraps the payload in the right frame class and updates the fragment state
    * @param head unpacked header bits
    * @param content payload, already unmasked
@@ -366,20 +646,7 @@ export class WebSocketFrameDecoder extends ByteToMessageDecoder<WebSocketFrame> 
     ascii: boolean,
   ): WebSocketFrame {
     const final = head.finalFragment
-
-    if (!WebSocketFrameValidator.isControl(head.opcode)) {
-      this.fragmented = !final
-      this.messagePayloadLength = final
-        ? 0
-        : this.messagePayloadLength + content.readableBytes
-      if (final) {
-        this.fragmentCount = 0
-      } else if (head.opcode === WebSocketOpcode.CONTINUATION) {
-        this.fragmentCount += 1
-      } else {
-        this.fragmentCount = 1
-      }
-    }
+    this.advanceFragmentState(head.opcode, final, content.readableBytes)
 
     switch (head.opcode) {
       case WebSocketOpcode.TEXT:

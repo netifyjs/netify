@@ -11,6 +11,7 @@ import type {
   RuntimeWebSocketHandler,
 } from '../../../types/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
+import type { NodeChannelTransport } from '../transport/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'
 
 /**
@@ -42,6 +43,11 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * Outbound writer backing the channel
    */
   private readonly outbound: Outbound
+
+  /**
+   * Transport adapter tracking socket backpressure and closure
+   */
+  private readonly transport: NodeChannelTransport
 
   /**
    * Underlying Node socket
@@ -98,6 +104,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * @param remoteAddress peer IP
    * @param channel Netify channel with frame codecs installed
    * @param outbound outbound writer beneath the channel
+   * @param transport transport adapter beneath the channel
    * @param raw Node socket beneath the channel
    * @param server owning server
    * @param handler WebSocket protocol settings and callbacks
@@ -107,6 +114,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     remoteAddress: string,
     channel: Channel,
     outbound: Outbound,
+    transport: NodeChannelTransport,
     raw: net.Socket,
     server: NodeWebSocketServer<T>,
     handler: RuntimeWebSocketHandler<T>,
@@ -115,6 +123,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     this.remoteAddress = remoteAddress
     this.channel = channel
     this.outbound = outbound
+    this.transport = transport
     this.raw = raw
     this.server = server
     this.handler = handler
@@ -139,7 +148,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public get isWritable(): boolean {
     if (this.state !== 1) return false
-    if (!this.channel.isWritable || this.raw.writableNeedDrain) return false
+    if (!this.channel.isWritable || this.transport.isBackpressured) return false
 
     const limit = this.handler.backpressureLimit
     if (limit > 0 && this.queuedBytes() >= limit) return false
@@ -173,11 +182,12 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   /**
    * Sends a UTF-8 text WebSocket message
    * @param text message text
+   * @param byteLength optional precomputed UTF-8 byte length
    */
-  public sendText(text: string): number {
+  public sendText(text: string, byteLength?: number): number {
     if (this.state !== 1) return 0
 
-    const size = Buffer.byteLength(text, 'utf8')
+    const size = byteLength ?? Buffer.byteLength(text, 'utf8')
     if (!this.checkBackpressure(size)) return 0
 
     const wire = NodeWebSocketWire.shared
@@ -191,6 +201,15 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
 
     this.channel.sendShared(wire.encodeText(text, size))
     return this.deliveryStatus(size)
+  }
+
+  /**
+   * Sends a UTF-8 text WebSocket message using a precomputed UTF-8 byte length
+   * @param text message text
+   * @param byteLength exact UTF-8 byte length
+   */
+  public sendTextSized(text: string, byteLength: number): number {
+    return this.sendText(text, byteLength)
   }
 
   /**
@@ -243,7 +262,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
 
     const frameSize = 2 + payload.byteLength
     if (!this.checkBackpressure(frameSize)) return
-    if (!this.channel.isWritable || this.raw.writableNeedDrain) return
+    if (!this.channel.isWritable || this.transport.isBackpressured) return
 
     const limit = this.handler.backpressureLimit
     if (limit > 0 && this.queuedBytes() + frameSize > limit) return
@@ -280,7 +299,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     if (this.state === 3) return
 
     this.state = 3
-    this.raw.destroy()
+    this.transport.terminate()
     this.finishClose(this.closeCode, this.closeReason)
   }
 
@@ -335,7 +354,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     const channelBuffered = this.channel.isReading
       ? 0
       : this.channel.pendingBytes
-    const socketBuffered = this.raw.writableNeedDrain
+    const socketBuffered = this.transport.isBackpressured
       ? this.raw.writableLength
       : 0
 
@@ -459,7 +478,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   private queuedBytes(): number {
     return (
       this.channel.pendingBytes +
-      (this.raw.writableNeedDrain ? this.raw.writableLength : 0)
+      (this.transport.isBackpressured ? this.raw.writableLength : 0)
     )
   }
 
@@ -488,7 +507,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * @param payloadBytes payload length
    */
   private deliveryStatus(payloadBytes: number): number {
-    if (!this.channel.isWritable || this.raw.writableNeedDrain) return -1
+    if (!this.channel.isWritable || this.transport.isBackpressured) return -1
 
     return payloadBytes > 0 ? payloadBytes : 1
   }

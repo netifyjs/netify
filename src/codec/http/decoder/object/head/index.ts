@@ -136,6 +136,7 @@ export class HttpHeadBytes {
     let codings: string | null = null
     let hosts = 0
     let hostValue: string | null = null
+    let hasUpgrade = false
 
     while (cursor < limit) {
       const absStart = base + cursor
@@ -197,7 +198,7 @@ export class HttpHeadBytes {
           lengths === null &&
           codings === null &&
           message instanceof HttpRequest &&
-          !headers.hasConnection
+          !hasUpgrade
         ) {
           HttpFraming.shared.validateHost(message, hosts, hostValue)
           out.push(message)
@@ -269,10 +270,12 @@ export class HttpHeadBytes {
             : HttpHeadBytes.bytes.utf8Slice(bytes, valueStart, valueEnd)
       const nameLength = colon - absStart
       const firstByte = bytes[absStart] ?? 0
+      const headerNames = HttpHeaderNames.shared
       let name: string
       let key: string
+      let bit: number
       if (hasUpper) {
-        const known = HttpHeaderNames.shared.matchUpper(
+        const known = headerNames.matchUpper(
           bytes,
           absStart,
           nameLength,
@@ -281,18 +284,16 @@ export class HttpHeadBytes {
         if (known !== null) {
           name = known[0]
           key = known[1]
+          bit = known[2]
         } else {
           name = HttpHeadBytes.bytes.latin1Slice(bytes, absStart, colon)
           key = name.toLowerCase()
+          bit = -1
         }
       } else {
-        name = HttpHeaderNames.shared.matchLower(
-          bytes,
-          absStart,
-          colon,
-          firstByte,
-        )
+        name = headerNames.matchLower(bytes, absStart, colon, firstByte)
         key = name
+        bit = headerNames.lastBit
       }
 
       headerCount += 1
@@ -303,7 +304,7 @@ export class HttpHeadBytes {
         )
       }
 
-      headers.appendParsed(key, name, value, ascii)
+      headers.appendParsed(key, name, value, ascii, bit)
       if (key === 'host') {
         hosts += 1
         hostValue = value
@@ -311,6 +312,8 @@ export class HttpHeadBytes {
         lengths = lengths === null ? value : `${lengths},${value}`
       } else if (key === 'transfer-encoding') {
         codings = codings === null ? value : `${codings},${value}`
+      } else if (key === 'upgrade') {
+        hasUpgrade = true
       }
 
       cursor = lf + 1

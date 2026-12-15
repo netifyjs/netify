@@ -173,6 +173,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     const maxFrameLength = this.maxFrameLength
     const channel = context.channel
     const openBefore = channel.isOpen
+    const version = this.cumulationVersion
 
     let at = start
     let frame = this.spare
@@ -213,7 +214,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
         return true
       }
 
-      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+      if (this.isRemoved || this.hasCumulationChanged(version)) {
         this.park(frame)
         return true
       }
@@ -252,6 +253,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
     const maxFrameLength = this.maxFrameLength
     const channel = context.channel
     const openBefore = channel.isOpen
+    const version = this.cumulationVersion
 
     let at = start
     let frame = this.spare
@@ -299,7 +301,7 @@ export class LengthFieldBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> 
         return true
       }
 
-      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+      if (this.isRemoved || this.hasCumulationChanged(version)) {
         this.park(frame)
         return true
       }

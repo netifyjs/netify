@@ -227,7 +227,7 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
     const kind = syntax.classifyValue(text)
     if (kind === 0) throw new TypeError('Header value is invalid')
 
-    this.pushChecked(key, name, text, kind === 1)
+    this.pushChecked(key, name, text, kind === 1, syntax.bitOf(key))
     return this
   }
 
@@ -242,7 +242,7 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
     const kind = syntax.classifyValue(value)
     if (kind === 0) throw new TypeError('Header value is invalid')
 
-    this.pushChecked(key, name, value, kind === 1)
+    this.pushChecked(key, name, value, kind === 1, syntax.bitOf(key))
     return this
   }
 
@@ -252,14 +252,18 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name original header spelling
    * @param value trimmed header value
    * @param ascii true if every byte of value is 7-bit ASCII
+   * @param bit optional precomputed special header bit
    */
   public appendParsed(
     key: string,
     name: string,
     value: string,
     ascii: boolean,
+    bit?: number,
   ): void {
-    this.pushChecked(key, name, value, ascii)
+    const resolvedBit =
+      bit !== undefined && bit >= 0 ? bit : HeaderSyntax.shared.bitOf(key)
+    this.pushChecked(key, name, value, ascii, resolvedBit)
   }
 
   /**
@@ -275,10 +279,15 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
       const kind = syntax.classifyValue(text)
       if (kind === 0) throw new TypeError('Header value is invalid')
 
+      const bit = syntax.bitOf(key)
       const keys = this.keys
+      if (keys.length === 0) {
+        this.pushChecked(key, name, text, kind === 1, bit)
+        return this
+      }
+
       const headerNames = this.headerNames
       const values = this.values
-      const bit = syntax.bitOf(key)
       if (bit === 0 || (this.special & bit) !== 0) {
         let replaced = false
         let delta = 0
@@ -316,7 +325,7 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
         }
       }
 
-      this.pushChecked(key, name, text, kind === 1)
+      this.pushChecked(key, name, text, kind === 1, bit)
       return this
     }
 
@@ -458,17 +467,19 @@ export class HttpHeaders implements Iterable<HeaderEntry> {
    * @param name original header spelling
    * @param value header value
    * @param ascii true if every character of value is 7-bit ASCII
+   * @param bit precomputed special header bit
    */
   private pushChecked(
     key: string,
     name: string,
     value: string,
     ascii: boolean,
+    bit: number,
   ): void {
     this.keys.push(key)
     this.headerNames.push(name)
     this.values.push(value)
-    this.special |= HeaderSyntax.shared.bitOf(key)
+    this.special |= bit
     if (this.wireSize >= 0) {
       this.wireSize = ascii
         ? this.wireSize + name.length + value.length + 4

@@ -221,21 +221,18 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     const channel = context.channel
     const bytes = input.array
     const base = input.arrayOffset
-    const limit = input.writerIndex
-    const absLimit = base + limit
+    const end = input.writerIndex
+    const absLimit = base + end
+    const version = this.cumulationVersion
 
+    let at = input.readerIndex
+    let searched = this.searched
     let frame = this.spare
     this.spare = null
 
-    for (;;) {
-      const start = input.readerIndex
-      const readable = limit - start
-      if (readable === 0) {
-        this.park(frame)
-        return
-      }
-
-      const from = start + Math.min(this.searched, readable)
+    while (at < end) {
+      const readable = end - at
+      const from = at + (searched < readable ? searched : readable)
       const absIndex = BufferSearch.shared.byte(
         bytes,
         byte,
@@ -243,14 +240,23 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
         absLimit,
       )
       if (absIndex === -1) {
+        this.searched = readable
         this.park(frame)
-        this.overflow(input)
+        if (readable > max) {
+          throw new DecoderError('Frame is too large')
+        }
+
+        this.markExhausted()
         return
       }
 
-      this.searched = 0
+      if (searched !== 0) {
+        searched = 0
+        this.searched = 0
+      }
+
       const index = absIndex - base
-      const frameLength = index - start
+      const frameLength = index - at
       if (frameLength > max) {
         this.park(frame)
         throw new DecoderError('Frame is too large')
@@ -262,21 +268,26 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
 
       const slice = frame ?? this.createPooledFrame(sliceLength)
       frame = null
-      slice.rebindSlice(bytes, base + start, sliceLength)
+      slice.rebindSlice(bytes, base + at, sliceLength)
       context.fireChannelRead(slice)
       if (slice.releaseInline()) frame = slice
       else this.detachTail(bytes)
 
-      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+      at = next
+      if (this.isRemoved || this.hasCumulationChanged(version)) {
         this.park(frame)
         return
       }
 
-      if (next < limit && channel.isReadPaused && channel.isActive) {
+      if (at < end && channel.isReadPaused && channel.isActive) {
         this.park(frame)
         return
       }
     }
+
+    this.searched = searched
+    this.park(frame)
+    this.markExhausted()
   }
 
   /**
@@ -287,35 +298,42 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
   private decodeLinesDirect(context: HandlerContext, input: ByteBuf): void {
     const max = this.maxFrameLength
     const strip = this.stripDelimiter
+    const tail = this.tail
     const channel = context.channel
     const bytes = input.array
     const base = input.arrayOffset
-    const limit = input.writerIndex
-    const absLimit = base + limit
+    const end = input.writerIndex
+    const absLimit = base + end
+    const version = this.cumulationVersion
 
+    let at = input.readerIndex
+    let searched = this.searched
     let frame = this.spare
     this.spare = null
 
-    for (;;) {
-      const start = input.readerIndex
-      const readable = limit - start
-      if (readable === 0) {
-        this.park(frame)
-        return
-      }
-
-      const from = start + Math.min(this.searched, readable)
+    while (at < end) {
+      const readable = end - at
+      const from = at + (searched < readable ? searched : readable)
       const absLf = BufferSearch.shared.byte(bytes, 10, base + from, absLimit)
       if (absLf === -1) {
+        this.searched = readable
         this.park(frame)
-        this.overflow(input)
+        if (readable - tail > max) {
+          throw new DecoderError('Frame is too large')
+        }
+
+        this.markExhausted()
         return
       }
 
-      this.searched = 0
+      if (searched !== 0) {
+        searched = 0
+        this.searched = 0
+      }
+
       const lf = absLf - base
-      const crlf = lf > start && bytes[absLf - 1] === 13
-      const frameLength = (crlf ? lf - 1 : lf) - start
+      const crlf = lf > at && bytes[absLf - 1] === 13
+      const frameLength = (crlf ? lf - 1 : lf) - at
       const delimiterLength = crlf ? 2 : 1
       if (frameLength > max) {
         this.park(frame)
@@ -328,21 +346,26 @@ export class DelimiterBasedFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
 
       const slice = frame ?? this.createPooledFrame(sliceLength)
       frame = null
-      slice.rebindSlice(bytes, base + start, sliceLength)
+      slice.rebindSlice(bytes, base + at, sliceLength)
       context.fireChannelRead(slice)
       if (slice.releaseInline()) frame = slice
       else this.detachTail(bytes)
 
-      if (this.isRemoved || this.hasCumulationChanged(input, bytes, limit)) {
+      at = next
+      if (this.isRemoved || this.hasCumulationChanged(version)) {
         this.park(frame)
         return
       }
 
-      if (next < limit && channel.isReadPaused && channel.isActive) {
+      if (at < end && channel.isReadPaused && channel.isActive) {
         this.park(frame)
         return
       }
     }
+
+    this.searched = searched
+    this.park(frame)
+    this.markExhausted()
   }
 
   /**

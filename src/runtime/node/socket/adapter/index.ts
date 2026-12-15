@@ -15,6 +15,11 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
   public data: T
 
   /**
+   * Writes retain passed buffers after returning
+   */
+  public readonly asyncWrite: boolean
+
+  /**
    * Underlying Node socket
    */
   private readonly raw: net.Socket
@@ -25,12 +30,28 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
   private backpressured: boolean
 
   /**
+   * Whether the writable side of the socket is still open
+   */
+  private writableOpen: boolean
+
+  /**
    * @param raw Node TCP, Unix or TLS socket
    */
   public constructor(raw: net.Socket) {
     this.raw = raw
     this.data = undefined as T
+    this.asyncWrite = true
     this.backpressured = false
+    this.writableOpen = !raw.destroyed && raw.writable
+
+    if (this.writableOpen) {
+      const markClosed = (): void => {
+        this.writableOpen = false
+      }
+      raw.once('close', markClosed)
+      raw.once('finish', markClosed)
+      raw.once('error', markClosed)
+    }
   }
 
   /**
@@ -61,7 +82,7 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
    * @param length byte count to write
    */
   public write(bytes: Uint8Array, offset?: number, length?: number): number {
-    if (this.raw.destroyed || !this.raw.writable) return -1
+    if (!this.writableOpen) return -1
     if (this.backpressured) return 0
 
     if (offset === undefined && length === undefined) {
@@ -97,7 +118,7 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
    * @param bytes immutable payload to transmit
    */
   public writeOwned(bytes: Uint8Array): number {
-    if (this.raw.destroyed || !this.raw.writable) return -1
+    if (!this.writableOpen) return -1
 
     const length = bytes.length
     if (length === 0) return 0
@@ -110,9 +131,24 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
   }
 
   /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  public cork(): void {
+    this.raw.cork()
+  }
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  public uncork(): void {
+    this.raw.uncork()
+  }
+
+  /**
    * Half-closes the writable side of the socket
    */
   public end(): void {
+    this.writableOpen = false
     this.raw.end()
   }
 
@@ -120,6 +156,7 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
    * Immediately destroys the socket
    */
   public terminate(): void {
+    this.writableOpen = false
     this.raw.destroy()
   }
 

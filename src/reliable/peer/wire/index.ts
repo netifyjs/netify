@@ -1,3 +1,4 @@
+import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import type { Lane, Outgoing } from '../../lane/index.ts'
 import {
   PacketKind,
@@ -19,6 +20,26 @@ import type { CongestionWindow } from '../window/index.ts'
  * @class
  */
 export class PacketWire {
+  /**
+   * Size of each shared bump slab for unencrypted outgoing packets
+   */
+  private static readonly slabSize: number = 8192
+
+  /**
+   * Largest unencrypted packet taken from the shared bump slab
+   */
+  private static readonly slabLimit: number = 4096
+
+  /**
+   * Current shared bump slab for unencrypted outgoing packets
+   */
+  private static slab: Uint8Array = new Uint8Array(PacketWire.slabSize)
+
+  /**
+   * Next free byte offset in the current bump slab
+   */
+  private static slabOffset = 0
+
   /**
    * Last time anything went to this peer
    */
@@ -362,7 +383,7 @@ export class PacketWire {
     }
 
     scratch[offset++] = value
-    scratch.set(message.payload, offset)
+    ByteBuf.copyBytes(message.payload, 0, scratch, offset, length)
     this.cursor = offset + length
     this.window.tokens -= size + length
     if (!reliable) return
@@ -434,7 +455,7 @@ export class PacketWire {
     const cipher = this.owner.cipher
     const packet =
       cipher === null
-        ? scratch.slice(0, this.cursor)
+        ? PacketWire.copyPacket(scratch, this.cursor)
         : cipher.seal(scratch, this.cursor)
     out.push(packet)
     this.stats.bytesSent += packet.length
@@ -448,5 +469,29 @@ export class PacketWire {
     this.cursor = 0
     this.lastSentAt = now
     this.stats.packetsSent += 1
+  }
+
+  /**
+   * Copies a finished plain packet into an immutable slice from the bump slab
+   * @param source scratch buffer holding the packet
+   * @param length packet length in bytes
+   */
+  private static copyPacket(source: Uint8Array, length: number): Uint8Array {
+    if (length > PacketWire.slabLimit) {
+      const packet = Buffer.allocUnsafe(length)
+      ByteBuf.copyBytes(source, 0, packet, 0, length)
+      return packet
+    }
+
+    if (PacketWire.slabOffset + length > PacketWire.slabSize) {
+      PacketWire.slab = Buffer.allocUnsafe(PacketWire.slabSize)
+      PacketWire.slabOffset = 0
+    }
+
+    const start = PacketWire.slabOffset
+    PacketWire.slabOffset = start + length
+    const packet = PacketWire.slab.subarray(start, start + length)
+    ByteBuf.copyBytes(source, 0, packet, 0, length)
+    return packet
   }
 }

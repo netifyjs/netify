@@ -1,4 +1,5 @@
-import { ByteBuf } from '../../../buffer/index.ts'
+import { ByteBuf } from '../../../buffer/bytes/index.ts'
+import { BufferText } from '../../../buffer/text/index.ts'
 import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { ShardBytesListener } from '../bytes/index.ts'
@@ -46,11 +47,6 @@ export class RelayWire {
    * Most record heads kept for raw bytes topics
    */
   private static readonly headLimit: number = 256
-
-  /**
-   * Turns topics into bytes
-   */
-  private static readonly encoder: TextEncoder = new TextEncoder()
 
   /**
    * This shard
@@ -181,7 +177,7 @@ export class RelayWire {
    */
   public onBytes(topic: string, listener: ShardBytesListener): void {
     this.routes.set(topic, {
-      name: RelayWire.encoder.encode(topic),
+      name: BufferText.shared.encode(topic),
       listener,
     })
     this.routeList = [...this.routes.values()]
@@ -227,7 +223,7 @@ export class RelayWire {
     } else {
       head = this.heads.get(topic)
       if (head === undefined) {
-        const name = RelayWire.encoder.encode(topic)
+        const name = BufferText.shared.encode(topic)
         if (name.length > 0xffff) throw new RangeError('Topic is too long')
 
         head = new Uint8Array(name.length + 6)

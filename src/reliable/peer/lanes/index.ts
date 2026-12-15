@@ -1,4 +1,5 @@
-import { ByteBuf } from '../../../buffer/index.ts'
+import { ByteBuf } from '../../../buffer/bytes/index.ts'
+import { BufferText } from '../../../buffer/text/index.ts'
 import { Lane, type LaneLimits, type LaneOptions } from '../../lane/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
 import type { PeerOptions } from '../options/index.ts'
@@ -8,11 +9,6 @@ import type { PeerOptions } from '../options/index.ts'
  * @class
  */
 export class LaneSet {
-  /**
-   * Turns strings into bytes
-   */
-  private static readonly encoder: TextEncoder = new TextEncoder()
-
   /**
    * Send and receive state per lane
    */
@@ -214,7 +210,7 @@ export class LaneSet {
    */
   private static bytesOf(content: ByteBuf | Uint8Array | string): Uint8Array {
     if (content instanceof ByteBuf) return content.toUint8Array()
-    if (typeof content === 'string') return LaneSet.encoder.encode(content)
+    if (typeof content === 'string') return BufferText.shared.encode(content)
 
     return content
   }

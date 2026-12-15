@@ -288,16 +288,21 @@ export class WebSocketBootstrap {
          * Hands each message to the pipeline as a frame
          * @param socket the socket
          * @param message text or binary
+         * @param byteLength optional precomputed UTF-8 byte length
          */
         message: (
           socket: RuntimeWebSocket<WebSocketState>,
           message: string | Uint8Array,
+          byteLength?: number,
         ): void => {
           const channel = socket.data.channel
           if (channel === null) return
 
-          if (typeof message === 'string') channel.receiveText(message)
-          else channel.receiveBinary(message)
+          if (typeof message === 'string') {
+            channel.receiveText(message, byteLength)
+          } else {
+            channel.receiveBinary(message)
+          }
         },
         /**
          * Passes pings on as frames if asked to

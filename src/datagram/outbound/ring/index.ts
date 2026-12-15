@@ -33,12 +33,14 @@ export class PacketRing {
    * @param oldPackets current payload ring
    * @param oldRecipients current recipient ring
    * @param oldLent current lent flags
+   * @param oldOwned current ownership flags
    * @param head ring index of the oldest waiting packet
    */
   public grow(
     oldPackets: Uint8Array[],
     oldRecipients: (PacketAddress | null)[],
     oldLent: boolean[],
+    oldOwned: boolean[],
     head: number,
   ): PacketRingGrowth {
     const oldLength = oldPackets.length
@@ -47,18 +49,21 @@ export class PacketRing {
     const packets = new Array<Uint8Array>(nextLength).fill(PacketRing.gone)
     const recipients = new Array<PacketAddress | null>(nextLength).fill(null)
     const lent = new Array<boolean>(nextLength).fill(false)
+    const owned = new Array<boolean>(nextLength).fill(false)
     const tail = oldLength - head
 
     for (let index = 0; index < tail; index++) {
       packets[index] = oldPackets[head + index] ?? PacketRing.gone
       recipients[index] = oldRecipients[head + index] ?? null
       lent[index] = oldLent[head + index] ?? false
+      owned[index] = oldOwned[head + index] ?? false
     }
 
     for (let index = 0; index < head; index++) {
       packets[tail + index] = oldPackets[index] ?? PacketRing.gone
       recipients[tail + index] = oldRecipients[index] ?? null
       lent[tail + index] = oldLent[index] ?? false
+      owned[tail + index] = oldOwned[index] ?? false
     }
 
     return {
@@ -75,6 +80,10 @@ export class PacketRing {
        */
       lent,
       /**
+       * Expanded ownership flags
+       */
+      owned,
+      /**
        * Bitmask for the expanded ring capacity
        */
       mask: nextLength - 1,
@@ -85,6 +94,7 @@ export class PacketRing {
    * Copies lent payloads still waiting
    * @param packets payload ring
    * @param lent lent flags
+   * @param owned ownership flags
    * @param head ring index of the oldest waiting packet
    * @param count packets waiting in the ring
    * @param mask bitmask for wrapping ring indices
@@ -92,6 +102,7 @@ export class PacketRing {
   public keep(
     packets: Uint8Array[],
     lent: boolean[],
+    owned: boolean[],
     head: number,
     count: number,
     mask: number,
@@ -102,6 +113,7 @@ export class PacketRing {
       if (lent[slot] === true && bytes !== undefined) {
         packets[slot] = bytes.slice()
         lent[slot] = false
+        owned[slot] = true
       }
 
       slot = (slot + 1) & mask

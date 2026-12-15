@@ -25,6 +25,16 @@ type Latin1SliceMethod = (
 ) => string
 
 /**
+ * Native Buffer method for writing Latin-1 strings
+ */
+type Latin1WriteMethod = (
+  this: Uint8Array,
+  text: string,
+  offset: number,
+  length: number,
+) => number
+
+/**
  * Native Buffer method for copying byte ranges
  */
 type ByteCopyMethod = (
@@ -53,6 +63,11 @@ type BufferPrototypeMethods = {
    * Decodes Latin-1 directly from a byte array
    */
   readonly latin1Slice?: Latin1SliceMethod
+
+  /**
+   * Encodes Latin-1 directly into a byte array
+   */
+  readonly latin1Write?: Latin1WriteMethod
 
   /**
    * Copies bytes natively between arrays
@@ -86,6 +101,11 @@ export class NativeBytes {
   public readonly latin1Slice: Latin1SliceMethod | null
 
   /**
+   * Native Buffer latin1Write helper, or null
+   */
+  public readonly latin1Write: Latin1WriteMethod | null
+
+  /**
    * Native Buffer copy helper, or null
    */
   public readonly copy: ByteCopyMethod | null
@@ -98,6 +118,7 @@ export class NativeBytes {
     this.utf8Slice = methods.utf8Slice ?? null
     this.utf8Write = methods.utf8Write ?? null
     this.latin1Slice = methods.latin1Slice ?? null
+    this.latin1Write = methods.latin1Write ?? null
     this.copy = methods.copy ?? null
   }
 }

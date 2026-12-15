@@ -114,9 +114,10 @@ export class WebSocketChannel extends Channel {
   /**
    * Hands a text message to the pipeline, in a reused frame if it can
    * @param text the message
+   * @param byteLength optional precomputed UTF-8 byte length
    */
-  public receiveText(text: string): void {
-    const size = Buffer.byteLength(text, 'utf8')
+  public receiveText(text: string, byteLength?: number): void {
+    const size = byteLength ?? Buffer.byteLength(text, 'utf8')
     this.sender.noteTextSize(text, size)
     try {
       if (!this.pooled || this.isReadPaused || this.isReading) {

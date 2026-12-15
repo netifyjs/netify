@@ -543,6 +543,13 @@ export class Channel {
   public sendShared(bytes: Uint8Array): void {
     if (this.finished) return
 
+    const stream = this.streamOutbound
+    if (stream !== null) {
+      stream.writeShared(bytes)
+      stream.flush()
+      return
+    }
+
     if (this.outbound.writeShared === undefined) {
       this.send(bytes)
       return
@@ -703,8 +710,10 @@ export class Channel {
   public receiveBytes(bytes: Uint8Array): void {
     if (this.finished) return
 
+    const size = bytes.length
+    this.received += size
     if (this.pauses > 0 || this.reading) {
-      this.receive(ByteBuf.wrap(bytes), bytes.length)
+      this.hold(ByteBuf.wrap(bytes), size)
       return
     }
 
@@ -712,7 +721,7 @@ export class Channel {
     this.inbound = null
     ByteBuf.wrapInto(bytes, buffer, ByteBuf.defaultMaxCapacity)
 
-    this.receive(buffer, bytes.length)
+    this.read(buffer, null, true)
     if (
       this.pauses === 0 &&
       buffer.pooled &&
@@ -802,17 +811,20 @@ export class Channel {
     resume: (() => void) | null,
     complete: boolean,
   ): void {
-    const outbound = this.outbound
+    const stream = this.streamOutbound
+    const outbound = stream === null ? this.outbound : null
 
     this.reading = true
     FlushScheduler.shared.enter()
-    outbound.reading(true)
+    if (stream !== null) stream.reading(true)
+    else outbound?.reading(true)
     try {
       if (resume === null) this.pipeline.fireChannelRead(message)
       else resume()
       if (complete && !this.finished) this.pipeline.fireChannelReadComplete()
     } finally {
-      outbound.reading(false)
+      if (stream !== null) stream.reading(false)
+      else outbound?.reading(false)
       FlushScheduler.shared.leave()
       this.reading = false
       if (

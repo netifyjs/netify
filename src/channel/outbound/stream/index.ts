@@ -36,6 +36,21 @@ type OwnedTransport = Transport & {
 }
 
 /**
+ * Transport guaranteed to expose cork and uncork
+ */
+type CorkTransport = Transport & {
+  /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  cork(): void
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  uncork(): void
+}
+
+/**
  * Outgoing bytes of a stream socket, sent in as few writes as it can
  * @class
  */
@@ -73,9 +88,29 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private static readonly unstaged: Uint8Array = new Uint8Array(0)
 
   /**
+   * Size of each non-rewinding slab for asynchronous transports
+   */
+  private static readonly bumpSlabSize = 32 * 1024
+
+  /**
+   * Active non-rewinding slab for asynchronous transports
+   */
+  private static bumpSlab: Uint8Array = StreamOutbound.unstaged
+
+  /**
+   * Next free byte in the active bump slab
+   */
+  private static bumpUsed = 0
+
+  /**
    * Socket the bytes go to
    */
   private readonly transport: Transport
+
+  /**
+   * Whether the transport retains written buffers asynchronously
+   */
+  private readonly asyncWrite: boolean
 
   /**
    * Transport cast to RangeTransport if writeRange is present, or null
@@ -86,6 +121,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Transport cast to OwnedTransport if writeOwned is present, or null
    */
   private readonly ownedTransport: OwnedTransport | null
+
+  /**
+   * Transport cast to CorkTransport if cork and uncork are present, or null
+   */
+  private readonly corkTransport: CorkTransport | null
 
   /**
    * Water marks, cap and delay
@@ -161,6 +201,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Where the open staged run ends
    */
   private stagedTo: number
+
+  /**
+   * Sole pending shared frame waiting without a ring entry, or null
+   */
+  private sharedBytes: Uint8Array | null
 
   /**
    * Leading borrowed array preceding borrowedBytes, or null
@@ -263,10 +308,15 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     events: OutboundEvents,
   ) {
     this.transport = transport
+    this.asyncWrite = transport.asyncWrite === true
     this.rangeTransport =
       transport.writeRange !== undefined ? (transport as RangeTransport) : null
     this.ownedTransport =
       transport.writeOwned !== undefined ? (transport as OwnedTransport) : null
+    this.corkTransport =
+      transport.cork !== undefined && transport.uncork !== undefined
+        ? (transport as CorkTransport)
+        : null
     this.limits = limits
     this.directBorrowLimit = Math.min(
       limits.highWaterMark,
@@ -285,6 +335,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.own = null
     this.stagedFrom = 0
     this.stagedTo = 0
+    this.sharedBytes = null
     this.prefixBytes = null
     this.prefixFrom = 0
     this.prefixTo = 0
@@ -394,6 +445,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       if (
         this.count === 0 &&
         this.arena === null &&
+        this.stagedTo === this.stagedFrom &&
+        this.sharedBytes === null &&
         this.prefixBytes === null
       ) {
         if (this.borrowedBytes !== null) {
@@ -425,6 +478,12 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       return
     }
 
+    if (this.size === 0) {
+      this.sharedBytes = bytes
+      this.resize(length)
+      return
+    }
+
     this.seal()
     this.enqueue(bytes, null, false)
     this.resize(length)
@@ -444,6 +503,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     }
 
     if (this.size + size > this.limits.maxPendingBytes) return -1
+    if (this.asyncWrite) return this.reserveBump(size)
 
     let arena = this.arena
     if (arena?.top !== this.stagedTo || arena.top + size > arena.bytes.length) {
@@ -464,8 +524,18 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   public commit(unused = 0): void {
     if (unused > 0) {
       const back = Math.min(unused, this.stagedTo - this.stagedFrom)
-      const arena = this.arena
-      if (arena !== null && arena.top === this.stagedTo) arena.top -= back
+      if (this.asyncWrite) {
+        if (
+          this.staging === StreamOutbound.bumpSlab &&
+          StreamOutbound.bumpUsed === this.stagedTo
+        ) {
+          StreamOutbound.bumpUsed -= back
+        }
+      } else {
+        const arena = this.arena
+        if (arena !== null && arena.top === this.stagedTo) arena.top -= back
+      }
+
       this.stagedTo -= back
       this.size -= back
       if (this.stagedTo === this.stagedFrom) {
@@ -581,6 +651,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.head = 0
     this.count = 0
     this.mask = 0
+    this.sharedBytes = null
     this.prefixBytes = null
     this.prefixFrom = 0
     this.prefixTo = 0
@@ -649,6 +720,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       if (
         this.count === 0 &&
         this.arena === null &&
+        this.stagedTo === this.stagedFrom &&
+        this.sharedBytes === null &&
         this.prefixBytes === null &&
         this.borrowedBytes !== null
       ) {
@@ -676,6 +749,8 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
         this.pushBorrowedPair(this.prefixBytes, this.borrowedBytes)
       } else if (this.borrowedBytes !== null) {
         this.pushBorrowed(this.borrowedBytes)
+      } else if (this.sharedBytes !== null) {
+        this.pushShared(this.sharedBytes)
       } else {
         this.pushStaged()
       }
@@ -684,21 +759,69 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     }
 
     this.seal()
+    const corkTransport = this.corkTransport
+    if (this.count > 1 && corkTransport !== null) {
+      corkTransport.cork()
+      try {
+        this.drainQueue()
+      } finally {
+        corkTransport.uncork()
+      }
+
+      return
+    }
+
+    this.drainQueue()
+  }
+
+  /**
+   * Drains queued ring entries to the socket
+   */
+  private drainQueue(): void {
+    const ownedTransport = this.ownedTransport
+    const asyncWrite = this.asyncWrite
+
     while (this.count > 0 && this.failure === null) {
       const headBytes = this.entryBytes[this.head]
       if (headBytes === undefined) return
 
-      const gathered = this.gather()
-      const attempted = gathered > 0 ? gathered : headBytes.length
-      const ownedTransport = this.ownedTransport
-      const taken =
-        gathered > 0
-          ? this.attempt(StreamOutbound.scratch, 0, gathered)
-          : ownedTransport !== null &&
-              this.entryArenas[this.head] === null &&
-              this.entryLent[this.head] !== true
-            ? this.attemptOwned(ownedTransport, headBytes)
-            : this.attempt(headBytes, 0, attempted)
+      let attempted: number
+      let taken: number
+      if (asyncWrite && ownedTransport !== null) {
+        const gathered = this.gatherBump()
+        if (gathered !== null) {
+          attempted = gathered.length
+          taken = this.attemptOwned(ownedTransport, gathered)
+        } else {
+          attempted = headBytes.length
+          if (this.entryLent[this.head] !== true) {
+            taken = this.attemptOwned(ownedTransport, headBytes)
+          } else if (attempted <= StreamOutbound.bumpSlabSize) {
+            const copy = StreamOutbound.allocateBump(attempted)
+            if (attempted >= 24) {
+              copy.set(headBytes, 0)
+            } else {
+              ByteBuf.copyBytes(headBytes, 0, copy, 0, attempted)
+            }
+
+            taken = this.attemptOwned(ownedTransport, copy)
+          } else {
+            taken = this.attempt(headBytes, 0, attempted)
+          }
+        }
+      } else {
+        const gathered = this.gather()
+        attempted = gathered > 0 ? gathered : headBytes.length
+        taken =
+          gathered > 0
+            ? this.attempt(StreamOutbound.scratch, 0, gathered)
+            : ownedTransport !== null &&
+                this.entryArenas[this.head] === null &&
+                this.entryLent[this.head] !== true
+              ? this.attemptOwned(ownedTransport, headBytes)
+              : this.attempt(headBytes, 0, attempted)
+      }
+
       if (taken < 0) return
 
       this.consume(taken)
@@ -710,6 +833,30 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   }
 
   /**
+   * Writes a single shared frame straight to the socket
+   * @param bytes immutable shared payload
+   */
+  private pushShared(bytes: Uint8Array): void {
+    const length = bytes.length
+    const ownedTransport = this.ownedTransport
+    const taken =
+      ownedTransport !== null
+        ? this.attemptOwned(ownedTransport, bytes)
+        : this.attempt(bytes, 0, length)
+    if (taken < 0) return
+
+    this.sharedBytes = null
+    if (taken === length) {
+      this.advance(taken)
+      return
+    }
+
+    this.enqueue(taken === 0 ? bytes : bytes.subarray(taken), null, false)
+    this.advance(taken)
+    this.block()
+  }
+
+  /**
    * Writes the open staged run alone, straight from the slab
    */
   private pushStaged(): void {
@@ -717,16 +864,24 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     const length = this.stagedTo - from
     if (length === 0) return
 
-    const taken = this.attempt(this.staging, from, length)
+    const ownedTransport = this.ownedTransport
+    const taken =
+      this.asyncWrite && ownedTransport !== null
+        ? this.attemptOwned(
+            ownedTransport,
+            this.staging.subarray(from, this.stagedTo),
+          )
+        : this.attempt(this.staging, from, length)
     if (taken < 0) return
 
-    this.stagedFrom = from + taken
-    this.advance(taken)
     if (taken === length) {
       this.close()
+      this.advance(taken)
       return
     }
 
+    this.stagedFrom = from + taken
+    this.advance(taken)
     this.block()
   }
 
@@ -764,6 +919,41 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     const borrowedFrom = this.borrowedFrom
     const borrowedLength = this.borrowedTo - borrowedFrom
     const total = prefixLength + borrowedLength
+    const ownedTransport = this.ownedTransport
+
+    if (
+      this.asyncWrite &&
+      ownedTransport !== null &&
+      total <= StreamOutbound.bumpSlabSize
+    ) {
+      const slice = StreamOutbound.allocateBump(total)
+      ByteBuf.copyBytes(prefix, prefixFrom, slice, 0, prefixLength)
+      ByteBuf.copyBytes(
+        borrowed,
+        borrowedFrom,
+        slice,
+        prefixLength,
+        borrowedLength,
+      )
+      const taken = this.attemptOwned(ownedTransport, slice)
+      if (taken < 0) return
+
+      this.prefixBytes = null
+      this.prefixFrom = 0
+      this.prefixTo = 0
+      this.borrowedBytes = null
+      this.borrowedFrom = 0
+      this.borrowedTo = 0
+      if (taken === total) {
+        this.advance(taken)
+        return
+      }
+
+      this.enqueue(taken === 0 ? slice : slice.subarray(taken), null, false)
+      this.advance(taken)
+      this.block()
+      return
+    }
 
     if (total <= StreamOutbound.gatherLimit) {
       const scratch = StreamOutbound.scratch
@@ -908,6 +1098,105 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     }
 
     return size
+  }
+
+  /**
+   * Gathers leading pieces into a non-rewinding bump slice, or null
+   */
+  private gatherBump(): Uint8Array | null {
+    if (this.count < 2) return null
+
+    const entryBytes = this.entryBytes
+    const mask = this.mask
+    const head = this.head
+    const first = entryBytes[head]
+    const second = entryBytes[(head + 1) & mask]
+    if (first === undefined || second === undefined) return null
+
+    const limit = StreamOutbound.bumpSlabSize
+    const pair = first.length + second.length
+    if (pair > limit) return null
+
+    let total = pair
+    let count = 2
+    let slot = (head + 2) & mask
+    while (count < this.count) {
+      const bytes = entryBytes[slot]
+      if (bytes === undefined || total + bytes.length > limit) break
+
+      total += bytes.length
+      count += 1
+      slot = (slot + 1) & mask
+    }
+
+    const slice = StreamOutbound.allocateBump(total)
+    let offset = 0
+    slot = head
+    for (let seen = 0; seen < count; seen++) {
+      const bytes = entryBytes[slot]
+      if (bytes === undefined) break
+
+      if (bytes.length >= 24) {
+        slice.set(bytes, offset)
+      } else {
+        ByteBuf.copyBytes(bytes, 0, slice, offset, bytes.length)
+      }
+
+      offset += bytes.length
+      slot = (slot + 1) & mask
+    }
+
+    return slice
+  }
+
+  /**
+   * Reserves room in the shared non-rewinding bump slab
+   * @param size bytes wanted
+   */
+  private reserveBump(size: number): number {
+    let slab = this.staging
+    const hasOpen = this.stagedTo > this.stagedFrom
+    if (
+      !hasOpen ||
+      slab !== StreamOutbound.bumpSlab ||
+      StreamOutbound.bumpUsed !== this.stagedTo ||
+      this.stagedTo + size > slab.length
+    ) {
+      this.seal()
+      if (StreamOutbound.bumpUsed + size > StreamOutbound.bumpSlab.length) {
+        StreamOutbound.bumpSlab = Buffer.allocUnsafe(
+          StreamOutbound.bumpSlabSize,
+        )
+        StreamOutbound.bumpUsed = 0
+      }
+
+      slab = StreamOutbound.bumpSlab
+      this.staging = slab
+      this.stagedFrom = StreamOutbound.bumpUsed
+      this.stagedTo = StreamOutbound.bumpUsed
+    }
+
+    const offset = this.stagedTo
+    this.stagedTo = offset + size
+    StreamOutbound.bumpUsed = this.stagedTo
+    this.size += size
+    return offset
+  }
+
+  /**
+   * Allocates an immutable slice from the non-rewinding bump slab
+   * @param length bytes wanted
+   */
+  private static allocateBump(length: number): Uint8Array {
+    if (StreamOutbound.bumpUsed + length > StreamOutbound.bumpSlab.length) {
+      StreamOutbound.bumpSlab = Buffer.allocUnsafe(StreamOutbound.bumpSlabSize)
+      StreamOutbound.bumpUsed = 0
+    }
+
+    const start = StreamOutbound.bumpUsed
+    const end = start + length
+    StreamOutbound.bumpUsed = end
+    return StreamOutbound.bumpSlab.subarray(start, end)
   }
 
   /**
@@ -1093,7 +1382,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.blocked = true
     this.blockedFor = 0
     this.seal()
-    this.watch()
+    if (!this.asyncWrite) this.watch()
   }
 
   /**
@@ -1132,24 +1421,43 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    * Moves the open staged or borrowed run into the queue
    */
   private seal(): void {
+    const shared = this.sharedBytes
+    if (shared !== null) {
+      this.enqueue(shared, null, false)
+      this.sharedBytes = null
+    }
+
     this.lend()
 
     const arena = this.arena
-    if (arena === null) return
-    if (this.stagedTo === this.stagedFrom) {
-      this.close()
+    if (arena !== null) {
+      if (this.stagedTo === this.stagedFrom) {
+        this.close()
+        return
+      }
+
+      this.enqueue(
+        this.staging.subarray(this.stagedFrom, this.stagedTo),
+        arena,
+        false,
+      )
+      this.arena = null
+      this.staging = StreamOutbound.unstaged
+      this.stagedFrom = 0
+      this.stagedTo = 0
       return
     }
 
-    this.enqueue(
-      this.staging.subarray(this.stagedFrom, this.stagedTo),
-      arena,
-      false,
-    )
-    this.arena = null
-    this.staging = StreamOutbound.unstaged
-    this.stagedFrom = 0
-    this.stagedTo = 0
+    if (this.stagedTo > this.stagedFrom) {
+      this.enqueue(
+        this.staging.subarray(this.stagedFrom, this.stagedTo),
+        null,
+        false,
+      )
+      this.staging = StreamOutbound.unstaged
+      this.stagedFrom = 0
+      this.stagedTo = 0
+    }
   }
 
   /**
@@ -1206,13 +1514,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
    */
   private close(): void {
     const arena = this.arena
-    if (arena === null) return
-
     this.arena = null
     this.staging = StreamOutbound.unstaged
     this.stagedFrom = 0
     this.stagedTo = 0
-    arena.release()
+    arena?.release()
   }
 
   /**

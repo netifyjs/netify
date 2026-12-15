@@ -13,6 +13,11 @@ export class FixedLengthFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
   private readonly frameLength: number
 
   /**
+   * Single reusable pooled frame wrapper for direct delivery, or null
+   */
+  private spare: ByteBuf | null
+
+  /**
    * Sets up a decoder for frames of this length
    * @param frameLength a positive whole number of bytes
    * @param options buffering and pooling
@@ -29,11 +34,12 @@ export class FixedLengthFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     }
 
     this.frameLength = frameLength
+    this.spare = null
   }
 
   /**
    * Slices off every whole frame that has arrived
-   * @param context unused here
+   * @param context pipeline slot
    * @param input bytes gathered so far
    * @param out where finished frames go
    */
@@ -42,11 +48,78 @@ export class FixedLengthFrameDecoder extends ByteToMessageDecoder<ByteBuf> {
     input: ByteBuf,
     out: ByteBuf[],
   ): void {
+    if (this.isPooled && this.isOutermost) {
+      this.decodeDirect(context, input)
+      return
+    }
+
     while (input.isReadable(this.frameLength)) {
       out.push(this.takeFrame(input, this.frameLength))
     }
 
     this.markExhausted()
+  }
+
+  /**
+   * Delivers every whole frame straight through one reused ByteBuf wrapper
+   * @param context pipeline slot
+   * @param input buffered bytes
+   */
+  private decodeDirect(context: HandlerContext, input: ByteBuf): void {
+    const size = this.frameLength
+    const bytes = input.array
+    const arrayOffset = input.arrayOffset
+    const limit = input.writerIndex
+    const channel = context.channel
+    const openBefore = channel.isOpen
+    const version = this.cumulationVersion
+
+    let at = input.readerIndex
+    let frame = this.spare
+    this.spare = null
+
+    while (limit - at >= size) {
+      const next = at + size
+      input.setReaderIndexUnchecked(next)
+
+      const slice = frame ?? this.createPooledFrame(size)
+      frame = null
+      slice.rebindSlice(bytes, arrayOffset + at, size)
+      context.fireChannelRead(slice)
+      if (slice.releaseInline()) frame = slice
+      else this.detachTail(bytes)
+
+      at = next
+      if (openBefore && this.isClosed(channel)) {
+        this.park(frame)
+        this.dropPending()
+        return
+      }
+
+      if (this.isRemoved || this.hasCumulationChanged(version)) {
+        this.park(frame)
+        return
+      }
+
+      if (at < limit && channel.isReadPaused && channel.isActive) {
+        this.park(frame)
+        return
+      }
+    }
+
+    this.park(frame)
+    this.markExhausted()
+  }
+
+  /**
+   * Drops backing references and caches a released frame wrapper for later reads
+   * @param frame released frame wrapper, or null
+   */
+  private park(frame: ByteBuf | null): void {
+    if (frame === null) return
+
+    frame.clearBacking()
+    this.spare = frame
   }
 
   /**

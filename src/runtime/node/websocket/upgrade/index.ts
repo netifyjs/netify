@@ -20,6 +20,7 @@ import { NodeWebSocketFrameHandler } from '../frames/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
 import { NodeWebSocketAdapter } from '../socket/index.ts'
+import type { NodeChannelTransport } from '../transport/index.ts'
 
 /**
  * Pipeline handler bridging decoded HTTP requests to fetch and WebSocket upgrade
@@ -46,6 +47,11 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
    * Outbound writer backing the channel
    */
   private readonly outbound: Outbound
+
+  /**
+   * Transport adapter backing the channel
+   */
+  private readonly transport: NodeChannelTransport
 
   /**
    * Underlying Node socket
@@ -76,6 +82,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
    * @param server owning WebSocket server
    * @param channel Netify channel
    * @param outbound outbound writer beneath the channel
+   * @param transport transport adapter beneath the channel
    * @param raw Node socket
    * @param secure true if TLS is active
    * @param onUpgraded registers the upgraded WebSocket adapter
@@ -84,6 +91,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
     server: NodeWebSocketServer<T>,
     channel: Channel,
     outbound: Outbound,
+    transport: NodeChannelTransport,
     raw: net.Socket,
     secure: boolean,
     onUpgraded: (socket: NodeWebSocketAdapter<T>) => void,
@@ -93,6 +101,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
     this.server = server
     this.channel = channel
     this.outbound = outbound
+    this.transport = transport
     this.raw = raw
     this.secure = secure
     this.onUpgraded = onUpgraded
@@ -308,6 +317,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
         this.raw.remoteAddress ?? '',
         this.channel,
         this.outbound,
+        this.transport,
         this.raw,
         this.server,
         webSocketHandler,
@@ -315,11 +325,30 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
       this.onUpgraded(adapter)
       this.server.addSocket(adapter)
 
-      this.channel.pipeline.replace(
-        'upgrade',
-        'wsframe',
-        new NodeWebSocketFrameHandler<T>(adapter, webSocketHandler),
+      const frameHandler = new NodeWebSocketFrameHandler<T>(
+        adapter,
+        webSocketHandler,
       )
+      decoder.attachReceiver(
+        (
+          opcode: number,
+          finalFragment: boolean,
+          bytes: Uint8Array,
+          start: number,
+          length: number,
+          ascii: boolean,
+        ): void => {
+          frameHandler.receiveFrame(
+            opcode,
+            finalFragment,
+            bytes,
+            start,
+            length,
+            ascii,
+          )
+        },
+      )
+      this.channel.pipeline.replace('upgrade', 'wsframe', frameHandler)
       webSocketHandler.open(adapter)
       if (adapter.readyState === 1 && this.channel.isActive) {
         upgrade.release()
@@ -347,6 +376,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
       this.raw.remoteAddress ?? '',
       this.channel,
       this.outbound,
+      this.transport,
       this.raw,
       this.server,
       this.server.webSocketHandler,

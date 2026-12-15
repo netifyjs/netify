@@ -22,6 +22,31 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   public static readonly defaultHeaderTimeout: number = 10_000
 
   /**
+   * Minimum keep-alive timeout eligible for the shared coarse clock
+   */
+  private static readonly coarseThreshold: number = 200
+
+  /**
+   * Tick cadence for the shared coarse keep-alive clock in milliseconds
+   */
+  private static readonly coarseIntervalMs: number = 50
+
+  /**
+   * Active codecs currently using the shared coarse clock
+   */
+  private static coarseActive = 0
+
+  /**
+   * Cached monotonic timestamp updated by the shared coarse clock
+   */
+  private static coarseNow = 0
+
+  /**
+   * Shared unref'd interval handle updating coarseNow, or null
+   */
+  private static coarseTimer: RuntimeTimeout | null = null
+
+  /**
    * Handles everything inbound
    */
   private readonly decoder: HttpRequestDecoder
@@ -35,6 +60,16 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * Idle timeout between responses in milliseconds, 0 for off
    */
   private readonly keepAliveTimeout: number
+
+  /**
+   * Whether this codec reads idle timestamps from the shared coarse clock
+   */
+  private readonly useCoarseClock: boolean
+
+  /**
+   * Whether this codec currently holds a reference to the shared coarse clock
+   */
+  private clockAcquired: boolean
 
   /**
    * Completed responses allowed before closing, 0 for unlimited
@@ -108,6 +143,8 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
         : null,
     )
     this.keepAliveTimeout = keepAliveTimeout
+    this.useCoarseClock = keepAliveTimeout >= HttpServerCodec.coarseThreshold
+    this.clockAcquired = false
     this.maxRequestsPerConnection = options.maxRequestsPerConnection ?? 0
     this.completedResponses = 0
     this.inFlight = 0
@@ -265,7 +302,13 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
    * @param context channel slot to close on expiry
    */
   private armIdle(context: HandlerContext): void {
-    this.idleSince = performance.now()
+    if (this.useCoarseClock) {
+      if (!this.clockAcquired) this.acquireClock()
+      this.idleSince = HttpServerCodec.coarseNow
+    } else {
+      this.idleSince = performance.now()
+    }
+
     this.idleContext = context
     if (this.idleTimer !== null) return
 
@@ -283,14 +326,21 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
       const context = this.idleContext
       if (since < 0 || context?.channel.isActive !== true) return
 
-      const remaining = this.keepAliveTimeout - (performance.now() - since)
+      const current = this.useCoarseClock
+        ? HttpServerCodec.coarseNow
+        : performance.now()
+      const remaining = this.keepAliveTimeout - (current - since)
       if (remaining > 1) {
-        this.scheduleIdle(Math.ceil(remaining))
+        const nextDelay = this.useCoarseClock
+          ? Math.max(Math.ceil(remaining), HttpServerCodec.coarseIntervalMs)
+          : Math.ceil(remaining)
+        this.scheduleIdle(nextDelay)
         return
       }
 
       this.idleSince = -1
       this.idleContext = null
+      this.releaseClock()
       void context.close()
     }, delay)
     timer.unref()
@@ -303,9 +353,43 @@ export class HttpServerCodec extends DuplexHandlerAdapter {
   private disarmIdle(): void {
     this.idleSince = -1
     this.idleContext = null
+    this.releaseClock()
     if (this.idleTimer === null) return
 
     clearTimeout(this.idleTimer)
     this.idleTimer = null
+  }
+
+  /**
+   * Registers this codec with the shared coarse keep-alive clock
+   */
+  private acquireClock(): void {
+    this.clockAcquired = true
+    HttpServerCodec.coarseActive += 1
+    if (HttpServerCodec.coarseActive > 1) return
+
+    HttpServerCodec.coarseNow = performance.now()
+    const timer = setInterval((): void => {
+      HttpServerCodec.coarseNow = performance.now()
+    }, HttpServerCodec.coarseIntervalMs)
+    timer.unref()
+    HttpServerCodec.coarseTimer = timer
+  }
+
+  /**
+   * Releases this codec from the shared coarse keep-alive clock
+   */
+  private releaseClock(): void {
+    if (!this.clockAcquired) return
+
+    this.clockAcquired = false
+    HttpServerCodec.coarseActive -= 1
+    if (
+      HttpServerCodec.coarseActive === 0 &&
+      HttpServerCodec.coarseTimer !== null
+    ) {
+      clearInterval(HttpServerCodec.coarseTimer)
+      HttpServerCodec.coarseTimer = null
+    }
   }
 }

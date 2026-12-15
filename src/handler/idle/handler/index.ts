@@ -126,11 +126,6 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
 
       const context = this.context
       if (!this.started || context === null || this.watching) return
-      if (context.channel.pendingBytes === 0) {
-        if (context.channel.isActive) this.tracker.markWrite()
-
-        return
-      }
 
       this.watch(context)
     }
@@ -256,6 +251,11 @@ export class IdleStateHandler extends DuplexHandlerAdapter {
    * @param context the slot it sits in
    */
   private watch(context: HandlerContext): void {
+    if (context.channel.pendingBytes === 0) {
+      if (context.channel.isActive) this.tracker.markWrite()
+      return
+    }
+
     this.watching = true
     context.channel.flushed().then(this.wrote, this.unwatched)
   }

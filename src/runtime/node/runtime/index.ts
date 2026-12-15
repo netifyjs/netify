@@ -136,20 +136,14 @@ export class NodeRuntime implements RuntimeAdapter {
     }
 
     const levelKey = NodeRuntime.zstdLevelParameter
-    const compressed =
-      level === undefined || levelKey === null
-        ? compress(input)
-        : compress(input, {
-            /**
-             * Zstandard compression parameters
-             */
-            params: { [levelKey]: level },
-          })
-    return new Uint8Array(
-      compressed.buffer,
-      compressed.byteOffset,
-      compressed.byteLength,
-    )
+    return level === undefined || levelKey === null
+      ? compress(input)
+      : compress(input, {
+          /**
+           * Zstandard compression parameters
+           */
+          params: { [levelKey]: level },
+        })
   }
 
   /**
@@ -158,20 +152,14 @@ export class NodeRuntime implements RuntimeAdapter {
    * @param level optional gzip compression level
    */
   public gzipCompressSync(input: Uint8Array, level?: number): Uint8Array {
-    const compressed =
-      level === undefined
-        ? zlib.gzipSync(input)
-        : zlib.gzipSync(input, {
-            /**
-             * Requested gzip level
-             */
-            level,
-          })
-    return new Uint8Array(
-      compressed.buffer,
-      compressed.byteOffset,
-      compressed.byteLength,
-    )
+    return level === undefined
+      ? zlib.gzipSync(input)
+      : zlib.gzipSync(input, {
+          /**
+           * Requested gzip level
+           */
+          level,
+        })
   }
 
   /**

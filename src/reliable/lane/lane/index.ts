@@ -223,8 +223,10 @@ export class Lane {
    * @param id its id on this lane
    * @param index fragment position
    * @param count fragments in the whole message
-   * @param payload the bytes, a view into the packet
+   * @param payload backing byte array holding the message
    * @param deliver gets each message that's ready
+   * @param offset start index inside payload
+   * @param length message byte count
    */
   public receive(
     id: number,
@@ -232,21 +234,39 @@ export class Lane {
     count: number,
     payload: Uint8Array,
     deliver: Deliver,
+    offset = 0,
+    length: number = payload.length,
   ): boolean {
     switch (this.delivery) {
       case 'unreliable':
-        deliver(payload)
+        deliver(payload, offset, length)
         return true
       case 'unreliable-sequenced':
-        this.sequenced(id, payload, deliver)
+        this.sequenced(id, payload, offset, length, deliver)
         return true
       case 'reliable-unordered':
         return (
-          this.unordered?.receive(id, index, count, payload, deliver) ?? false
+          this.unordered?.receive(
+            id,
+            index,
+            count,
+            payload,
+            deliver,
+            offset,
+            length,
+          ) ?? false
         )
       case 'reliable-ordered':
         return (
-          this.ordered?.receive(id, index, count, payload, deliver) ?? false
+          this.ordered?.receive(
+            id,
+            index,
+            count,
+            payload,
+            deliver,
+            offset,
+            length,
+          ) ?? false
         )
     }
   }
@@ -254,14 +274,22 @@ export class Lane {
   /**
    * Keeps only the newest, older arrivals are dropped
    * @param id its id
-   * @param payload the bytes
+   * @param payload backing byte array
+   * @param offset start index inside payload
+   * @param length message byte count
    * @param deliver gets it if it's the newest
    */
-  private sequenced(id: number, payload: Uint8Array, deliver: Deliver): void {
+  private sequenced(
+    id: number,
+    payload: Uint8Array,
+    offset: number,
+    length: number,
+    deliver: Deliver,
+  ): void {
     if (this.started && !isNewer(id, this.latest)) return
 
     this.started = true
     this.latest = id
-    deliver(payload)
+    deliver(payload, offset, length)
   }
 }

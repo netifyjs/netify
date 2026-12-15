@@ -1,3 +1,5 @@
+import { ByteBuf } from '../../../../buffer/bytes/index.ts'
+
 /**
  * Unmasks WebSocket payloads in place or into a fresh copy
  * @class
@@ -21,12 +23,26 @@ export class WebSocketMask {
   }
 
   /**
-   * Unmasks a payload without copying it and reports whether every byte is 7-bit ASCII
+   * Unmasks a payload in place and reports whether every byte is 7-bit ASCII
    * @param bytes the input's backing bytes
    * @param keyAt where the masking key starts
    * @param length payload bytes after the key
    */
   public unmaskInPlace(
+    bytes: Uint8Array,
+    keyAt: number,
+    length: number,
+  ): boolean {
+    return this.unmaskTextInPlace(bytes, keyAt, length)
+  }
+
+  /**
+   * Unmasks a text payload in place and reports whether every byte is 7-bit ASCII
+   * @param bytes the input's backing bytes
+   * @param keyAt where the masking key starts
+   * @param length payload bytes after the key
+   */
+  public unmaskTextInPlace(
     bytes: Uint8Array,
     keyAt: number,
     length: number,
@@ -39,8 +55,8 @@ export class WebSocketMask {
     let high = 0
 
     if (length >= 256) {
-      const absStart = bytes.byteOffset + start
-      const head = (4 - (absStart & 3)) & 3
+      const alignedStart = bytes.byteOffset + start
+      const head = (4 - (alignedStart & 3)) & 3
       for (let index = 0; index < head; index++) {
         const part = index === 0 ? first : index === 1 ? second : third
         const out = (bytes[start + index] ?? 0) ^ part
@@ -62,9 +78,9 @@ export class WebSocketMask {
         : ((rotated0 << 24) | (rotated1 << 16) | (rotated2 << 8) | rotated3) >>>
           0
       const words = (length - head) >>> 2
-      const view = new Uint32Array(bytes.buffer, absStart + head, words)
+      const view = new Uint32Array(bytes.buffer, alignedStart + head, words)
       let wordHigh = 0
-      for (let index = 0; index < words; index++) {
+      for (let index = 0; index < view.length; index++) {
         const out = (view[index] ?? 0) ^ word
         view[index] = out
         wordHigh |= out
@@ -111,7 +127,26 @@ export class WebSocketMask {
   }
 
   /**
-   * Copies a masked payload out of the input and unmasks it in the same pass
+   * Unmasks a non-text payload in place without ASCII tracking
+   * @param bytes the input's backing bytes
+   * @param keyAt where the masking key starts
+   * @param length payload bytes after the key
+   */
+  public unmaskBinaryInPlace(
+    bytes: Uint8Array,
+    keyAt: number,
+    length: number,
+  ): void {
+    const first = bytes[keyAt] ?? 0
+    const second = bytes[keyAt + 1] ?? 0
+    const third = bytes[keyAt + 2] ?? 0
+    const fourth = bytes[keyAt + 3] ?? 0
+
+    this.xorInPlace(bytes, keyAt + 4, length, first, second, third, fourth)
+  }
+
+  /**
+   * Copies a masked payload out of the input and unmasks it
    * @param bytes the input's backing bytes
    * @param keyAt where the masking key starts
    * @param length payload bytes after the key
@@ -126,34 +161,36 @@ export class WebSocketMask {
     const whole = length - (length & 3)
 
     if (length >= 256) {
-      const absStart = bytes.byteOffset + start
-      if ((absStart & 3) === 0) {
+      const alignedStart = bytes.byteOffset + start
+      if ((alignedStart & 3) === 0) {
         const words = length >>> 2
         const word = this.littleEndian
           ? (first | (second << 8) | (third << 16) | (fourth << 24)) >>> 0
           : ((first << 24) | (second << 16) | (third << 8) | fourth) >>> 0
-        const source = new Uint32Array(bytes.buffer, absStart, words)
+        const source = new Uint32Array(bytes.buffer, alignedStart, words)
         const target = new Uint32Array(payload.buffer, 0, words)
-        for (let index = 0; index < words; index++) {
+        for (let index = 0; index < target.length; index++) {
           target[index] = (source[index] ?? 0) ^ word
         }
-      } else {
-        const word =
-          (first | (second << 8) | (third << 16) | (fourth << 24)) >>> 0
-        const source = new DataView(bytes.buffer, absStart, length)
-        const target = new DataView(payload.buffer, 0, length)
-        for (let index = 0; index < whole; index += 4) {
-          target.setUint32(index, source.getUint32(index, true) ^ word, true)
+
+        for (let index = whole; index < length; index++) {
+          const byte = index & 3
+          const part =
+            byte === 0
+              ? first
+              : byte === 1
+                ? second
+                : byte === 2
+                  ? third
+                  : fourth
+          payload[index] = (bytes[start + index] ?? 0) ^ part
         }
+
+        return payload
       }
 
-      for (let index = whole; index < length; index++) {
-        const byte = index & 3
-        const part =
-          byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
-        payload[index] = (bytes[start + index] ?? 0) ^ part
-      }
-
+      ByteBuf.copyBytes(bytes, start, payload, 0, length)
+      this.xorInPlace(payload, 0, length, first, second, third, fourth)
       return payload
     }
 
@@ -173,5 +210,79 @@ export class WebSocketMask {
     }
 
     return payload
+  }
+
+  /**
+   * XORs a byte range in place with aligned 32-bit word passes for large payloads
+   * @param target buffer to unmask in place
+   * @param offset first byte to unmask
+   * @param length byte count to unmask
+   * @param first key byte 0
+   * @param second key byte 1
+   * @param third key byte 2
+   * @param fourth key byte 3
+   */
+  private xorInPlace(
+    target: Uint8Array,
+    offset: number,
+    length: number,
+    first: number,
+    second: number,
+    third: number,
+    fourth: number,
+  ): void {
+    if (length >= 256) {
+      const alignedStart = target.byteOffset + offset
+      const head = (4 - (alignedStart & 3)) & 3
+      for (let index = 0; index < head; index++) {
+        const part = index === 0 ? first : index === 1 ? second : third
+        target[offset + index] = (target[offset + index] ?? 0) ^ part
+      }
+
+      const rotated0 =
+        head === 0 ? first : head === 1 ? second : head === 2 ? third : fourth
+      const rotated1 =
+        head === 0 ? second : head === 1 ? third : head === 2 ? fourth : first
+      const rotated2 =
+        head === 0 ? third : head === 1 ? fourth : head === 2 ? first : second
+      const rotated3 =
+        head === 0 ? fourth : head === 1 ? first : head === 2 ? second : third
+      const word = this.littleEndian
+        ? (rotated0 | (rotated1 << 8) | (rotated2 << 16) | (rotated3 << 24)) >>>
+          0
+        : ((rotated0 << 24) | (rotated1 << 16) | (rotated2 << 8) | rotated3) >>>
+          0
+      const words = (length - head) >>> 2
+      const view = new Uint32Array(target.buffer, alignedStart + head, words)
+      for (let index = 0; index < view.length; index++) {
+        view[index] = (view[index] ?? 0) ^ word
+      }
+
+      for (let index = head + (words << 2); index < length; index++) {
+        const byte = index & 3
+        const part =
+          byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+        target[offset + index] = (target[offset + index] ?? 0) ^ part
+      }
+
+      return
+    }
+
+    const whole = length - (length & 3)
+    let index = 0
+    for (; index < whole; index += 4) {
+      const at = offset + index
+      target[at] = (target[at] ?? 0) ^ first
+      target[at + 1] = (target[at + 1] ?? 0) ^ second
+      target[at + 2] = (target[at + 2] ?? 0) ^ third
+      target[at + 3] = (target[at + 3] ?? 0) ^ fourth
+    }
+
+    for (; index < length; index++) {
+      const byte = index & 3
+      const part =
+        byte === 0 ? first : byte === 1 ? second : byte === 2 ? third : fourth
+      target[offset + index] = (target[offset + index] ?? 0) ^ part
+    }
   }
 }

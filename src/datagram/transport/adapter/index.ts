@@ -150,6 +150,7 @@ export class DatagramTransport implements Transport {
    * @param head ring index of the first packet to send
    * @param mask bitmask for wrapping ring indices
    * @param count how many to send
+   * @param owned ownership flags lined up with packets
    */
   public sendBatch(
     packets: readonly Uint8Array[],
@@ -157,6 +158,7 @@ export class DatagramTransport implements Transport {
     head: number,
     mask: number,
     count: number,
+    owned?: readonly boolean[],
   ): number {
     const handle = this.handle
     if (handle.socket.closed) return -1
@@ -165,12 +167,22 @@ export class DatagramTransport implements Transport {
       if (bytes === undefined) return 0
 
       try {
-        return this.sendOne(bytes, recipients[head] ?? null) ? 1 : 0
+        return this.sendOne(
+          bytes,
+          recipients[head] ?? null,
+          owned?.[head] === true,
+        )
+          ? 1
+          : 0
       } catch (cause) {
         this.lose(1)
         this.channel?.failed(new Error('Packet was not sent', { cause }))
         return 1
       }
+    }
+
+    if (handle.socket.sendOwned !== undefined) {
+      return this.sendEach(packets, recipients, head, mask, count, owned)
     }
 
     let sent: number
@@ -182,7 +194,7 @@ export class DatagramTransport implements Transport {
               this.batchOf(packets, recipients, head, mask, count),
             )
     } catch {
-      return this.sendEach(packets, recipients, head, mask, count)
+      return this.sendEach(packets, recipients, head, mask, count, owned)
     } finally {
       this.frames.length = 0
       this.batch.length = 0
@@ -198,6 +210,7 @@ export class DatagramTransport implements Transport {
         (head + sent) & mask,
         mask,
         count - sent,
+        owned,
       )
     )
   }
@@ -353,6 +366,7 @@ export class DatagramTransport implements Transport {
    * @param head first ring index
    * @param mask bitmask for wrapping ring indices
    * @param count how many
+   * @param owned ownership flags lined up with packets
    */
   private sendEach(
     packets: readonly Uint8Array[],
@@ -360,6 +374,7 @@ export class DatagramTransport implements Transport {
     head: number,
     mask: number,
     count: number,
+    owned?: readonly boolean[],
   ): number {
     let done = 0
     let slot = head
@@ -368,7 +383,11 @@ export class DatagramTransport implements Transport {
       if (bytes === undefined) break
 
       try {
-        if (!this.sendOne(bytes, recipients[slot] ?? null)) return done
+        if (
+          !this.sendOne(bytes, recipients[slot] ?? null, owned?.[slot] === true)
+        ) {
+          return done
+        }
       } catch (cause) {
         this.lose(1)
         this.channel?.failed(new Error('Packet was not sent', { cause }))
@@ -385,14 +404,27 @@ export class DatagramTransport implements Transport {
    * Sends one packet, false on backpressure, a refused port counts as sent
    * @param bytes one whole datagram
    * @param recipient target for bound sockets
+   * @param owned whether bytes will not be mutated by the caller
    */
-  private sendOne(bytes: Uint8Array, recipient: PacketAddress | null): boolean {
+  private sendOne(
+    bytes: Uint8Array,
+    recipient: PacketAddress | null,
+    owned = false,
+  ): boolean {
     const handle = this.handle
+    const socket = handle.socket
     try {
-      if (handle.kind === 'connected') return handle.socket.send(bytes)
+      if (owned && socket.sendOwned !== undefined) {
+        if (handle.kind === 'connected') return socket.sendOwned(bytes)
+        if (recipient === null) throw new Error('Recipient is missing')
+
+        return socket.sendOwned(bytes, recipient.port, recipient.hostname)
+      }
+
+      if (handle.kind === 'connected') return socket.send(bytes)
       if (recipient === null) throw new Error('Recipient is missing')
 
-      return handle.socket.send(bytes, recipient.port, recipient.hostname)
+      return socket.send(bytes, recipient.port, recipient.hostname)
     } catch (cause) {
       if (DatagramTransport.isRefused(cause)) return true
       throw cause

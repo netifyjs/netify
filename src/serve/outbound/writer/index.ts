@@ -315,18 +315,20 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    */
   public write(message: unknown): void {
     if (typeof message === 'string') {
-      let bytes: number
-      if (message === WebSocketOutbound.lastText) {
-        bytes = WebSocketOutbound.lastTextBytes
-      } else if (message === this.notedText) {
-        bytes = this.notedTextBytes
-      } else {
-        bytes = Buffer.byteLength(message, 'utf8')
-        WebSocketOutbound.lastText = message
-        WebSocketOutbound.lastTextBytes = bytes
-      }
+      this.add(message, this.measureText(message), false)
+      return
+    }
 
-      this.add(message, bytes, false)
+    if (message instanceof TextWebSocketFrame) {
+      const text = message.text()
+      const known = message.textByteLength
+      const bytes = known >= 0 ? known : this.measureText(text)
+      this.add(text, bytes, false)
+      return
+    }
+
+    if (message instanceof BinaryWebSocketFrame) {
+      this.addBuffer(message.content)
       return
     }
 
@@ -335,7 +337,12 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       return
     }
 
-    this.writeComplex(message)
+    if (message instanceof ByteBuf) {
+      this.addBuffer(message)
+      return
+    }
+
+    this.writeControl(message)
   }
 
   /**
@@ -523,25 +530,30 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   }
 
   /**
-   * Unwraps a frame or ByteBuf and queues it
-   * @param message frame or buffer to queue
+   * Returns the UTF-8 byte length of a string using recent single-entry caches
+   * @param text message string to measure
    */
-  private writeComplex(message: unknown): void {
-    if (message instanceof ByteBuf) {
-      this.addBuffer(message)
-    } else if (message instanceof BinaryWebSocketFrame) {
-      this.addBuffer(message.content)
-    } else if (message instanceof TextWebSocketFrame) {
-      const text = message.text()
-      const known = message.textByteLength
-      const bytes =
-        known >= 0
-          ? known
-          : text === this.notedText
-            ? this.notedTextBytes
-            : Buffer.byteLength(text, 'utf8')
-      this.add(text, bytes, false)
-    } else if (message instanceof PingWebSocketFrame) {
+  private measureText(text: string): number {
+    if (text === WebSocketOutbound.lastText) {
+      return WebSocketOutbound.lastTextBytes
+    }
+
+    if (text === this.notedText) {
+      return this.notedTextBytes
+    }
+
+    const bytes = Buffer.byteLength(text, 'utf8')
+    WebSocketOutbound.lastText = text
+    WebSocketOutbound.lastTextBytes = bytes
+    return bytes
+  }
+
+  /**
+   * Unwraps a control frame and queues it
+   * @param message control frame to queue
+   */
+  private writeControl(message: unknown): void {
+    if (message instanceof PingWebSocketFrame) {
       const control = ControlMessage.ping(
         message.content.toUint8Array().slice(),
       )
@@ -649,10 +661,12 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     const bytes = this.pendingSize
     const weight = bytes === 0 ? 1 : bytes
 
-    if (message instanceof Uint8Array || typeof message === 'string') {
+    if (typeof message === 'string' || message instanceof Uint8Array) {
       const sent =
         typeof message === 'string'
-          ? this.socket.sendText(message)
+          ? this.socket.sendTextSized !== undefined
+            ? this.socket.sendTextSized(message, bytes)
+            : this.socket.sendText(message)
           : this.socket.sendBinary(message)
       if (
         sent > 0 ||
@@ -733,7 +747,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       const message = backlog.peek()
       if (message === undefined) break
 
-      const status = sendMessage(this.socket, message)
+      const status = sendMessage(this.socket, message, backlog.peekSize())
       if (status === 'closed') {
         this.events.failed(new Error('Channel is closed'))
         return

@@ -138,26 +138,39 @@ export class ChannelGroup implements Iterable<Channel> {
     const list = this.snapshot()
     const isBuf = message instanceof ByteBuf
     const slow = this.slow
+    let shared: Uint8Array | null = null
     if (slow === null) {
       for (const channel of list) {
         if (matcher !== null && !matcher(channel)) continue
 
-        channel.writeAndFlush(isBuf ? message.duplicate() : message)
+        if (isBuf && channel.pipeline.writesToSocket) {
+          shared ??= ChannelGroup.bytesOf(message)
+          if (channel.pipeline.flushesToSocket) channel.sendShared(shared)
+          else channel.writeAndFlush(shared)
+        } else {
+          channel.writeAndFlush(isBuf ? message.duplicate() : message)
+        }
       }
 
       return
     }
 
+    let checkSlow = slow.hasTracked
     for (const channel of list) {
       if (matcher !== null && !matcher(channel)) continue
-      if (
-        (!channel.isWritable || slow.isTracked(channel)) &&
-        !slow.check(channel, this.detach)
-      ) {
-        continue
+      if (!channel.isWritable || (checkSlow && slow.isTracked(channel))) {
+        const allowed = slow.check(channel, this.detach)
+        checkSlow = slow.hasTracked
+        if (!allowed) continue
       }
 
-      channel.writeAndFlush(isBuf ? message.duplicate() : message)
+      if (isBuf && channel.pipeline.writesToSocket) {
+        shared ??= ChannelGroup.bytesOf(message)
+        if (channel.pipeline.flushesToSocket) channel.sendShared(shared)
+        else channel.writeAndFlush(shared)
+      } else {
+        channel.writeAndFlush(isBuf ? message.duplicate() : message)
+      }
     }
   }
 
@@ -196,13 +209,13 @@ export class ChannelGroup implements Iterable<Channel> {
 
     let shared: Uint8Array | null = null
     let count = 0
+    let checkSlow = slow.hasTracked
     for (const channel of list) {
       if (matcher !== null && !matcher(channel)) continue
-      if (
-        (!channel.isWritable || slow.isTracked(channel)) &&
-        !slow.check(channel, this.detach)
-      ) {
-        continue
+      if (!channel.isWritable || (checkSlow && slow.isTracked(channel))) {
+        const allowed = slow.check(channel, this.detach)
+        checkSlow = slow.hasTracked
+        if (!allowed) continue
       }
 
       shared ??= ChannelGroup.bytesOf(bytes)
@@ -242,13 +255,13 @@ export class ChannelGroup implements Iterable<Channel> {
 
     let shared: Uint8Array | null = null
     let count = 0
+    let checkSlow = slow.hasTracked
     for (const channel of list) {
       if (channel === excluded) continue
-      if (
-        (!channel.isWritable || slow.isTracked(channel)) &&
-        !slow.check(channel, this.detach)
-      ) {
-        continue
+      if (!channel.isWritable || (checkSlow && slow.isTracked(channel))) {
+        const allowed = slow.check(channel, this.detach)
+        checkSlow = slow.hasTracked
+        if (!allowed) continue
       }
 
       shared ??= ChannelGroup.bytesOf(bytes)
@@ -286,13 +299,13 @@ export class ChannelGroup implements Iterable<Channel> {
       return count
     }
 
+    let checkSlow = slow.hasTracked
     for (const channel of list) {
       if (!channel.isActive || !predicate(channel)) continue
-      if (
-        (!channel.isWritable || slow.isTracked(channel)) &&
-        !slow.check(channel, this.detach)
-      ) {
-        continue
+      if (!channel.isWritable || (checkSlow && slow.isTracked(channel))) {
+        const allowed = slow.check(channel, this.detach)
+        checkSlow = slow.hasTracked
+        if (!allowed) continue
       }
 
       shared ??= ChannelGroup.bytesOf(bytes)

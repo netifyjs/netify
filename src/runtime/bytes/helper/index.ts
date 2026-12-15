@@ -31,6 +31,11 @@ export class RuntimeBytesHelper implements RuntimeBytes {
   private readonly nativeLatin1Slice: NativeBytes['latin1Slice']
 
   /**
+   * Native Buffer latin1Write helper, or null
+   */
+  private readonly nativeLatin1Write: NativeBytes['latin1Write']
+
+  /**
    * Native Buffer copy helper, or null
    */
   private readonly nativeCopy: NativeBytes['copy']
@@ -53,6 +58,7 @@ export class RuntimeBytesHelper implements RuntimeBytes {
     this.nativeUtf8Slice = native.utf8Slice
     this.nativeUtf8Write = native.utf8Write
     this.nativeLatin1Slice = native.latin1Slice
+    this.nativeLatin1Write = native.latin1Write
     this.nativeCopy = native.copy
     this.decoder = null
     this.encoder = null
@@ -111,6 +117,34 @@ export class RuntimeBytesHelper implements RuntimeBytes {
       bytes.byteOffset + start,
       end - start,
     ).toString('latin1')
+  }
+
+  /**
+   * Encodes Latin-1 into a byte array
+   * @param target destination array
+   * @param text string to encode
+   * @param offset starting offset
+   * @param length byte cap
+   */
+  public latin1Write(
+    target: Uint8Array,
+    text: string,
+    offset: number,
+    length: number,
+  ): number {
+    const write = this.nativeLatin1Write
+    if (write !== null) return write.call(target, text, offset, length)
+
+    const limit = Math.min(
+      text.length,
+      length,
+      Math.max(0, target.length - offset),
+    )
+    for (let index = 0; index < limit; index++) {
+      target[offset + index] = text.charCodeAt(index) & 0xff
+    }
+
+    return limit
   }
 
   /**

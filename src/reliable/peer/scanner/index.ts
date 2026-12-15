@@ -77,13 +77,23 @@ export class PacketScanner {
     this.maxFragments = maxFragments
     this.reading = []
     this.readingLane = 0
-    this.deliver = (content: Uint8Array): void => {
+    this.deliver = (
+      content: Uint8Array,
+      offset: number,
+      length: number,
+    ): void => {
+      const buffer =
+        offset === 0 && length === content.length
+          ? ByteBuf.wrap(content)
+          : new ByteBuf(
+              content,
+              length,
+              ByteBuf.defaultMaxCapacity,
+              offset,
+              offset + length,
+            )
       this.reading.push(
-        new ReliableMessage(
-          this.owner,
-          this.readingLane,
-          ByteBuf.wrap(content),
-        ),
+        new ReliableMessage(this.owner, this.readingLane, buffer),
       )
     }
   }
@@ -182,8 +192,10 @@ export class PacketScanner {
         records[slot + 1] ?? 0,
         records[slot + 2] ?? 0,
         records[slot + 3] ?? 1,
-        bytes.subarray(offset, offset + length),
+        bytes,
         this.deliver,
+        offset,
+        length,
       )
       if (!taken) receipt = Receipt.refused
     }

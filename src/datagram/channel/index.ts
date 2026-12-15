@@ -154,12 +154,17 @@ export class DatagramChannel extends Channel {
    * Queues raw packet bytes directly on the outbound queue if undecorated
    * @param bytes payload bytes
    * @param recipient destination address
+   * @param owned whether the caller will not mutate bytes afterwards
    */
-  public queueRaw(bytes: Uint8Array, recipient: PacketAddress): boolean {
+  public queueRaw(
+    bytes: Uint8Array,
+    recipient: PacketAddress,
+    owned = false,
+  ): boolean {
     if (this.outboundSink !== this.sender) return false
 
     try {
-      this.sender.sendRaw(bytes, recipient)
+      this.sender.sendRaw(bytes, recipient, owned)
     } catch (error) {
       this.pipeline.fireExceptionCaught(error)
     }

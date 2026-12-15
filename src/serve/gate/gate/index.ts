@@ -219,16 +219,44 @@ export class UpgradeGate {
     if (headers === null) return null
     if (headers instanceof Headers) return headers.get(name)
 
+    const target = name.toLowerCase()
+    const targetLength = target.length
     if (Array.isArray(headers)) {
-      const pairs = headers.map(
-        ([key, value]: readonly [string, string]): [string, string] => [
-          key,
-          value,
-        ],
-      )
-      return new Headers(pairs).get(name)
+      const pairs = headers as readonly (readonly [string, string])[]
+      let matched: string | null = null
+      for (const pair of pairs) {
+        if (
+          pair[0].length !== targetLength ||
+          pair[0].toLowerCase() !== target
+        ) {
+          continue
+        }
+
+        const value = pair[1].trim()
+        matched = matched === null ? value : `${matched}, ${value}`
+      }
+
+      return matched
     }
 
-    return new Headers(Object.entries(headers)).get(name)
+    const record = headers as Readonly<Record<string, string>>
+    let matched: string | null = null
+    for (const key in record) {
+      if (
+        !Object.hasOwn(record, key) ||
+        key.length !== targetLength ||
+        key.toLowerCase() !== target
+      ) {
+        continue
+      }
+
+      const raw = record[key]
+      if (raw === undefined) continue
+
+      const value = raw.trim()
+      matched = matched === null ? value : `${matched}, ${value}`
+    }
+
+    return matched
   }
 }

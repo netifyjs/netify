@@ -478,6 +478,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
           this,
           channel,
           activeOutbound,
+          transport,
           raw,
           secure,
           (socket: NodeWebSocketAdapter<T>): void => {

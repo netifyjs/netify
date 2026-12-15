@@ -76,12 +76,16 @@ export class BufferText {
   ): number {
     if (length === 0) return 0
 
-    if (length === value.length && length <= 128) {
-      for (let index = 0; index < length; index++) {
-        target[offset + index] = value.charCodeAt(index)
+    if (length === value.length) {
+      if (length <= 128) {
+        for (let index = 0; index < length; index++) {
+          target[offset + index] = value.charCodeAt(index)
+        }
+
+        return length
       }
 
-      return length
+      return this.bytes.latin1Write(target, value, offset, length)
     }
 
     return this.bytes.utf8Write(target, value, offset, length)

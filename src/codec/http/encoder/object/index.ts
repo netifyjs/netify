@@ -99,7 +99,7 @@ export abstract class HttpObjectEncoder<
    * @param message the outbound message
    */
   protected accepts(message: unknown): message is M | HttpContent {
-    return message instanceof HttpContent || this.acceptsMessage(message)
+    return this.acceptsMessage(message) || message instanceof HttpContent
   }
 
   /**
@@ -126,8 +126,8 @@ export abstract class HttpObjectEncoder<
     if (
       context.writesToSocket &&
       this.state === 'initial' &&
-      (message instanceof FullHttpRequest ||
-        message instanceof FullHttpResponse) &&
+      (message instanceof FullHttpResponse ||
+        message instanceof FullHttpRequest) &&
       this.acceptsMessage(message) &&
       !message.isChunked() &&
       headersLength >= 0 &&
@@ -272,7 +272,7 @@ export abstract class HttpObjectEncoder<
     const serialized = message.headers.serialize()
     const chunked = message.isChunked()
     const full =
-      message instanceof FullHttpRequest || message instanceof FullHttpResponse
+      message instanceof FullHttpResponse || message instanceof FullHttpRequest
     const bodySize = full ? message.content.readableBytes : 0
     const estimate =
       line.length + 2 + serialized.length + 2 + bodySize + (chunked ? 64 : 0)
@@ -301,9 +301,9 @@ export abstract class HttpObjectEncoder<
   ): void {
     const size = content.readableBytes
     const ending =
-      source instanceof LastHttpContent ||
+      source instanceof FullHttpResponse ||
       source instanceof FullHttpRequest ||
-      source instanceof FullHttpResponse
+      source instanceof LastHttpContent
     if (this.state === 'initial') {
       throw new EncoderError('Content is unexpected')
     }
@@ -341,8 +341,8 @@ export abstract class HttpObjectEncoder<
     this.headersLength = -1
     if (this.state !== 'initial') return -1
     if (
-      !(message instanceof FullHttpRequest) &&
-      !(message instanceof FullHttpResponse)
+      !(message instanceof FullHttpResponse) &&
+      !(message instanceof FullHttpRequest)
     ) {
       return -1
     }
@@ -389,8 +389,8 @@ export abstract class HttpObjectEncoder<
     }
 
     if (
-      !(message instanceof FullHttpRequest) &&
-      !(message instanceof FullHttpResponse)
+      !(message instanceof FullHttpResponse) &&
+      !(message instanceof FullHttpRequest)
     ) {
       throw new EncoderError('Message is not whole')
     }

@@ -27,10 +27,25 @@ export type Transport = {
   writeRange?(bytes: Uint8Array, offset: number, length: number): number
 
   /**
+   * Whether writes retain passed buffers asynchronously after returning
+   */
+  readonly asyncWrite?: boolean
+
+  /**
    * Sends owned immutable bytes directly without copying
    * @param bytes immutable array to send
    */
   writeOwned?(bytes: Uint8Array): number
+
+  /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  cork?(): void
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  uncork?(): void
 
   /**
    * Shuts the socket down once what it holds is sent

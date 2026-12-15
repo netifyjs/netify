@@ -33,6 +33,20 @@ export type RuntimeBytes = {
   latin1Slice(bytes: Uint8Array, start: number, end: number): string
 
   /**
+   * Encodes Latin-1 into a byte array
+   * @param target destination array
+   * @param text string to encode
+   * @param offset starting offset
+   * @param length byte cap
+   */
+  latin1Write(
+    target: Uint8Array,
+    text: string,
+    offset: number,
+    length: number,
+  ): number
+
+  /**
    * Copies a byte range from one array into another
    * @param source array to read from
    * @param target array to write into

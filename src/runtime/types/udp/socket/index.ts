@@ -35,6 +35,14 @@ export type RuntimeUdpSocket = {
   send(bytes: Uint8Array, port?: number, hostname?: string): boolean
 
   /**
+   * Sends one owned immutable datagram without copying
+   * @param bytes immutable datagram payload
+   * @param port recipient port for unconnected sockets
+   * @param hostname recipient host for unconnected sockets
+   */
+  sendOwned?(bytes: Uint8Array, port?: number, hostname?: string): boolean
+
+  /**
    * Sends a batch of datagrams
    * @param packets payloads or target triples
    */

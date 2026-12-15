@@ -52,6 +52,11 @@ export class DatagramOutbound implements Outbound, Flushable {
   private lent: boolean[]
 
   /**
+   * Whether each payload is owned and immutable
+   */
+  private owned: boolean[]
+
+  /**
    * Ring index of the oldest waiting packet
    */
   private head: number
@@ -142,6 +147,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets = []
     this.recipients = []
     this.lent = []
+    this.owned = []
     this.head = 0
     this.count = 0
     this.mask = 0
@@ -229,8 +235,13 @@ export class DatagramOutbound implements Outbound, Flushable {
    * Queues raw bytes directly for a recipient without wrapping in a packet or ByteBuf
    * @param bytes payload bytes to send
    * @param recipient destination address, or null for the connected peer
+   * @param owned whether the caller will not mutate bytes afterwards
    */
-  public sendRaw(bytes: Uint8Array, recipient: PacketAddress | null): void {
+  public sendRaw(
+    bytes: Uint8Array,
+    recipient: PacketAddress | null,
+    owned = false,
+  ): void {
     if (this.failure !== null) return
     if (recipient === null && !this.transport.isConnected) {
       throw new TypeError('Recipient is missing')
@@ -248,6 +259,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets[slot] = bytes
     this.recipients[slot] = recipient
     this.lent[slot] = false
+    this.owned[slot] = owned
     this.count += 1
     this.actual += bytes.length
     this.resize(weight)
@@ -371,6 +383,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets = []
     this.recipients = []
     this.lent = []
+    this.owned = []
     this.head = 0
     this.count = 0
     this.mask = 0
@@ -405,10 +418,17 @@ export class DatagramOutbound implements Outbound, Flushable {
     const lent = borrowed && this.inside
     if (this.count === this.packets.length) this.grow()
 
+    const copied = borrowed && !lent
+    const payload = copied ? bytes.slice() : bytes
     const slot = (this.head + this.count) & this.mask
-    this.packets[slot] = borrowed && !lent ? bytes.slice() : bytes
+    this.packets[slot] = payload
     this.recipients[slot] = recipient
     this.lent[slot] = lent
+    this.owned[slot] =
+      copied ||
+      (!borrowed &&
+        payload.byteOffset === 0 &&
+        payload.byteLength === payload.buffer.byteLength)
     this.count += 1
     if (lent) this.lending += 1
     this.actual += bytes.length
@@ -427,6 +447,7 @@ export class DatagramOutbound implements Outbound, Flushable {
         this.head,
         this.mask,
         count,
+        this.owned,
       )
       if (sent < 0) {
         this.events.failed(
@@ -459,6 +480,7 @@ export class DatagramOutbound implements Outbound, Flushable {
         this.packets[slot] = PacketRing.gone
         this.recipients[slot] = null
         this.lent[slot] = false
+        this.owned[slot] = false
         slot = (slot + 1) & mask
       }
 
@@ -478,6 +500,7 @@ export class DatagramOutbound implements Outbound, Flushable {
       weight += length === 0 ? 1 : length
       this.packets[slot] = PacketRing.gone
       this.recipients[slot] = null
+      this.owned[slot] = false
       if (this.lent[slot] === true) {
         this.lent[slot] = false
         this.lending -= 1
@@ -500,11 +523,13 @@ export class DatagramOutbound implements Outbound, Flushable {
       this.packets,
       this.recipients,
       this.lent,
+      this.owned,
       this.head,
     )
     this.packets = next.packets
     this.recipients = next.recipients
     this.lent = next.lent
+    this.owned = next.owned
     this.head = 0
     this.mask = next.mask
   }
@@ -533,6 +558,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     PacketRing.shared.keep(
       this.packets,
       this.lent,
+      this.owned,
       this.head,
       this.count,
       this.mask,

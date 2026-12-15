@@ -20,6 +20,11 @@ export type PacketRingGrowth = {
   readonly lent: boolean[]
 
   /**
+   * Expanded ownership flags
+   */
+  readonly owned: boolean[]
+
+  /**
    * Bitmask for the expanded ring capacity
    */
   readonly mask: number

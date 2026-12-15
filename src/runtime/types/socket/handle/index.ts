@@ -26,10 +26,25 @@ export type RuntimeSocket<T = unknown> = {
   write(bytes: Uint8Array, offset?: number, length?: number): number
 
   /**
+   * Whether writes retain passed buffers asynchronously after returning
+   */
+  readonly asyncWrite?: boolean
+
+  /**
    * Writes owned bytes directly without copying, or -1 if closed
    * @param bytes immutable payload to send
    */
   readonly writeOwned?: (bytes: Uint8Array) => number
+
+  /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  cork?(): void
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  uncork?(): void
 
   /**
    * Half-closes the writable side of the socket

@@ -23,7 +23,12 @@ export class CumulationBuffer {
   /**
    * Bytes held over from earlier reads, or null
    */
-  public current: ByteBuf | null
+  private active: ByteBuf | null
+
+  /**
+   * Monotonic counter bumped on every cumulation mutation
+   */
+  private revision: number
 
   /**
    * Remaining incoming bytes waiting behind a stitched straddling frame, or null
@@ -49,11 +54,35 @@ export class CumulationBuffer {
    * Starts empty with no buffered bytes or cached tails
    */
   public constructor() {
-    this.current = null
+    this.active = null
+    this.revision = 0
     this.pending = null
     this.tailFirst = null
     this.tailSecond = null
     this.tailSlot = 0
+  }
+
+  /**
+   * Bytes held over from earlier reads, or null
+   */
+  public get current(): ByteBuf | null {
+    return this.active
+  }
+
+  /**
+   * Replaces the active cumulation buffer and bumps its version
+   * @param value replacement buffer, or null
+   */
+  public set current(value: ByteBuf | null) {
+    this.active = value
+    this.revision = (this.revision + 1) | 0
+  }
+
+  /**
+   * Current cumulation revision counter
+   */
+  public get version(): number {
+    return this.revision
   }
 
   /**
@@ -123,6 +152,7 @@ export class CumulationBuffer {
     }
 
     held.writeBytes(message)
+    this.revision = (this.revision + 1) | 0
   }
 
   /**
@@ -148,6 +178,7 @@ export class CumulationBuffer {
       this.current = target
     } else {
       held.writeBytes(message, message.readerIndex, needed)
+      this.revision = (this.revision + 1) | 0
       if (held.capacity > CumulationBuffer.tailRetainLimit) {
         if (held === this.tailFirst) this.tailFirst = null
         else if (held === this.tailSecond) this.tailSecond = null
@@ -223,20 +254,6 @@ export class CumulationBuffer {
         this.tailSecond = null
       }
     }
-  }
-
-  /**
-   * True if cumulation was replaced, resized or extended during a direct delivery
-   * @param input original buffer being scanned
-   * @param bytes backing array observed before delivery
-   * @param limit writer index observed before delivery
-   */
-  public hasChanged(input: ByteBuf, bytes: Uint8Array, limit: number): boolean {
-    return (
-      this.current !== input ||
-      input.array !== bytes ||
-      input.writerIndex !== limit
-    )
   }
 
   /**

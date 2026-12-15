@@ -4,20 +4,35 @@ import type { NodeWebSocketAdapter } from '../socket/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'
 
 /**
+ * Subscribers and cached flat fan-out snapshot for a single topic
+ */
+type TopicGroup<T> = {
+  /**
+   * Subscribed WebSocket adapters
+   */
+  readonly members: Set<NodeWebSocketAdapter<T>>
+
+  /**
+   * Flat snapshot invalidated on membership changes, or null
+   */
+  snapshot: NodeWebSocketAdapter<T>[] | null
+}
+
+/**
  * Manages WebSocket topic subscriptions and pre-framed fan-out publishing
  * @class
  */
 export class NodeWebSocketTopics<T> {
   /**
-   * Topic name to subscribed WebSocket adapters
+   * Topic name to subscriber group
    */
-  private readonly topics: Map<string, Set<NodeWebSocketAdapter<T>>>
+  private readonly topics: Map<string, TopicGroup<T>>
 
   /**
    * Sets up an empty topic registry
    */
   public constructor() {
-    this.topics = new Map<string, Set<NodeWebSocketAdapter<T>>>()
+    this.topics = new Map<string, TopicGroup<T>>()
   }
 
   /**
@@ -25,7 +40,7 @@ export class NodeWebSocketTopics<T> {
    * @param topic topic name
    */
   public subscriberCount(topic: string): number {
-    return this.topics.get(topic)?.size ?? 0
+    return this.topics.get(topic)?.members.size ?? 0
   }
 
   /**
@@ -34,13 +49,18 @@ export class NodeWebSocketTopics<T> {
    * @param socket subscriber
    */
   public add(topic: string, socket: NodeWebSocketAdapter<T>): void {
-    let members = this.topics.get(topic)
-    if (members === undefined) {
-      members = new Set<NodeWebSocketAdapter<T>>()
-      this.topics.set(topic, members)
+    let group = this.topics.get(topic)
+    if (group === undefined) {
+      group = {
+        members: new Set<NodeWebSocketAdapter<T>>(),
+        snapshot: null,
+      }
+      this.topics.set(topic, group)
     }
 
-    members.add(socket)
+    const before = group.members.size
+    group.members.add(socket)
+    if (group.members.size !== before) group.snapshot = null
   }
 
   /**
@@ -49,11 +69,14 @@ export class NodeWebSocketTopics<T> {
    * @param socket subscriber
    */
   public remove(topic: string, socket: NodeWebSocketAdapter<T>): void {
-    const members = this.topics.get(topic)
-    if (members === undefined) return
+    const group = this.topics.get(topic)
+    if (group?.members.delete(socket) !== true) return
 
-    members.delete(socket)
-    if (members.size === 0) this.topics.delete(topic)
+    if (group.members.size === 0) {
+      this.topics.delete(topic)
+    } else {
+      group.snapshot = null
+    }
   }
 
   /**
@@ -67,10 +90,18 @@ export class NodeWebSocketTopics<T> {
     message: Uint8Array | string,
     excluded: NodeWebSocketAdapter<T> | null,
   ): number {
-    const members = this.topics.get(topic)
-    if (members === undefined || members.size === 0) return 0
-    if (members.size === 1 && excluded !== null && members.has(excluded)) {
-      return 0
+    const group = this.topics.get(topic)
+    if (group === undefined) return 0
+
+    const members = group.members
+    const count = members.size
+    if (count === 0) return 0
+    if (count === 1 && excluded !== null && members.has(excluded)) return 0
+
+    let list = group.snapshot
+    if (list === null) {
+      list = Array.from<NodeWebSocketAdapter<T>>(members)
+      group.snapshot = list
     }
 
     const payloadBytes =
@@ -81,8 +112,10 @@ export class NodeWebSocketTopics<T> {
 
     let delivered = 0
     let backpressured = false
-    for (const member of members) {
-      if (member === excluded) continue
+    const total = list.length
+    for (let index = 0; index < total; index++) {
+      const member = list[index]
+      if (member === undefined || member === excluded) continue
 
       const result = member.sendPreframed(framed, payloadBytes)
       if (result < 0) {

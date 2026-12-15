@@ -9,9 +9,14 @@ export class BufferSearch {
   public static readonly shared: BufferSearch = new BufferSearch()
 
   /**
+   * Longest range scanned directly in JS
+   */
+  private static readonly loopLimit: number = 64
+
+  /**
    * Longest shared-array search done by hand
    */
-  private static readonly scanAt: number = 64
+  private static readonly scanAt: number = 256
 
   /**
    * Minimum trailing slack allowed for a direct native byte search
@@ -39,21 +44,29 @@ export class BufferSearch {
     end: number,
   ): number {
     const size = end - start
+    if (size <= BufferSearch.loopLimit) {
+      for (let index = start; index < end; index++) {
+        if (storage[index] === value) return index
+      }
+
+      return -1
+    }
+
     if (storage.length - end <= Math.max(size, BufferSearch.indexWindow)) {
       const index = storage.indexOf(value, start)
       return index < end ? index : -1
     }
 
-    if (size > BufferSearch.scanAt) {
-      const index = storage.subarray(start, end).indexOf(value)
-      return index === -1 ? -1 : start + index
+    if (size <= BufferSearch.scanAt) {
+      for (let index = start; index < end; index++) {
+        if (storage[index] === value) return index
+      }
+
+      return -1
     }
 
-    for (let index = start; index < end; index++) {
-      if (storage[index] === value) return index
-    }
-
-    return -1
+    const index = storage.subarray(start, end).indexOf(value)
+    return index === -1 ? -1 : start + index
   }
 
   /**

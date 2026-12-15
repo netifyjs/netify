@@ -3,6 +3,7 @@ import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { DecoderError } from '../../error/index.ts'
 import type { HttpHeaders } from '../headers/index.ts'
+import { HeaderSyntax } from '../headers/syntax/index.ts'
 import { HttpContent } from '../message/content/index.ts'
 import { FullHttpRequest } from '../message/full/request/index.ts'
 import { FullHttpResponse } from '../message/full/response/index.ts'
@@ -229,7 +230,17 @@ export class HttpObjectAggregator extends InboundHandlerAdapter {
     }
 
     if (!full.headers.hasContentLength) {
-      full.setContentLength(content.readableBytes)
+      if (content.readableBytes === 0) {
+        full.headers.appendParsed(
+          'content-length',
+          'Content-Length',
+          '0',
+          true,
+          HeaderSyntax.bitContentLength,
+        )
+      } else {
+        full.setContentLength(content.readableBytes)
+      }
     }
 
     return full

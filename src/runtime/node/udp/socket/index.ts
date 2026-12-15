@@ -281,6 +281,35 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   }
 
   /**
+   * Sends one owned datagram without copying
+   * @param bytes immutable datagram payload
+   * @param port recipient port for unconnected sockets
+   * @param hostname recipient host for unconnected sockets
+   */
+  public sendOwned(
+    bytes: Uint8Array,
+    port?: number,
+    hostname?: string,
+  ): boolean {
+    if (this.isClosed) return false
+
+    const payload = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    if (this.connected !== null) {
+      this.raw.send(payload, this.onSendResult)
+      return true
+    }
+
+    if (port === undefined || hostname === undefined) {
+      throw new Error('Recipient is missing')
+    }
+
+    this.raw.send(payload, port, hostname, this.onSendResult)
+    return true
+  }
+
+  /**
    * Sends a batch of datagrams
    * @param packets payloads or target triples
    */

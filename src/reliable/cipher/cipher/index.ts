@@ -277,7 +277,7 @@ export class PacketCipher {
 
     this.counter += 1
     const nonce = this.nonce
-    const high = Math.floor(counter / 0x1_0000_0000)
+    const high = counter > 0xffff_ffff ? Math.floor(counter / 0x1_0000_0000) : 0
     const low = counter >>> 0
     const b0 = (high >>> 24) & 0xff
     const b1 = (high >>> 16) & 0xff
@@ -307,7 +307,7 @@ export class PacketCipher {
       length > dataHeaderSize
         ? cipher.update(packet.subarray(dataHeaderSize, length))
         : null
-    cipher.final()
+    const final = cipher.final()
 
     const sealed = new Uint8Array(length + PacketCipher.overhead)
     sealed.set(aad, 0)
@@ -320,6 +320,10 @@ export class PacketCipher {
     sealed[dataHeaderSize + 6] = b6
     sealed[dataHeaderSize + 7] = b7
     if (body !== null) sealed.set(body, dataHeaderSize + counterSize)
+    if (final.length > 0) {
+      sealed.set(final, dataHeaderSize + counterSize + (body?.length ?? 0))
+    }
+
     sealed.set(cipher.getAuthTag(), sealed.length - tagSize)
     return sealed
   }

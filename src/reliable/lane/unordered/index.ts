@@ -75,8 +75,10 @@ export class UnorderedReceiver {
    * @param id its id
    * @param index fragment position
    * @param count fragments in the whole message
-   * @param payload the bytes
+   * @param payload backing byte array
    * @param deliver gets the whole message
+   * @param offset start index inside payload
+   * @param length message byte count
    */
   public receive(
     id: number,
@@ -84,6 +86,8 @@ export class UnorderedReceiver {
     count: number,
     payload: Uint8Array,
     deliver: Deliver,
+    offset = 0,
+    length: number = payload.length,
   ): boolean {
     const ahead = (id - this.floor) & 0xffff
     if (ahead >= 0x8000) return true
@@ -93,11 +97,11 @@ export class UnorderedReceiver {
 
     if (count === 1) {
       this.mark(id)
-      deliver(payload)
+      deliver(payload, offset, length)
       return true
     }
 
-    if (payload.length === 0) return false
+    if (length === 0) return false
 
     const base = (id - index) & 0xffff
     const behind = (this.floor - base) & 0xffff
@@ -119,18 +123,18 @@ export class UnorderedReceiver {
 
     const group = existing ?? UnorderedReceiver.createGroup(count)
     const baseCost = fresh ? messageOverhead + count * 8 : 0
-    const pieceCost = payload.length + messageOverhead
+    const pieceCost = length + messageOverhead
     const cost = baseCost + pieceCost
-    if (!this.fits(group, index, count, payload.length, cost)) {
+    if (!this.fits(group, index, count, length, cost)) {
       if (this.heldBytes + cost <= this.maxHeldBytes) return false
 
       this.pruneGroups()
-      if (!this.fits(group, index, count, payload.length, cost)) return false
+      if (!this.fits(group, index, count, length, cost)) return false
     }
 
-    group.pieces[index] = payload.slice()
+    group.pieces[index] = payload.slice(offset, offset + length)
     group.received += 1
-    group.bytes += payload.length
+    group.bytes += length
     group.cost += cost
     this.heldBytes += cost
     if (group.received < count) {
@@ -142,7 +146,8 @@ export class UnorderedReceiver {
     this.groups.delete(base)
     this.heldBytes -= group.cost
     this.mark(id)
-    deliver(UnorderedReceiver.concat(group))
+    const whole = UnorderedReceiver.concat(group)
+    deliver(whole, 0, whole.length)
     return true
   }
 

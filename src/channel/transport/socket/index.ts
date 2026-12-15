@@ -2,20 +2,61 @@ import type { RuntimeSocket } from '../../../runtime/types/index.ts'
 import type { Transport } from '../contract/index.ts'
 
 /**
+ * Runtime socket guaranteed to expose writeOwned
+ */
+type OwnedSocket = RuntimeSocket<unknown> & {
+  /**
+   * Writes owned bytes directly without copying, or -1 if closed
+   * @param bytes immutable payload to send
+   */
+  writeOwned(bytes: Uint8Array): number
+}
+
+/**
  * A TCP or Unix socket under a channel
  * @class
  */
 export class SocketTransport implements Transport {
+  /**
+   * Whether writes retain passed buffers after returning
+   */
+  public readonly asyncWrite?: boolean
+
+  /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  public readonly cork?: () => void
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  public readonly uncork?: () => void
+
   /**
    * Underlying runtime socket
    */
   private readonly socket: RuntimeSocket<unknown>
 
   /**
+   * Whether the underlying socket exposes writeOwned
+   */
+  private readonly hasWriteOwned: boolean
+
+  /**
    * @param socket runtime stream socket
    */
   public constructor(socket: RuntimeSocket<unknown>) {
     this.socket = socket
+    this.hasWriteOwned = socket.writeOwned !== undefined
+    if (socket.asyncWrite === true) this.asyncWrite = true
+    if (socket.cork !== undefined && socket.uncork !== undefined) {
+      this.cork = (): void => {
+        this.socket.cork?.()
+      }
+      this.uncork = (): void => {
+        this.socket.uncork?.()
+      }
+    }
   }
 
   /**
@@ -56,8 +97,8 @@ export class SocketTransport implements Transport {
    * @param bytes immutable array to send
    */
   public writeOwned(bytes: Uint8Array): number {
-    if (this.socket.writeOwned !== undefined) {
-      return this.socket.writeOwned(bytes)
+    if (this.hasWriteOwned) {
+      return (this.socket as OwnedSocket).writeOwned(bytes)
     }
 
     return this.socket.write(bytes)

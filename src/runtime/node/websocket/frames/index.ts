@@ -5,17 +5,37 @@ import { CorruptedFrameError } from '../../../../codec/websocket/error/index.ts'
 import { BinaryWebSocketFrame } from '../../../../codec/websocket/frame/binary/index.ts'
 import { CloseWebSocketFrame } from '../../../../codec/websocket/frame/close/index.ts'
 import { ContinuationWebSocketFrame } from '../../../../codec/websocket/frame/continuation/index.ts'
+import { WebSocketOpcode } from '../../../../codec/websocket/frame/opcode/index.ts'
 import { PingWebSocketFrame } from '../../../../codec/websocket/frame/ping/index.ts'
 import { PongWebSocketFrame } from '../../../../codec/websocket/frame/pong/index.ts'
 import { TextWebSocketFrame } from '../../../../codec/websocket/frame/text/index.ts'
-import type { RuntimeWebSocketHandler } from '../../../types/index.ts'
+import { RuntimeBytesHelper } from '../../../bytes/index.ts'
+import type {
+  RuntimeBytes,
+  RuntimeWebSocket,
+  RuntimeWebSocketHandler,
+} from '../../../types/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
+
+/**
+ * Message callback optionally accepting the precomputed UTF-8 byte length
+ */
+type SizedMessageCallback<T> = (
+  socket: RuntimeWebSocket<T>,
+  message: string | Uint8Array,
+  byteLength?: number,
+) => void
 
 /**
  * Pipeline handler delivering decoded WebSocket frames to a NodeWebSocketAdapter
  * @class
  */
 export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
+  /**
+   * Runtime byte helpers cached for direct text decoding
+   */
+  private static readonly bytes: RuntimeBytes = RuntimeBytesHelper.shared
+
   /**
    * Strict UTF-8 decoder for fragmented text messages
    */
@@ -40,6 +60,11 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
    * Caller lifecycle callbacks
    */
   private readonly handler: RuntimeWebSocketHandler<T>
+
+  /**
+   * Message callback forwarding optional UTF-8 byte length
+   */
+  private readonly sizedMessage: SizedMessageCallback<T>
 
   /**
    * Fragmented message kind currently being reassembled, or null
@@ -68,6 +93,7 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
 
     this.socket = socket
     this.handler = handler
+    this.sizedMessage = handler.message
     this.fragmentKind = null
     this.fragmentChunks = []
     this.fragmentBytes = 0
@@ -82,18 +108,80 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   }
 
   /**
-   * Dispatches decoded WebSocket frames
-   * @param _context handler context
-   * @param message decoded frame
+   * Receives a decoded frame directly from WebSocketFrameDecoder without wrapper allocations
+   * @param opcode RFC 6455 four bit opcode
+   * @param finalFragment whether the FIN bit is set
+   * @param bytes unmasked backing byte array
+   * @param start first payload byte index
+   * @param length payload byte count
+   * @param ascii whether every byte is already proven to be 7-bit ASCII
    */
-  public override channelRead(
-    _context: HandlerContext,
-    message: unknown,
+  public receiveFrame(
+    opcode: number,
+    finalFragment: boolean,
+    bytes: Uint8Array,
+    start: number,
+    length: number,
+    ascii: boolean,
   ): void {
     this.socket.resetIdle()
 
-    if (message instanceof PingWebSocketFrame) {
-      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
+    if (opcode === WebSocketOpcode.TEXT) {
+      if (finalFragment) {
+        const text =
+          length === 0
+            ? ''
+            : ascii
+              ? NodeWebSocketFrameHandler.bytes.latin1Slice(
+                  bytes,
+                  start,
+                  start + length,
+                )
+              : NodeWebSocketFrameHandler.bytes.utf8Slice(
+                  bytes,
+                  start,
+                  start + length,
+                )
+        this.sizedMessage(this.socket, text, length)
+        return
+      }
+
+      const payload =
+        length === 0
+          ? NodeWebSocketFrameHandler.emptyBytes
+          : bytes.subarray(start, start + length)
+      this.beginFragment('text', payload)
+      return
+    }
+
+    if (opcode === WebSocketOpcode.BINARY) {
+      const payload =
+        length === 0
+          ? NodeWebSocketFrameHandler.emptyBytes
+          : bytes.subarray(start, start + length)
+      if (finalFragment) {
+        this.handler.message(this.socket, payload)
+        return
+      }
+
+      this.beginFragment('binary', payload)
+      return
+    }
+
+    if (opcode === WebSocketOpcode.CONTINUATION) {
+      const payload =
+        length === 0
+          ? NodeWebSocketFrameHandler.emptyBytes
+          : bytes.subarray(start, start + length)
+      this.appendFragment(payload, finalFragment)
+      return
+    }
+
+    if (opcode === WebSocketOpcode.PING) {
+      const payload =
+        length === 0
+          ? NodeWebSocketFrameHandler.emptyBytes
+          : bytes.subarray(start, start + length)
       if (this.socket.readyState === 1) {
         this.socket.replyPong(payload)
       }
@@ -105,20 +193,36 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
       return
     }
 
-    if (message instanceof PongWebSocketFrame) {
-      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
+    if (opcode === WebSocketOpcode.PONG) {
+      const payload =
+        length === 0
+          ? NodeWebSocketFrameHandler.emptyBytes
+          : bytes.subarray(start, start + length)
       this.handler.pong?.(this.socket, payload)
-      return
     }
+  }
 
-    if (message instanceof CloseWebSocketFrame) {
-      this.socket.handleRemoteClose(message.statusCode, message.reasonText)
-      return
-    }
+  /**
+   * Dispatches decoded WebSocket frames
+   * @param _context handler context
+   * @param message decoded frame
+   */
+  public override channelRead(
+    _context: HandlerContext,
+    message: unknown,
+  ): void {
+    this.socket.resetIdle()
 
     if (message instanceof TextWebSocketFrame) {
       if (message.finalFragment) {
-        this.handler.message(this.socket, message.text())
+        const rawText = message.rawText
+        const byteLength =
+          rawText !== null
+            ? message.textByteLength >= 0
+              ? message.textByteLength
+              : undefined
+            : message.content.readableBytes
+        this.sizedMessage(this.socket, message.text(), byteLength)
         return
       }
 
@@ -145,6 +249,30 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
         NodeWebSocketFrameHandler.bytesOf(message.content),
         message.finalFragment,
       )
+      return
+    }
+
+    if (message instanceof CloseWebSocketFrame) {
+      this.socket.handleRemoteClose(message.statusCode, message.reasonText)
+      return
+    }
+
+    if (message instanceof PingWebSocketFrame) {
+      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
+      if (this.socket.readyState === 1) {
+        this.socket.replyPong(payload)
+      }
+
+      if (this.socket.readyState === 1) {
+        this.handler.ping?.(this.socket, payload)
+      }
+
+      return
+    }
+
+    if (message instanceof PongWebSocketFrame) {
+      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
+      this.handler.pong?.(this.socket, payload)
     }
   }
 
@@ -233,11 +361,11 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
       return
     }
 
-    this.handler.message(this.socket, decoded)
+    this.sizedMessage(this.socket, decoded, total)
   }
 
   /**
-   * Extracts an owned Uint8Array from a frame ByteBuf
+   * Extracts a Uint8Array view or copy from a frame ByteBuf
    * @param content frame payload buffer
    */
   private static bytesOf(content: ByteBuf): Uint8Array {
@@ -245,6 +373,8 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
     const end = content.arrayOffset + content.writerIndex
     if (start === end) return NodeWebSocketFrameHandler.emptyBytes
 
-    return content.array.slice(start, end)
+    return content.sharesBacking
+      ? content.array.slice(start, end)
+      : content.array.subarray(start, end)
   }
 }
