@@ -207,26 +207,10 @@ export class ReliablePeer {
   }
 
   /**
-   * Updates last send timestamp
-   * @param value timestamp in ms
-   */
-  public set lastSentAt(value: number) {
-    this.wire.lastSentAt = value
-  }
-
-  /**
    * Whether a message ran out of resends
    */
   public get failed(): boolean {
     return this.wire.failed
-  }
-
-  /**
-   * Updates resend failure state
-   * @param value failure flag
-   */
-  public set failed(value: boolean) {
-    this.wire.failed = value
   }
 
   /**

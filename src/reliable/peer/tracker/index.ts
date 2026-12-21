@@ -251,6 +251,8 @@ export class PacketTracker {
   public overdue(): number {
     const received = this.received
     const newest = received.newest
+    if (newest - this.ackedTo <= PacketTracker.ackReach) return -1
+
     this.ackedTo = Math.max(this.ackedTo, newest - received.size)
 
     while (newest - this.ackedTo > PacketTracker.ackReach) {

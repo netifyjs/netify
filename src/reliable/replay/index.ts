@@ -53,20 +53,32 @@ export class ReplayWindow {
    * @param number one it doesn't refuse
    */
   public add(number: number): void {
-    const mask = this.size - 1
+    const ahead = number - this.newest
+    if (ahead > 1) this.skip(number, ahead)
+    if (ahead > 0) this.newest = number
+
+    const slot = number & (this.size - 1)
+    const word = slot >>> 5
+    this.bits[word] = (this.bits[word] ?? 0) | (1 << (slot & 31))
+  }
+
+  /**
+   * Clears the numbers a jump passed over
+   * @param number the number jumped to
+   * @param ahead how far the jump was
+   */
+  private skip(number: number, ahead: number): void {
     const bits = this.bits
-    if (number - this.newest >= this.size) {
+    if (ahead >= this.size) {
       bits.fill(0)
-    } else {
-      for (let skipped = this.newest + 1; skipped < number; skipped++) {
-        const slot = skipped & mask
-        bits[slot >>> 5] = (bits[slot >>> 5] ?? 0) & ~(1 << (slot & 31))
-      }
+      return
     }
 
-    const slot = number & mask
-    bits[slot >>> 5] = (bits[slot >>> 5] ?? 0) | (1 << (slot & 31))
-    if (number > this.newest) this.newest = number
+    const mask = this.size - 1
+    for (let skipped = number - ahead + 1; skipped < number; skipped++) {
+      const slot = skipped & mask
+      bits[slot >>> 5] = (bits[slot >>> 5] ?? 0) & ~(1 << (slot & 31))
+    }
   }
 
   /**
