@@ -55,9 +55,11 @@ export class DatagramTransport implements Transport {
 
   /**
    * Whether an error is the port unreachable a closed peer causes
-   * @param error what was thrown
+   * @param error what was thrown, undefined from a bound socket on Bun
    */
   public static isRefused(error: unknown): boolean {
+    if (error === undefined) return true
+
     return (
       error instanceof Error && 'code' in error && error.code === 'ECONNREFUSED'
     )
