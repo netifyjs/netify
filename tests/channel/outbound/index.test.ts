@@ -271,4 +271,46 @@ describe('StreamOutbound', (): void => {
     expect<number[]>(thirdTransport.written()).toEqual([1, 2, 3, 4, 5, 6])
     expect<number>(triple.pendingBytes).toBe(0)
   })
+
+  test('offers a slow socket about as much as it last took', (): void => {
+    const offered: number[] = []
+
+    /**
+     * Notes how much it was offered
+     * @class
+     */
+    class OfferTransport extends FakeTransport {
+      /**
+       * Takes what fits and notes the rest
+       * @param bytes what was offered
+       */
+      public override write(bytes: Uint8Array): number {
+        offered.push(bytes.length)
+        return super.write(bytes)
+      }
+    }
+
+    const transport = new OfferTransport(0)
+    const buffer = createBuffer(transport)
+    const expected: number[] = []
+    for (let index = 0; index < 1024; index++) {
+      const frame = new Uint8Array(1024).fill(index % 251)
+      buffer.writeShared(frame)
+      expected.push(...frame)
+    }
+
+    buffer.flush()
+    buffer.send()
+    while (buffer.pendingBytes > 0) {
+      transport.budget = 16 * 1024
+      buffer.drain()
+    }
+
+    const total = offered.reduce(
+      (sum: number, size: number): number => sum + size,
+      0,
+    )
+    expect<number[]>(transport.written()).toEqual(expected)
+    expect<number>(total).toBeLessThan(expected.length * 4)
+  })
 })

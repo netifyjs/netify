@@ -76,6 +76,26 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private static readonly gatherLimit = 256 * 1024
 
   /**
+   * Least a slow socket is offered
+   */
+  private static readonly gatherFloor = 16 * 1024
+
+  /**
+   * Ring storage every outbound starts on
+   */
+  private static readonly noBytes: Uint8Array[] = []
+
+  /**
+   * Arena column every outbound starts on
+   */
+  private static readonly noArenas: (StagingArena | null)[] = []
+
+  /**
+   * Lent column every outbound starts on
+   */
+  private static readonly noLent: boolean[] = []
+
+  /**
    * Shared room for gathering queued pieces
    */
   private static readonly scratch: Uint8Array = new Uint8Array(
@@ -298,6 +318,11 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
   private failure: Error | null
 
   /**
+   * Bytes the socket is likely to take in one go
+   */
+  private appetite: number
+
+  /**
    * @param transport socket the bytes go to
    * @param limits water marks, cap and delay
    * @param events who hears about writability and failures
@@ -323,9 +348,9 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       limits.maxPendingBytes,
     )
     this.events = events
-    this.entryBytes = []
-    this.entryArenas = []
-    this.entryLent = []
+    this.entryBytes = StreamOutbound.noBytes
+    this.entryArenas = StreamOutbound.noArenas
+    this.entryLent = StreamOutbound.noLent
     this.head = 0
     this.count = 0
     this.mask = 0
@@ -354,6 +379,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     this.recent = false
     this.watched = false
     this.failure = null
+    this.appetite = StreamOutbound.gatherLimit
   }
 
   /**
@@ -645,9 +671,9 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
       slot = (slot + 1) & mask
     }
 
-    this.entryBytes = []
-    this.entryArenas = []
-    this.entryLent = []
+    this.entryBytes = StreamOutbound.noBytes
+    this.entryArenas = StreamOutbound.noArenas
+    this.entryLent = StreamOutbound.noLent
     this.head = 0
     this.count = 0
     this.mask = 0
@@ -826,9 +852,15 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
 
       this.consume(taken)
       if (taken < attempted) {
+        this.appetite = Math.min(
+          StreamOutbound.gatherLimit,
+          Math.max(StreamOutbound.gatherFloor, taken * 2),
+        )
         this.block()
         return
       }
+
+      if (this.appetite < StreamOutbound.gatherLimit) this.appetite *= 2
     }
   }
 
@@ -1083,7 +1115,7 @@ export class StreamOutbound implements Outbound, Flushable, Tidy {
     const second = entryBytes[(head + 1) & mask]
     if (first === undefined || second === undefined) return 0
 
-    const limit = StreamOutbound.gatherLimit
+    const limit = Math.min(StreamOutbound.gatherLimit, this.appetite)
     if (first.length + second.length > limit) return 0
 
     let size = 0
