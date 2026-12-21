@@ -1,6 +1,6 @@
+import type { Channel } from '../../../connection/index.ts'
 import type { HandlerContext } from '../../../context/slot/index.ts'
 import type { OutboundHandler } from '../../../handler/contracts/outbound/index.ts'
-import type { Sink } from '../sink/index.ts'
 
 /**
  * The socket end of every pipeline
@@ -8,15 +8,22 @@ import type { Sink } from '../sink/index.ts'
  */
 export class HeadHandler implements OutboundHandler {
   /**
-   * Where messages and flushes go
+   * Connection it sits at the end of
    */
-  private readonly sink: Sink
+  private readonly channel: Channel
 
   /**
-   * @param sink where messages and flushes go
+   * Starts closing the connection
    */
-  public constructor(sink: Sink) {
-    this.sink = sink
+  private readonly hangUp: () => void
+
+  /**
+   * @param channel connection it sits at the end of
+   * @param hangUp starts closing the connection
+   */
+  public constructor(channel: Channel, hangUp: () => void) {
+    this.channel = channel
+    this.hangUp = hangUp
   }
 
   /**
@@ -25,20 +32,20 @@ export class HeadHandler implements OutboundHandler {
    * @param message what reached the head
    */
   public write(_context: HandlerContext, message: unknown): void {
-    this.sink.write(message)
+    this.channel.queueOutbound(message)
   }
 
   /**
    * Asks for queued bytes to go out
    */
   public flush(): void {
-    this.sink.flush()
+    this.channel.flushDirect()
   }
 
   /**
    * Starts closing the connection
    */
   public close(): void {
-    this.sink.close()
+    this.hangUp()
   }
 }

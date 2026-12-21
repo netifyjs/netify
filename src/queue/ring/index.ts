@@ -67,6 +67,18 @@ export class RingQueue<T> {
   }
 
   /**
+   * Puts an item back at the front, growing the ring if full
+   * @param value item to store
+   */
+  public unshift(value: T): void {
+    if (this.count === this.items.length) this.grow()
+
+    this.head = (this.head - 1) & this.mask
+    this.items[this.head] = value
+    this.count += 1
+  }
+
+  /**
    * Appends an item at the back, growing the ring if full
    * @param value item to store
    */

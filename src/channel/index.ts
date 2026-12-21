@@ -33,7 +33,6 @@ export type {
   OutboundLimits,
 } from './outbound/index.ts'
 export { HeadHandler, Pipeline, TailHandler } from './pipeline/index.ts'
-export type { Sink } from './pipeline/head/index.ts'
 export type { ChannelSetup } from './setup/index.ts'
 export { ShutdownEvent } from './shutdown/index.ts'
 export { SimpleInboundHandler } from './simple/index.ts'

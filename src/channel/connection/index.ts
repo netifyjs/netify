@@ -9,8 +9,9 @@ import type { OutboundDecorator } from '../outbound/decorator/index.ts'
 import type { OutboundEvents } from '../outbound/events/index.ts'
 import type { OutboundLimits } from '../outbound/limits/index.ts'
 import { StreamOutbound } from '../outbound/stream/index.ts'
-import { HeadHandler, type Sink } from '../pipeline/head/index.ts'
+import { HeadHandler } from '../pipeline/head/index.ts'
 import { Pipeline } from '../pipeline/index.ts'
+import { RingQueue } from '../../queue/ring/index.ts'
 import type { ChannelSetup } from '../setup/index.ts'
 import type { Transport } from '../transport/contract/index.ts'
 
@@ -63,6 +64,16 @@ export class Channel {
    * Default of 5 seconds to finish a close
    */
   public static readonly defaultCloseTimeout: number = 5000
+
+  /**
+   * Limits for channels that keep the defaults
+   */
+  private static readonly defaultLimits: OutboundLimits = {
+    highWaterMark: Channel.defaultHighWaterMark,
+    lowWaterMark: Channel.defaultLowWaterMark,
+    maxPendingBytes: Channel.defaultMaxPendingBytes,
+    flushDelay: 0,
+  }
 
   /**
    * Next id handed out
@@ -145,14 +156,9 @@ export class Channel {
   private readonly closeTimeout: number
 
   /**
-   * Reads held back while paused, from first onwards, or null
+   * Reads held back while paused, or null
    */
-  private backlog: Held[] | null
-
-  /**
-   * Index of the oldest held read
-   */
-  private first: number
+  private backlog: RingQueue<Held> | null
 
   /**
    * Bytes held back
@@ -255,7 +261,6 @@ export class Channel {
       options.maxBacklogBytes ?? Channel.defaultMaxBacklogBytes
     this.closeTimeout = options.closeTimeout ?? Channel.defaultCloseTimeout
     this.backlog = null
-    this.first = 0
     this.backlogBytes = 0
     this.writableWaiters = null
     this.received = 0
@@ -273,13 +278,7 @@ export class Channel {
     this.inbound = null
     this.readEnd = null
     this.readEnds = null
-    this.limits = {
-      highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
-      lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
-      maxPendingBytes:
-        options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
-      flushDelay: options.flushDelay ?? 0,
-    }
+    this.limits = Channel.limitsOf(options)
     this.events = {
       writability:
         options.pauseWhenUnwritable === true
@@ -298,18 +297,33 @@ export class Channel {
     this.streamOutbound =
       this.outbound instanceof StreamOutbound ? this.outbound : null
 
-    const sink: Sink = {
-      write: (message: unknown): void => {
-        this.outbound.write(message)
-      },
-      flush: (): void => {
-        this.outbound.flush()
-      },
-      close: (): void => {
-        this.shutdown()
-      },
+    const head = new HeadHandler(this, (): void => {
+      this.shutdown()
+    })
+    this.pipeline = new Pipeline(this, head, logger)
+  }
+
+  /**
+   * Outbound limits for a set of options
+   * @param options what the channel was given
+   */
+  private static limitsOf(options: ChannelOptions): OutboundLimits {
+    if (
+      options.highWaterMark === undefined &&
+      options.lowWaterMark === undefined &&
+      options.maxPendingBytes === undefined &&
+      options.flushDelay === undefined
+    ) {
+      return Channel.defaultLimits
     }
-    this.pipeline = new Pipeline(this, new HeadHandler(sink), logger)
+
+    return {
+      highWaterMark: options.highWaterMark ?? Channel.defaultHighWaterMark,
+      lowWaterMark: options.lowWaterMark ?? Channel.defaultLowWaterMark,
+      maxPendingBytes:
+        options.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
+      flushDelay: options.flushDelay ?? 0,
+    }
   }
 
   /**
@@ -698,8 +712,8 @@ export class Channel {
   public deferRead(resume: () => void): void {
     if (this.finished) return
 
-    this.backlog ??= []
-    this.backlog.splice(this.first, 0, { message: null, size: 0, resume })
+    this.backlog ??= new RingQueue<Held>()
+    this.backlog.unshift({ message: null, size: 0, resume })
     if (this.pauses === 0 && !this.reading) this.release()
   }
 
@@ -835,12 +849,7 @@ export class Channel {
       }
     }
 
-    if (
-      this.backlog !== null &&
-      this.first < this.backlog.length &&
-      !this.releasing &&
-      this.pauses === 0
-    ) {
+    if (this.backlog !== null && !this.releasing && this.pauses === 0) {
       this.release()
     }
 
@@ -890,7 +899,7 @@ export class Channel {
       return
     }
 
-    this.backlog ??= []
+    this.backlog ??= new RingQueue<Held>()
     this.backlog.push({ message, size, resume: null })
     this.backlogBytes += size
   }
@@ -913,13 +922,12 @@ export class Channel {
     this.releasing = true
     try {
       while (
-        this.first < backlog.length &&
+        !backlog.isEmpty &&
         this.pauses === 0 &&
         !this.reading &&
         !this.finished
       ) {
-        const held = backlog[this.first]
-        this.first += 1
+        const held = backlog.shift()
         if (held === undefined) continue
 
         this.backlogBytes -= held.size
@@ -927,10 +935,7 @@ export class Channel {
       }
     } finally {
       this.releasing = false
-      if (this.backlog === backlog && this.first >= backlog.length) {
-        this.backlog = null
-        this.first = 0
-      }
+      if (this.backlog === backlog && backlog.isEmpty) this.backlog = null
     }
   }
 
@@ -1053,7 +1058,6 @@ export class Channel {
     this.transportPaused = false
     this.active = false
     this.backlog = null
-    this.first = 0
     this.backlogBytes = 0
     this.outbound.fail(error)
 
