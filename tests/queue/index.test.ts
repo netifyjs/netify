@@ -44,6 +44,19 @@ describe('RingQueue', (): void => {
     expect<number | undefined>(queue.shift()).toBeUndefined()
   })
 
+  test('puts items back at the front across wrap-around and growth', (): void => {
+    const queue = new RingQueue<number>({ initialCapacity: 2 })
+    queue.push(3)
+    queue.unshift(2)
+    queue.unshift(1)
+    queue.push(4)
+
+    const drained: (number | undefined)[] = []
+    while (!queue.isEmpty) drained.push(queue.shift())
+
+    expect<(number | undefined)[]>(drained).toEqual([1, 2, 3, 4])
+  })
+
   test('clears popped and cleared slots and rejects invalid capacities', (): void => {
     const queue = new RingQueue<{ readonly id: number }>({ initialCapacity: 4 })
     queue.push({ id: 1 })

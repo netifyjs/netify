@@ -476,6 +476,39 @@ describe('Channel', (): void => {
     expect<number>(count).toBe(5000)
   })
 
+  test('lets go of handled reads while more keep arriving', async (): Promise<void> => {
+    const channel = createChannel(new FakeTransport())
+    const handled: WeakRef<object>[] = []
+    channel.pipeline.addLast<InboundHandler>('slow', {
+      /**
+       * Pauses on every message
+       * @param context the connection
+       * @param message what arrived
+       */
+      channelRead: (context: HandlerContext, message: unknown): void => {
+        context.channel.pauseReads()
+        handled.push(new WeakRef<object>(message as object))
+      },
+    })
+    channel.activate()
+
+    channel.receive({ index: 0 }, 1)
+    for (let index = 1; index <= 1000; index++) {
+      channel.receive({ index }, 1)
+      if (index > 1) channel.resumeReads()
+    }
+
+    await Bun.sleep(0)
+    Bun.gc(true)
+    const alive = handled.filter(
+      (reference: WeakRef<object>): boolean => reference.deref() !== undefined,
+    )
+
+    expect<number>(handled.length).toBe(1000)
+    expect<number>(alive.length).toBeLessThan(50)
+    expect<boolean>(channel.isOpen).toBe(true)
+  })
+
   test('closes a channel whose setup throws', async (): Promise<void> => {
     const channel = createChannel(new FakeTransport())
     const recorder = new Recorder('a')
