@@ -7,7 +7,9 @@ import { LinkHandshake } from '../../handshake/index.ts'
 import type { Discovery, ShardPeer } from '../../member/index.ts'
 import type { ShardBytesListener } from '../bytes/index.ts'
 import { LinkDiscovery } from '../cluster/index.ts'
+import type { ShardClosed } from '../closed/index.ts'
 import type { ShardFence } from '../fence/index.ts'
+import { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import { LinkGate } from '../gate/index.ts'
 import { LinkHandoff } from '../handoff/index.ts'
@@ -51,9 +53,24 @@ export class ShardLink {
   public static readonly maxShards: number = 1024
 
   /**
+   * Longest timeout a timer takes, in milliseconds
+   */
+  private static readonly maxTimeout: number = 2_147_483_647
+
+  /**
    * This shard
    */
   public readonly id: number
+
+  /**
+   * What every part of the link shares
+   */
+  private readonly context: LinkContext
+
+  /**
+   * Running totals
+   */
+  private readonly tally: LinkTally
 
   /**
    * Where this shard listens, or null for a lone shard
@@ -61,24 +78,9 @@ export class ShardLink {
   private readonly own: ShardPeer | null
 
   /**
-   * Request timeout in milliseconds
-   */
-  private readonly timeout: number
-
-  /**
-   * Biggest message in bytes
-   */
-  private readonly maxMessageSize: number
-
-  /**
    * Unsent bytes a shard may have waiting
    */
   private readonly maxBacklog: number
-
-  /**
-   * Names this process, new on every start
-   */
-  private readonly instance: string
 
   /**
    * Checks shard secrets, or null
@@ -94,11 +96,6 @@ export class ShardLink {
    * Whether remote links may skip the secret
    */
   private readonly insecure: boolean
-
-  /**
-   * Running totals
-   */
-  private readonly tally: LinkTally
 
   /**
    * Cluster membership, discovery polling and fencing
@@ -136,9 +133,9 @@ export class ShardLink {
   private readonly handoffs: LinkHandoff
 
   /**
-   * Set by close
+   * Hears about the link closing
    */
-  private closed: boolean
+  private readonly closers: Set<ShardClosed>
 
   /**
    * Sets up a link, use open to start listening
@@ -176,60 +173,40 @@ export class ShardLink {
       maxMessageSize + 5 + LinkCipher.overhead,
       ShardLink.maxShards,
     )
-    const tally: LinkTally = {
-      sent: 0,
-      received: 0,
-      requests: 0,
-      failures: 0,
-      connects: 0,
-      drops: 0,
-      shed: 0,
-      refused: 0,
-      handoffs: 0,
-      claimed: 0,
-      recalled: 0,
-      expired: 0,
-    }
+    const context = new LinkContext(
+      id,
+      instance,
+      timeout,
+      maxMessageSize,
+      logger,
+    )
 
     this.id = id
+    this.context = context
+    this.tally = context.tally
     this.own = own
-    this.timeout = timeout
-    this.maxMessageSize = maxMessageSize
     this.maxBacklog = maxBacklog
-    this.instance = instance
     this.handshake = handshake
     this.gate = gate
     this.insecure = options.insecure ?? false
-    this.tally = tally
-    this.closed = false
+    this.closers = new Set<ShardClosed>()
 
-    const isClosed = (): boolean => this.closed
     this.server = new LinkServer(own, localDirectory, instance)
-    this.rpc = new LinkRpc(
-      id,
-      timeout,
-      logger,
-      tally,
-      isClosed,
-      (message: ShardMessage): boolean => this.post(message),
+    this.rpc = new LinkRpc(context, (message: ShardMessage): boolean =>
+      this.post(message),
     )
     this.framer = new LinkFramer(
-      maxMessageSize,
-      logger,
+      context,
       (requestId: number, reason: string): void => {
         this.rpc.failRequest(requestId, reason)
       },
     )
-    this.wire = new RelayWire(id, logger, tally, this.framer, isClosed)
+    this.wire = new RelayWire(context, this.framer)
     this.cluster = new LinkDiscovery(
-      id,
-      instance,
+      context,
       discovery,
       initialPeers,
       options.refresh ?? 1000,
-      timeout,
-      logger,
-      isClosed,
       (shard: number): void => {
         this.transport.disconnect(shard)
       },
@@ -239,28 +216,20 @@ export class ShardLink {
       },
     )
     this.transport = new PeerTransport(
-      timeout,
-      maxMessageSize,
+      context,
       maxBacklog,
       handshake,
       gate,
-      tally,
       this.framer,
       (shard: number): ShardPeer | undefined => this.cluster.addressOf(shard),
-      isClosed,
       (shard: number, reason: string): void => {
         this.rpc.failShard(shard, reason)
       },
     )
     this.handoffs = new LinkHandoff(
-      id,
-      instance,
-      timeout,
+      context,
       handoffTimeout,
-      maxMessageSize,
-      tally,
       (shard: number): boolean => this.has(shard),
-      isClosed,
       <T>(shard: number, topic: string, data: unknown): Promise<T> =>
         this.request<T>(shard, topic, data),
       (shard: number, topic: string, data: unknown): boolean =>
@@ -272,7 +241,10 @@ export class ShardLink {
       (claim: unknown, from: number): Uint8Array | null =>
         this.handoffs.take(claim, from),
     )
-    this.rpc.handle(ShardLink.instanceTopic, (): string => this.instance)
+    this.rpc.handle(
+      ShardLink.instanceTopic,
+      (): string => this.context.instance,
+    )
     this.rpc.on(
       ShardLink.settledTopic,
       (token: unknown, from: number): void => {
@@ -325,7 +297,7 @@ export class ShardLink {
    * Names this process, new on every start
    */
   public get process(): string {
-    return this.instance
+    return this.context.instance
   }
 
   /**
@@ -434,6 +406,24 @@ export class ShardLink {
   }
 
   /**
+   * Calls back once as the link closes
+   * @param listener called before connections drop
+   */
+  public onClose(listener: ShardClosed): this {
+    this.closers.add(listener)
+    return this
+  }
+
+  /**
+   * Stops telling a listener about the link closing
+   * @param listener one given to onClose
+   */
+  public offClose(listener: ShardClosed): this {
+    this.closers.delete(listener)
+    return this
+  }
+
+  /**
    * Counts since the link opened
    */
   public get stats(): ShardLinkStats {
@@ -444,7 +434,7 @@ export class ShardLink {
    * False after close
    */
   public get isOpen(): boolean {
-    return !this.closed
+    return !this.context.isClosed
   }
 
   /**
@@ -570,7 +560,7 @@ export class ShardLink {
    * @param data anything structured clone can copy
    */
   public broadcast(topic: string, data: unknown): number {
-    if (this.closed) throw new Error('Link is closed')
+    if (this.context.isClosed) throw new Error('Link is closed')
 
     let reached = 0
     for (const shard of this.cluster.members) {
@@ -602,11 +592,11 @@ export class ShardLink {
     topic: string,
     bytes: Uint8Array,
   ): void {
-    if (this.closed) throw new Error('Link is closed')
+    if (this.context.isClosed) throw new Error('Link is closed')
 
     const head = this.wire.headFor(topic, bytes.length)
     const size = head.length + bytes.length
-    if (size + 2 > this.maxMessageSize) {
+    if (size + 2 > this.context.maxMessageSize) {
       throw new RangeError('Message is too large')
     }
 
@@ -635,7 +625,7 @@ export class ShardLink {
 
     const head = this.wire.headFor(topic, bytes.length)
     const size = head.length + bytes.length
-    if (size + 2 > this.maxMessageSize) {
+    if (size + 2 > this.context.maxMessageSize) {
       throw new RangeError('Message is too large')
     }
 
@@ -664,10 +654,20 @@ export class ShardLink {
    * @param shard the target
    * @param topic the topic
    * @param data anything structured clone can copy
+   * @param timeout milliseconds to wait, the link's own by default
    */
-  public request<T>(shard: number, topic: string, data: unknown): Promise<T> {
+  public request<T>(
+    shard: number,
+    topic: string,
+    data: unknown,
+    timeout: number = this.context.timeout,
+  ): Promise<T> {
     this.check(shard)
-    return this.rpc.request<T>(shard, topic, data)
+    if (!(timeout > 0 && timeout <= ShardLink.maxTimeout)) {
+      throw new RangeError('Timeout is invalid')
+    }
+
+    return this.rpc.request<T>(shard, topic, data, timeout)
   }
 
   /**
@@ -714,7 +714,8 @@ export class ShardLink {
       return
     }
 
-    const messages = this.rpc.batchOf(body)
+    const isFlat = kind === LinkFramer.flatKind
+    const messages = this.rpc.batchOf(body, isFlat)
     if (messages === null) return
 
     const from = messages[0]?.from
@@ -735,10 +736,12 @@ export class ShardLink {
    * Stops listening, drops connections and fails every waiting request
    */
   public async close(): Promise<void> {
-    if (this.closed) return
+    if (this.context.isClosed) return
 
     this.transport.flushNow()
-    this.closed = true
+    this.context.close()
+    for (const listener of [...this.closers]) listener()
+    this.closers.clear()
     this.cluster.stop()
     this.rpc.close()
     this.handoffs.close()
@@ -804,7 +807,10 @@ export class ShardLink {
       return 'Shard is invalid'
     }
 
-    if (!Number.isInteger(this.maxMessageSize) || this.maxMessageSize < 1) {
+    if (
+      !Number.isInteger(this.context.maxMessageSize) ||
+      this.context.maxMessageSize < 1
+    ) {
       return 'Message size is invalid'
     }
 
@@ -851,7 +857,7 @@ export class ShardLink {
             this.accept(kind, body)
           },
           this.handshake,
-          this.timeout,
+          this.context.timeout,
           this.transport.sealedTo(this.id),
           (): void => {
             this.tally.refused += 1
@@ -867,7 +873,7 @@ export class ShardLink {
    * @param shard the target
    */
   private check(shard: number): void {
-    if (this.closed) throw new Error('Link is closed')
+    if (this.context.isClosed) throw new Error('Link is closed')
     if (!Number.isInteger(shard) || shard < 0 || shard >= ShardLink.maxShards) {
       throw new RangeError('Shard is invalid')
     }
@@ -889,7 +895,7 @@ export class ShardLink {
     if (peer === null) {
       if (this.cluster.hold(message)) return true
 
-      this.shed(message, 'Shard is down')
+      this.shed(message, LinkRpc.down)
       return false
     }
 

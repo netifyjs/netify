@@ -1,3 +1,4 @@
+import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import type { ScatterHandler } from '../collector/index.ts'
 import type { ScatterResult } from '../result/index.ts'
@@ -122,7 +123,7 @@ export class ScatterFanout {
       let value: R
       if (shard === this.link.id) {
         const handler = this.handlers.get(topic)
-        if (handler === undefined) throw new Error('Topic has no handler')
+        if (handler === undefined) throw new NoHandlerError()
 
         const pending = Promise.resolve<R>(
           handler(data, this.link.id) as R | Promise<R>,
@@ -132,15 +133,12 @@ export class ScatterFanout {
             ? await pending
             : await RouteWire.withTimeout<R>(pending, timeout)
       } else {
-        const pending = this.link.request<R>(
+        value = await this.link.request<R>(
           shard,
           this.wire.scatterTopic(topic),
           data,
+          timeout ?? undefined,
         )
-        value =
-          timeout === null
-            ? await pending
-            : await RouteWire.withTimeout<R>(pending, timeout)
       }
 
       return ScatterFanout.success<R>(shard, value)

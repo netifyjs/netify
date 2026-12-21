@@ -1,0 +1,133 @@
+import type { ShardLink } from '../../link/index.ts'
+import type { RouteListener } from '../listener/index.ts'
+import type { RouteOwners } from '../owners/index.ts'
+import { RouteWire } from '../wire/index.ts'
+
+/**
+ * Carries routed fire-and-forget messages to whoever owns their key
+ * @class
+ */
+export class RouteCourier {
+  /**
+   * Inter-shard transport link
+   */
+  private readonly link: ShardLink
+
+  /**
+   * Topic formatting and wire envelope helper
+   */
+  private readonly wire: RouteWire
+
+  /**
+   * Looks up who owns a key
+   */
+  private readonly owners: RouteOwners
+
+  /**
+   * Listeners by topic
+   */
+  private readonly listeners: Map<string, RouteListener>
+
+  /**
+   * @param link inter-shard transport link
+   * @param wire topic formatting and wire envelope helper
+   * @param owners looks up who owns a key
+   */
+  public constructor(link: ShardLink, wire: RouteWire, owners: RouteOwners) {
+    this.link = link
+    this.wire = wire
+    this.owners = owners
+    this.listeners = new Map<string, RouteListener>()
+  }
+
+  /**
+   * Listens for messages on a routed topic
+   * @param topic routed topic name
+   * @param listener receives routed payloads
+   */
+  public register(topic: string, listener: RouteListener): void {
+    this.listeners.set(topic, listener)
+    this.link.on(
+      this.wire.sendTopic(topic),
+      (payload: unknown, from: number): void => {
+        const entry = RouteWire.unpackEntry(payload)
+        if (entry === null) return
+
+        const [key, data] = entry
+        if (this.owners.isAway(key)) {
+          void this.redirect(topic, payload as readonly unknown[], from)
+          return
+        }
+
+        listener(data, RouteWire.senderOf(payload) ?? from, String(key))
+      },
+    )
+  }
+
+  /**
+   * Sends a message to the shard owning a key, false if there's nowhere to go
+   * @param key routing key
+   * @param topic routed topic name
+   * @param data message payload
+   */
+  public send(key: string | number, topic: string, data: unknown): boolean {
+    const owner = this.owners.ownerOf(key)
+    if (owner === null) return false
+
+    if (owner === this.link.id) {
+      this.listeners.get(topic)?.(data, this.link.id, String(key))
+      return true
+    }
+
+    if (!this.link.has(owner)) return false
+
+    return this.link.send(owner, this.wire.sendTopic(topic), [key, data])
+  }
+
+  /**
+   * Stops listening on every topic
+   */
+  public close(): void {
+    for (const topic of this.listeners.keys()) {
+      this.link.off(this.wire.sendTopic(topic))
+    }
+
+    this.listeners.clear()
+  }
+
+  /**
+   * Delivers a message whose slot is moving, or passes it on once
+   * @param topic routed topic name
+   * @param payload what came in
+   * @param from the shard it came from
+   */
+  private async redirect(
+    topic: string,
+    payload: readonly unknown[],
+    from: number,
+  ): Promise<void> {
+    const [key, data] = payload as readonly [string | number, unknown]
+    await this.owners.settled(key, null)
+
+    const name = this.wire.sendTopic(topic)
+    const owner = this.owners.ownerOf(key)
+    if (owner === null) return
+
+    if (owner === this.link.id) {
+      this.link.deliver({
+        kind: 'send',
+        from,
+        to: owner,
+        topic: name,
+        id: 0,
+        data: payload,
+        error: null,
+      })
+      return
+    }
+
+    if (RouteWire.senderOf(payload) === null) {
+      this.link.send(owner, name, [key, data, from])
+    }
+  }
+}

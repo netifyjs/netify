@@ -7,6 +7,7 @@ import {
 
 import { ByteBuf } from '../../buffer/index.ts'
 import type { Channel } from '../../channel/index.ts'
+import { LengthPrefix } from '../link/prefix/index.ts'
 
 /**
  * Seals and opens the frames one shard sends another
@@ -119,10 +120,7 @@ export class LinkCipher {
       const offset = channel.reserve(4 + frameSize)
       if (offset >= 0) {
         const target = channel.stagingBuffer
-        target[offset] = frameSize >>> 24
-        target[offset + 1] = (frameSize >>> 16) & 0xff
-        target[offset + 2] = (frameSize >>> 8) & 0xff
-        target[offset + 3] = frameSize & 0xff
+        LengthPrefix.shared.put(target, offset, frameSize)
         let cursor = offset + 4
         if (front !== null) {
           ByteBuf.copyBytes(front, 0, target, cursor, leadLength)
@@ -139,26 +137,13 @@ export class LinkCipher {
 
     const headSize = 4 + leadLength
     const headOffset = channel.reserve(headSize)
-    if (headOffset >= 0) {
-      const target = channel.stagingBuffer
-      target[headOffset] = frameSize >>> 24
-      target[headOffset + 1] = (frameSize >>> 16) & 0xff
-      target[headOffset + 2] = (frameSize >>> 8) & 0xff
-      target[headOffset + 3] = frameSize & 0xff
-      if (front !== null) {
-        ByteBuf.copyBytes(front, 0, target, headOffset + 4, leadLength)
-      }
-
-      channel.commit()
-    } else {
-      const head = new Uint8Array(headSize)
-      head[0] = frameSize >>> 24
-      head[1] = (frameSize >>> 16) & 0xff
-      head[2] = (frameSize >>> 8) & 0xff
-      head[3] = frameSize & 0xff
-      if (front !== null) head.set(front, 4)
-      channel.queueOutbound(head)
-    }
+    const head =
+      headOffset >= 0 ? channel.stagingBuffer : new Uint8Array(headSize)
+    const at = Math.max(0, headOffset)
+    LengthPrefix.shared.put(head, at, frameSize)
+    if (front !== null) ByteBuf.copyBytes(front, 0, head, at + 4, leadLength)
+    if (headOffset >= 0) channel.commit()
+    else channel.queueOutbound(head)
 
     channel.queueOutbound(sealed)
 

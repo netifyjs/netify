@@ -1,13 +1,13 @@
 import type { Transferable } from 'node:worker_threads'
 
 import { RestartPolicy } from '../../../cluster/restart/index.ts'
+import { RingQueue } from '../../../queue/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeThread,
   RuntimeTimeout,
 } from '../../../runtime/types/index.ts'
 import { WorkerScript } from '../../script/index.ts'
-import { JobBacklog } from '../backlog/index.ts'
 import type { ActiveJob } from '../job/index.ts'
 import type { WorkerPoolOptions } from '../options/index.ts'
 import type { QueuedJob } from '../queued/index.ts'
@@ -72,7 +72,7 @@ export class WorkerPool<I, O> {
   /**
    * Jobs waiting for a thread
    */
-  private readonly backlog: JobBacklog<I, O>
+  private readonly backlog: RingQueue<QueuedJob<I, O>>
 
   /**
    * Settles for callers waiting on space, or null
@@ -123,7 +123,7 @@ export class WorkerPool<I, O> {
     this.pendingRestarts = 0
     this.maxQueued = options.maxQueued ?? WorkerPool.defaultMaxQueued
     this.jobs = new Map<number, ActiveJob<O>>()
-    this.backlog = new JobBacklog<I, O>()
+    this.backlog = new RingQueue<QueuedJob<I, O>>()
     this.roomy = null
     this.nextId = 1
     this.closed = false
@@ -244,7 +244,10 @@ export class WorkerPool<I, O> {
     }
 
     this.jobs.clear()
-    this.backlog.rejectAll('Pool is closed')
+    while (!this.backlog.isEmpty) {
+      this.backlog.shift()?.result.reject(new Error('Pool is closed'))
+    }
+
     this.release()
     return terminations.length === 0
       ? Promise.resolve()
@@ -383,7 +386,6 @@ export class WorkerPool<I, O> {
       }
     }
 
-    this.backlog.trim()
     if (dropped) this.release()
   }
 

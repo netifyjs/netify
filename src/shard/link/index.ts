@@ -1,4 +1,5 @@
 export type { ShardBytesListener } from './bytes/index.ts'
+export type { ShardClosed } from './closed/index.ts'
 export type { ShardFence } from './fence/index.ts'
 export { ShardLink } from './hub/index.ts'
 export type { ShardListener } from './listener/index.ts'

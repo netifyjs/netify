@@ -74,6 +74,11 @@ export class SharedRingBuffer {
   private cachedWritePos: number
 
   /**
+   * Payload bytes of the frame found last
+   */
+  private frameLength: number
+
+  /**
    * Builds views over an already validated shared buffer
    * @param binding validated buffer, capacity and header view
    */
@@ -96,6 +101,7 @@ export class SharedRingBuffer {
     this.localReadPos = Atomics.load(binding.header, RingLayout.readSlot)
     this.cachedReadPos = -1
     this.cachedWritePos = this.localReadPos
+    this.frameLength = 0
   }
 
   /**
@@ -219,57 +225,20 @@ export class SharedRingBuffer {
    * Reads the next frame into a fresh array, or null
    */
   public read(): Uint8Array | null {
-    let readPos = this.localReadPos
-    let writePos = this.cachedWritePos
-    if (readPos === writePos) {
-      writePos = Atomics.load(this.header, RingLayout.writeSlot)
-      this.checkOffset(writePos)
-      this.cachedWritePos = writePos
-      if (readPos === writePos) return null
+    if (!this.advance()) return null
+
+    const length = this.frameLength
+    const start = (this.localReadPos + 4) & this.mask
+    if (start + length <= this.capacity) {
+      const frame = this.data.slice(start, start + length)
+      this.consume(length)
+      return frame
     }
 
-    let length = this.words[readPos >>> 2] ?? 0
-    if (length === RingLayout.wrapSentinel) {
-      if (readPos < writePos) throw new RangeError('Frame is corrupted')
-
-      readPos = 0
-      this.localReadPos = 0
-      Atomics.store(this.header, RingLayout.readSlot, 0)
-      if (readPos === writePos) return null
-
-      length = this.words[0] ?? 0
-      if (length === RingLayout.wrapSentinel) {
-        throw new RangeError('Frame is corrupted')
-      }
-    }
-
-    if (length > this.capacity - 8) throw new RangeError('Frame is corrupted')
-
-    const aligned = (length + 3) & ~3
-    const recordSize = 4 + aligned
-    const available = (writePos - readPos) & this.mask
-    if (recordSize > available) {
-      throw new RangeError('Frame is corrupted')
-    }
-
-    const payloadStart = (readPos + 4) & this.mask
-    const firstChunk = Math.min(length, this.capacity - payloadStart)
-    let result: Uint8Array
-    if (firstChunk === length) {
-      result = this.data.slice(payloadStart, payloadStart + length)
-    } else {
-      result = new Uint8Array(length)
-      if (firstChunk > 0) {
-        ByteBuf.copyBytes(this.data, payloadStart, result, 0, firstChunk)
-      }
-
-      ByteBuf.copyBytes(this.data, 0, result, firstChunk, length - firstChunk)
-    }
-
-    const nextRead = (readPos + recordSize) & this.mask
-    this.localReadPos = nextRead
-    Atomics.store(this.header, RingLayout.readSlot, nextRead)
-    return result
+    const frame = new Uint8Array(length)
+    this.copyOut(start, length, frame)
+    this.consume(length)
+    return frame
   }
 
   /**
@@ -277,58 +246,13 @@ export class SharedRingBuffer {
    * @param target destination array for the frame bytes
    */
   public readInto(target: Uint8Array): number {
-    let readPos = this.localReadPos
-    let writePos = this.cachedWritePos
-    if (readPos === writePos) {
-      writePos = Atomics.load(this.header, RingLayout.writeSlot)
-      this.checkOffset(writePos)
-      this.cachedWritePos = writePos
-      if (readPos === writePos) return -1
-    }
+    if (!this.advance()) return -1
 
-    let length = this.words[readPos >>> 2] ?? 0
-    if (length === RingLayout.wrapSentinel) {
-      if (readPos < writePos) throw new RangeError('Frame is corrupted')
-
-      readPos = 0
-      this.localReadPos = 0
-      Atomics.store(this.header, RingLayout.readSlot, 0)
-      if (readPos === writePos) return -1
-
-      length = this.words[0] ?? 0
-      if (length === RingLayout.wrapSentinel) {
-        throw new RangeError('Frame is corrupted')
-      }
-    }
-
-    if (length > this.capacity - 8) throw new RangeError('Frame is corrupted')
-
-    const aligned = (length + 3) & ~3
-    const recordSize = 4 + aligned
-    const available = (writePos - readPos) & this.mask
-    if (recordSize > available) {
-      throw new RangeError('Frame is corrupted')
-    }
-
+    const length = this.frameLength
     if (target.length < length) return -2
 
-    if (length > 0) {
-      const payloadStart = (readPos + 4) & this.mask
-      const firstChunk = Math.min(length, this.capacity - payloadStart)
-      if (firstChunk === length) {
-        ByteBuf.copyBytes(this.data, payloadStart, target, 0, length)
-      } else {
-        if (firstChunk > 0) {
-          ByteBuf.copyBytes(this.data, payloadStart, target, 0, firstChunk)
-        }
-
-        ByteBuf.copyBytes(this.data, 0, target, firstChunk, length - firstChunk)
-      }
-    }
-
-    const nextRead = (readPos + recordSize) & this.mask
-    this.localReadPos = nextRead
-    Atomics.store(this.header, RingLayout.readSlot, nextRead)
+    this.copyOut((this.localReadPos + 4) & this.mask, length, target)
+    this.consume(length)
     return length
   }
 
@@ -350,6 +274,69 @@ export class SharedRingBuffer {
     return timeout === undefined
       ? Atomics.wait(this.header, RingLayout.writeSlot, readPos)
       : Atomics.wait(this.header, RingLayout.writeSlot, readPos, timeout)
+  }
+
+  /**
+   * Finds and checks the next frame, false if there isn't one
+   */
+  private advance(): boolean {
+    let readPos = this.localReadPos
+    let writePos = this.cachedWritePos
+    if (readPos === writePos) {
+      writePos = Atomics.load(this.header, RingLayout.writeSlot)
+      this.checkOffset(writePos)
+      this.cachedWritePos = writePos
+      if (readPos === writePos) return false
+    }
+
+    let length = this.words[readPos >>> 2] ?? 0
+    if (length === RingLayout.wrapSentinel) {
+      if (readPos < writePos) throw new RangeError('Frame is corrupted')
+
+      readPos = 0
+      this.localReadPos = 0
+      Atomics.store(this.header, RingLayout.readSlot, 0)
+      if (readPos === writePos) return false
+
+      length = this.words[0] ?? 0
+      if (length === RingLayout.wrapSentinel) {
+        throw new RangeError('Frame is corrupted')
+      }
+    }
+
+    if (length > this.capacity - 8) throw new RangeError('Frame is corrupted')
+
+    const recordSize = 4 + ((length + 3) & ~3)
+    if (recordSize > ((writePos - readPos) & this.mask)) {
+      throw new RangeError('Frame is corrupted')
+    }
+
+    this.frameLength = length
+    return true
+  }
+
+  /**
+   * Copies a frame out of the ring, over its end if need be
+   * @param start where the payload begins
+   * @param length payload byte count
+   * @param target destination array
+   */
+  private copyOut(start: number, length: number, target: Uint8Array): void {
+    const first = Math.min(length, this.capacity - start)
+    if (first > 0) ByteBuf.copyBytes(this.data, start, target, 0, first)
+    if (first < length) {
+      ByteBuf.copyBytes(this.data, 0, target, first, length - first)
+    }
+  }
+
+  /**
+   * Frees the ring bytes of the frame at the read offset
+   * @param length payload byte count
+   */
+  private consume(length: number): void {
+    const next = (this.localReadPos + 4 + ((length + 3) & ~3)) & this.mask
+    this.localReadPos = next
+    Atomics.store(this.header, RingLayout.readSlot, next)
   }
 
   /**

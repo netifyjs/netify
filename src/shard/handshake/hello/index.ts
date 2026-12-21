@@ -11,4 +11,9 @@ export type LinkHello = {
    * Version both sides agreed on
    */
   readonly version: number
+
+  /**
+   * How the dialler serialises values, 0 if it didn't say
+   */
+  readonly format: number
 }

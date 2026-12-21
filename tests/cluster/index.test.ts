@@ -163,4 +163,35 @@ describe('Cluster', (): void => {
     expect<() => boolean>(() => process.kill(fresh, 0)).toThrow()
     expect<() => boolean>(() => process.kill(last, 0)).toThrow()
   }, 15000)
+
+  test('waits for the worker that replaces a crashed one and gives up on one that never starts', async (): Promise<void> => {
+    const folder = mkdtempSync(join(tmpdir(), 'netify-tardy-'))
+    const open = (crashes: number, readyTimeout: number): Cluster => {
+      const cluster = new Cluster({
+        script: `${import.meta.dir}/../fixtures/tardy/index.ts`,
+        workers: 1,
+        readyTimeout,
+        env: {
+          STARTS: join(folder, String(crashes)),
+          CRASHES: String(crashes),
+        },
+      }).start()
+      clusters.push(cluster)
+      return cluster
+    }
+
+    const recovering = open(1, 5000)
+    await recovering.whenReady()
+    const { restarts, alive } = recovering.stats
+    const error = await caught(open(1000, 400).whenReady())
+    const stopping = open(1001, 5000)
+    const waiting = caught(stopping.whenReady())
+    await stopping.stop()
+    const stopped = await waiting
+    rmSync(folder, { recursive: true })
+
+    expect<number[]>([restarts, alive]).toEqual([1, 1])
+    expect<string>(error.message).toBe('Worker is not ready')
+    expect<string>(stopped.message).toBe('Cluster is not running')
+  }, 15000)
 })

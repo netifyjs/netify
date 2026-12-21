@@ -1,9 +1,9 @@
+import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
-import type { ShardMap } from '../../map/index.ts'
-import type { ShardSlots } from '../../slots/owners/index.ts'
 import type { ShardRouteOptions } from '../call/index.ts'
 import type { RouteHandler } from '../handler/index.ts'
 import type { ShardRouterOptions } from '../options/index.ts'
+import type { RouteOwners } from '../owners/index.ts'
 import type { RouteReply } from '../reply/index.ts'
 import { RouteWire } from '../wire/index.ts'
 
@@ -18,14 +18,9 @@ export class RouteExchange {
   private readonly link: ShardLink
 
   /**
-   * Dynamic slot ownership table, or null
+   * Looks up who owns a key
    */
-  private readonly slots: ShardSlots | null
-
-  /**
-   * Static shard hash map, or null
-   */
-  private readonly shards: ShardMap | null
+  private readonly owners: RouteOwners
 
   /**
    * Topic formatting and wire envelope helper
@@ -60,43 +55,25 @@ export class RouteExchange {
   /**
    * @param options validated router configuration
    * @param wire topic formatting and wire envelope helper
+   * @param owners looks up who owns a key
    * @param retries default retry count on slot migration
    * @param retryDelay milliseconds waited before retrying without a hint
    */
   public constructor(
     options: ShardRouterOptions,
     wire: RouteWire,
+    owners: RouteOwners,
     retries: number,
     retryDelay: number,
   ) {
     this.link = options.link
-    this.slots = options.slots ?? null
-    this.shards = options.shards ?? null
     this.wire = wire
+    this.owners = owners
     this.retries = retries
     this.retryDelay = retryDelay
     this.timeout = options.timeout ?? null
     this.handlers = new Map<string, RouteHandler>()
     this.closed = false
-  }
-
-  /**
-   * Shard currently owning a key, or null
-   * @param key routing key
-   */
-  public ownerOf(key: string | number): number | null {
-    if (this.slots !== null) return this.slots.ownerOf(key)
-    if (this.shards !== null) return this.shards.shardOf(key)
-
-    return null
-  }
-
-  /**
-   * Whether this shard currently owns a key
-   * @param key routing key
-   */
-  public owns(key: string | number): boolean {
-    return this.ownerOf(key) === this.link.id
   }
 
   /**
@@ -114,8 +91,10 @@ export class RouteExchange {
         if (entry === null) throw new Error('Route payload is invalid')
 
         const [key, data] = entry
-        if (this.slots !== null && !this.owns(key)) {
-          return RouteWire.movedReply(this.ownerOf(key))
+        if (this.owners.isAway(key)) {
+          await this.owners.settled(key, null)
+          const owner = this.owners.ownerOf(key)
+          if (owner !== this.link.id) return RouteWire.movedReply(owner)
         }
 
         const value = await typed(data, from, String(key))
@@ -160,8 +139,12 @@ export class RouteExchange {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       this.ensureOpen()
+      if (this.owners.isAway(key)) {
+        await this.owners.settled(key, RouteWire.remainingMs(deadline))
+        this.ensureOpen()
+      }
 
-      const owner: number | null = hintedOwner ?? this.ownerOf(key)
+      const owner: number | null = hintedOwner ?? this.owners.ownerOf(key)
       hintedOwner = null
 
       if (owner === null) {
@@ -175,7 +158,7 @@ export class RouteExchange {
 
       const remaining = RouteWire.remainingMs(deadline)
       if (owner === this.link.id) {
-        if (this.slots !== null && !this.owns(key)) {
+        if (this.owners.isAway(key)) {
           if (attempt === maxRetries) throw new Error('Key has moved')
 
           await this.pauseBeforeRetry(deadline)
@@ -185,7 +168,7 @@ export class RouteExchange {
         }
 
         const handler = this.handlers.get(topic)
-        if (handler === undefined) throw new Error('Topic has no handler')
+        if (handler === undefined) throw new NoHandlerError()
 
         const pending = Promise.resolve<R>(
           handler(data, this.link.id, keyText) as R | Promise<R>,
@@ -195,15 +178,12 @@ export class RouteExchange {
           : await RouteWire.withTimeout<R>(pending, remaining)
       }
 
-      const pending: Promise<unknown> = this.link.request<unknown>(
+      const raw: unknown = await this.link.request<unknown>(
         owner,
         this.wire.askTopic(topic),
         [key, data],
+        RouteExchange.allowance(timeout, remaining),
       )
-      const raw: unknown =
-        remaining === null
-          ? await pending
-          : await RouteWire.withTimeout<unknown>(pending, remaining)
 
       const reply: RouteReply<R> | null = RouteWire.parseReply<R>(raw)
       if (reply === null) throw new Error('Route reply is invalid')
@@ -244,6 +224,20 @@ export class RouteExchange {
    */
   private ensureOpen(): void {
     if (this.closed) throw new Error('Router is closed')
+  }
+
+  /**
+   * Milliseconds one try gets, or undefined for the link's own timeout
+   * @param timeout what the caller allowed in all, or null
+   * @param remaining milliseconds left of it, or null
+   */
+  private static allowance(
+    timeout: number | null,
+    remaining: number | null,
+  ): number | undefined {
+    if (timeout === null || remaining === null) return undefined
+
+    return timeout - remaining < 1 ? timeout : Math.ceil(remaining)
   }
 
   /**

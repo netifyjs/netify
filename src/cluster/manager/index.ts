@@ -246,10 +246,12 @@ export class Cluster {
   }
 
   /**
-   * Waits for every worker to call ready
+   * Waits for every worker to call ready, failing if one doesn't in time
    */
   public async whenReady(): Promise<void> {
-    await this.slots.whenReady()
+    const ready = await this.slots.whenReady()
+    if (!this.isRunning) throw new Error('Cluster is not running')
+    if (!ready) throw new Error('Worker is not ready')
   }
 
   /**

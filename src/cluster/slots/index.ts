@@ -19,6 +19,11 @@ export class WorkerSlots {
   private static readonly settledAfter: number = 250
 
   /**
+   * Milliseconds between looks at a slot waiting for a replacement
+   */
+  private static readonly checkEvery: number = 25
+
+  /**
    * Kept for spawning workers
    */
   private readonly options: ClusterOptions
@@ -27,6 +32,11 @@ export class WorkerSlots {
    * Resolved worker count
    */
   private readonly count: number
+
+  /**
+   * Milliseconds a worker gets to be ready
+   */
+  private readonly readyTimeout: number
 
   /**
    * Builds the environment for a worker slot
@@ -83,6 +93,7 @@ export class WorkerSlots {
   ) {
     this.options = options
     this.count = count
+    this.readyTimeout = options.readyTimeout ?? 10000
     this.environment = environment
     this.isRunning = isRunning
     this.onExit = onExit
@@ -119,19 +130,16 @@ export class WorkerSlots {
   }
 
   /**
-   * Waits for every occupied slot to report ready
+   * Waits for every slot to have a ready worker, false if one never does
    */
-  public async whenReady(): Promise<void> {
-    await Promise.all(
-      this.processes
-        .filter(
-          (child: RuntimeProcess | null): child is RuntimeProcess =>
-            child !== null,
-        )
-        .map((child: RuntimeProcess): Promise<boolean> =>
-          this.waitReady(child),
-        ),
+  public async whenReady(): Promise<boolean> {
+    const slots = await Promise.all<boolean>(
+      this.processes.map((_: RuntimeProcess | null, index: number) =>
+        this.fill(index),
+      ),
     )
+
+    return slots.every((ready: boolean): boolean => ready)
   }
 
   /**
@@ -182,6 +190,25 @@ export class WorkerSlots {
     this.processes[index] = fresh
     if (old !== null) await this.retire(old)
     return true
+  }
+
+  /**
+   * Waits for a slot's worker, or one that replaces it, to be ready
+   * @param index the slot
+   */
+  private async fill(index: number): Promise<boolean> {
+    const deadline = performance.now() + this.readyTimeout
+    while (this.isRunning() && performance.now() < deadline) {
+      const child = this.processes[index] ?? null
+      if (child !== null) {
+        const left = deadline - performance.now()
+        if (await this.waitReady(child, left)) return true
+      } else if (this.options.restart === false) return false
+
+      await Runtime.current.sleep(WorkerSlots.checkEvery)
+    }
+
+    return false
   }
 
   /**
@@ -249,12 +276,15 @@ export class WorkerSlots {
   /**
    * Waits for ready, false if it never comes
    * @param child the worker
+   * @param timeout milliseconds it gets
    */
-  private async waitReady(child: RuntimeProcess): Promise<boolean> {
+  private async waitReady(
+    child: RuntimeProcess,
+    timeout: number = this.readyTimeout,
+  ): Promise<boolean> {
     const readiness = this.readiness.get(child)
     if (readiness === undefined) return false
 
-    const timeout = this.options.readyTimeout ?? 10000
     const timer = setTimeout((): void => {
       readiness.resolve(false)
     }, timeout)

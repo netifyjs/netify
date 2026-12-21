@@ -2,15 +2,15 @@ import { Bootstrap } from '../../../bootstrap/client/index.ts'
 import type { Channel } from '../../../channel/index.ts'
 import type { LengthFieldBasedFrameDecoder } from '../../../codec/length/index.ts'
 import { LengthFieldPrepender } from '../../../codec/prepender/index.ts'
-import type { LinkHandshake } from '../../handshake/index.ts'
+import { LinkHandshake } from '../../handshake/index.ts'
 import type { ShardPeer } from '../../member/index.ts'
 import type { LinkAgreement } from '../agreement/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import { ShardDialler } from '../dialler/index.ts'
 import { LinkGate } from '../gate/index.ts'
 import type { LinkPeer } from '../peer/index.ts'
 import { LinkRpc } from '../rpc/index.ts'
-import type { LinkTally } from '../tally/index.ts'
 import type { ShardWatcher } from '../watcher/index.ts'
 
 /**
@@ -49,14 +49,9 @@ export class PeerTransport {
   private static readonly maxRetryDelay: number = 500
 
   /**
-   * Request and dial timeout in milliseconds
+   * What every part of the link shares
    */
-  private readonly timeout: number
-
-  /**
-   * Biggest message in bytes
-   */
-  private readonly maxMessageSize: number
+  private readonly context: LinkContext
 
   /**
    * Unsent bytes a shard may have waiting
@@ -74,11 +69,6 @@ export class PeerTransport {
   private readonly gate: LinkGate
 
   /**
-   * Running totals
-   */
-  private readonly tally: LinkTally
-
-  /**
    * Wire framer and flusher
    */
   private readonly framer: LinkFramer
@@ -87,11 +77,6 @@ export class PeerTransport {
    * Resolves a shard id to its address
    */
   private readonly addressOf: (shard: number) => ShardPeer | undefined
-
-  /**
-   * Checks whether the link is closed
-   */
-  private readonly isClosed: () => boolean
 
   /**
    * Rejects pending requests waiting on a lost shard
@@ -119,6 +104,11 @@ export class PeerTransport {
   private readonly retries: Map<number, Retry>
 
   /**
+   * Shards on another runtime, already logged
+   */
+  private readonly foreign: Set<number>
+
+  /**
    * Told about each lost connection
    */
   private readonly watchers: Set<ShardWatcher>
@@ -129,43 +119,35 @@ export class PeerTransport {
   private readonly flusher: () => void
 
   /**
-   * @param timeout dial timeout in milliseconds
-   * @param maxMessageSize biggest message in bytes
+   * @param context what every part of the link shares
    * @param maxBacklog unsent byte cap per shard
    * @param handshake signs and checks proofs, or null
    * @param gate caps untrusted connections and widens frames
-   * @param tally shared counters
    * @param framer wire framer and flusher
    * @param addressOf resolves shard id to peer address
-   * @param isClosed checks whether the link closed
    * @param onShardLost rejects pending requests for a lost shard
    */
   public constructor(
-    timeout: number,
-    maxMessageSize: number,
+    context: LinkContext,
     maxBacklog: number,
     handshake: LinkHandshake | null,
     gate: LinkGate,
-    tally: LinkTally,
     framer: LinkFramer,
     addressOf: (shard: number) => ShardPeer | undefined,
-    isClosed: () => boolean,
     onShardLost: (shard: number, reason: string) => void,
   ) {
-    this.timeout = timeout
-    this.maxMessageSize = maxMessageSize
+    this.context = context
     this.maxBacklog = maxBacklog
     this.handshake = handshake
     this.gate = gate
-    this.tally = tally
     this.framer = framer
     this.addressOf = addressOf
-    this.isClosed = isClosed
     this.onShardLost = onShardLost
     this.connections = new Map<number, LinkPeer>()
     this.dirty = new Set<LinkPeer>()
     this.flushing = new Set<LinkPeer>()
     this.retries = new Map<number, Retry>()
+    this.foreign = new Set<number>()
     this.watchers = new Set<ShardWatcher>()
     this.flusher = (): void => {
       const peers = this.dirty
@@ -173,7 +155,7 @@ export class PeerTransport {
 
       this.dirty = this.flushing
       this.flushing = peers
-      for (const peer of peers) this.framer.transmit(peer)
+      for (const peer of peers) this.transmit(peer)
       peers.clear()
     }
   }
@@ -249,7 +231,9 @@ export class PeerTransport {
   public isBacked(peer: LinkPeer, size: number): boolean {
     const channel = peer.channel
     if (channel !== null) return channel.pendingBytes > this.maxBacklog
-    if (peer.queue.length >= PeerTransport.dialLimit) return true
+
+    const waiting = peer.parkedMessages + peer.queue.length
+    if (waiting >= PeerTransport.dialLimit) return true
 
     const held = peer.parkedBytes + (peer.relayed?.readableBytes ?? 0)
     return held + size > this.maxBacklog
@@ -289,6 +273,7 @@ export class PeerTransport {
 
     const dialAbort = new AbortController()
     const peer: LinkPeer = {
+      shard,
       channel: null,
       dialling: null,
       dialAbort,
@@ -298,6 +283,7 @@ export class PeerTransport {
       relayCapacity: LinkFramer.relayStart,
       parked: [],
       parkedBytes: 0,
+      parkedMessages: 0,
       cipher: null,
       version: 0,
       timer: null,
@@ -314,7 +300,7 @@ export class PeerTransport {
 
       this.lose(shard, peer)
       void peer.dialling?.close()
-    }, this.timeout)
+    }, this.context.timeout)
     peer.timer.unref()
 
     new Bootstrap()
@@ -325,11 +311,11 @@ export class PeerTransport {
         /**
          * Room well past the backlog the link sheds at
          */
-        maxPendingBytes: this.maxBacklog * 2 + this.maxMessageSize,
+        maxPendingBytes: this.maxBacklog * 2 + this.context.maxMessageSize,
         /**
          * Bounds the TCP connect before the handshake starts
          */
-        connectTimeout: this.timeout,
+        connectTimeout: this.context.timeout,
       })
       .connect(address, {
         /**
@@ -398,7 +384,7 @@ export class PeerTransport {
    * @param channel the new channel
    */
   private opened(shard: number, peer: LinkPeer, channel: Channel): void {
-    if (this.isClosed() || this.connections.get(shard) !== peer) {
+    if (this.context.isClosed || this.connections.get(shard) !== peer) {
       void channel.close()
       return
     }
@@ -415,6 +401,7 @@ export class PeerTransport {
         this.trust(shard, peer, channel, agreement)
       },
       (reason: string): void => {
+        if (reason === LinkHandshake.foreign) this.disown(shard)
         this.lose(shard, peer, reason)
         void channel.close()
       },
@@ -443,11 +430,41 @@ export class PeerTransport {
     peer.dialling = null
     this.gate.widen(channel.pipeline)
     this.retries.delete(shard)
-    this.tally.connects += 1
+    this.foreign.delete(shard)
+    this.context.tally.connects += 1
     peer.cipher = agreement.cipher
     peer.version = agreement.version
     peer.channel = channel
-    this.framer.transmit(peer)
+    this.transmit(peer)
+  }
+
+  /**
+   * Logs a shard that serialises another way, once
+   * @param shard the shard
+   */
+  private disown(shard: number): void {
+    if (this.foreign.has(shard)) return
+
+    this.foreign.add(shard)
+    this.context.logger.warn({ shard }, 'Shard runs on another runtime')
+  }
+
+  /**
+   * Sends everything queued for a shard, dropping the connection if that fails
+   * @param peer the shard's connection
+   */
+  private transmit(peer: LinkPeer): void {
+    try {
+      this.framer.transmit(peer)
+    } catch (err) {
+      const channel = peer.channel
+      this.context.logger.warn(
+        { err, shard: peer.shard },
+        'Shard could not be sent to',
+      )
+      this.lose(peer.shard, peer)
+      void channel?.close()
+    }
   }
 
   /**
@@ -456,10 +473,10 @@ export class PeerTransport {
    * @param peer the failed connection
    * @param reason what waiting requests are told
    */
-  private lose(shard: number, peer: LinkPeer, reason = 'Shard is down'): void {
+  private lose(shard: number, peer: LinkPeer, reason = LinkRpc.down): void {
     const current = this.connections.get(shard) === peer
     if (current) this.connections.delete(shard)
-    if (peer.channel !== null) this.tally.drops += 1
+    if (peer.channel !== null) this.context.tally.drops += 1
     if (peer.timer !== null) clearTimeout(peer.timer)
     peer.timer = null
     if (peer.dialAbort !== null) {
@@ -471,14 +488,15 @@ export class PeerTransport {
     peer.queue = []
     peer.parked = []
     peer.parkedBytes = 0
+    peer.parkedMessages = 0
     peer.relayed = null
     peer.spareRelayed = null
     this.dirty.delete(peer)
     this.flushing.delete(peer)
 
+    if (!current) return
     this.onShardLost(shard, reason)
-
-    if (!current || this.isClosed()) return
+    if (this.context.isClosed) return
 
     const failures = (this.retries.get(shard)?.failures ?? 0) + 1
     const delay = Math.min(
@@ -502,6 +520,6 @@ export class PeerTransport {
 
     return code === 'ECONNREFUSED' || code === 'ENOENT'
       ? LinkRpc.stopped
-      : 'Shard is down'
+      : LinkRpc.down
   }
 }

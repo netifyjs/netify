@@ -1,4 +1,6 @@
+import type { Logger } from '../../../logger/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
+import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 
 /**
@@ -15,11 +17,6 @@ export class RemoteDirectory {
    * Milliseconds before another try at a shard that didn't answer
    */
   private static readonly retryDelay: number = 1000
-
-  /**
-   * What a link says for a shard with no gateway
-   */
-  private static readonly absent: string = 'Topic has no handler'
 
   /**
    * Carries publishes and topic syncs to other shards
@@ -47,6 +44,11 @@ export class RemoteDirectory {
   private readonly maxRemoteTopicsPerShard: number
 
   /**
+   * Hears about shards with too many topics
+   */
+  private readonly logger: Logger
+
+  /**
    * Reads this shard's local topic list
    */
   private readonly localTopics: () => string[]
@@ -65,6 +67,11 @@ export class RemoteDirectory {
    * Remote shards whose topic list hasn't arrived yet
    */
   private readonly unsyncedShards: Set<number>
+
+  /**
+   * Shards with more topics than are kept
+   */
+  private readonly crowded: Set<number>
 
   /**
    * Shards still owed this shard's topic list
@@ -107,6 +114,7 @@ export class RemoteDirectory {
    * @param changeTopic link topic for topic deltas
    * @param syncTopic link topic for sync handshakes
    * @param maxRemoteTopicsPerShard cap per remote shard, 0 for unlimited
+   * @param logger hears about shards with too many topics
    * @param localTopics returns local topics with subscribers
    * @param onRelay delivers incoming relayed frames
    */
@@ -116,6 +124,7 @@ export class RemoteDirectory {
     changeTopic: string,
     syncTopic: string,
     maxRemoteTopicsPerShard: number,
+    logger: Logger,
     localTopics: () => string[],
     onRelay: (topic: string, bytes: Uint8Array) => void,
   ) {
@@ -124,10 +133,12 @@ export class RemoteDirectory {
     this.changeTopic = changeTopic
     this.syncTopic = syncTopic
     this.maxRemoteTopicsPerShard = maxRemoteTopicsPerShard
+    this.logger = logger
     this.localTopics = localTopics
     this.remote = new Map<number, Set<string>>()
     this.remoteByTopic = new Map<string, Set<number>>()
     this.unsyncedShards = new Set<number>()
+    this.crowded = new Set<number>()
     this.owed = new Set<number>()
     this.targets = []
     this.timer = null
@@ -150,13 +161,14 @@ export class RemoteDirectory {
     this.left = (shard: number): void => {
       this.clearRemote(shard)
       this.unsyncedShards.delete(shard)
+      this.crowded.delete(shard)
       this.owed.delete(shard)
     }
 
     link
       .onRelay(onRelay)
       .on(this.topicsTopic, (data: unknown, from: number): void => {
-        const topics = this.readTopics(data)
+        const topics = RemoteDirectory.readTopics(data)
         if (topics !== null) this.setRemoteTopics(from, topics)
       })
       .on(this.changeTopic, (data: unknown, from: number): void => {
@@ -166,7 +178,7 @@ export class RemoteDirectory {
       .handle(this.syncTopic, (data: unknown, from: number): boolean => {
         if (this.closed) return false
 
-        const topics = this.readTopics(data)
+        const topics = RemoteDirectory.readTopics(data)
         if (topics === null) return false
 
         this.setRemoteTopics(from, topics)
@@ -214,7 +226,12 @@ export class RemoteDirectory {
   public announce(topic: string, joined: boolean): void {
     if (this.closed || !this.link.isOpen || this.link.members.length < 2) return
 
-    this.link.broadcast(this.changeTopic, [topic, joined])
+    for (const shard of this.link.members) {
+      if (shard === this.link.id) continue
+      if (this.link.send(shard, this.changeTopic, [topic, joined])) continue
+
+      this.owe(shard)
+    }
   }
 
   /**
@@ -237,6 +254,7 @@ export class RemoteDirectory {
     this.remote.clear()
     this.remoteByTopic.clear()
     this.unsyncedShards.clear()
+    this.crowded.clear()
     this.owed.clear()
   }
 
@@ -248,9 +266,7 @@ export class RemoteDirectory {
     this.link
       .request<boolean>(shard, this.syncTopic, this.localTopics())
       .catch((error: unknown): void => {
-        const absent =
-          error instanceof Error && error.message === RemoteDirectory.absent
-        if (!absent) this.owe(shard)
+        if (!(error instanceof NoHandlerError)) this.owe(shard)
       })
   }
 
@@ -291,8 +307,13 @@ export class RemoteDirectory {
     if (shard === this.link.id || !this.link.has(shard)) return
 
     this.clearRemote(shard)
-    this.unsyncedShards.delete(shard)
+    if (this.isOver(topics.size)) {
+      this.overflow(shard)
+      return
+    }
 
+    this.unsyncedShards.delete(shard)
+    this.crowded.delete(shard)
     this.remote.set(shard, topics)
     for (const topic of topics) {
       let shards = this.remoteByTopic.get(topic)
@@ -303,6 +324,29 @@ export class RemoteDirectory {
 
       shards.add(shard)
     }
+  }
+
+  /**
+   * Whether a shard would have more topics than are kept
+   * @param count how many it has
+   */
+  private isOver(count: number): boolean {
+    const limit = this.maxRemoteTopicsPerShard
+
+    return limit > 0 && count > limit
+  }
+
+  /**
+   * Gives up on a shard's topics and relays every publish to it
+   * @param shard the remote shard
+   */
+  private overflow(shard: number): void {
+    this.clearRemote(shard)
+    this.unsyncedShards.add(shard)
+    if (this.crowded.has(shard)) return
+
+    this.crowded.add(shard)
+    this.logger.warn({ shard }, 'Shard has too many topics')
   }
 
   /**
@@ -340,10 +384,8 @@ export class RemoteDirectory {
 
     if (joined) {
       if (wanted.has(topic)) return
-      if (
-        this.maxRemoteTopicsPerShard > 0 &&
-        wanted.size >= this.maxRemoteTopicsPerShard
-      ) {
+      if (this.isOver(wanted.size + 1)) {
+        this.overflow(shard)
         return
       }
 
@@ -368,17 +410,15 @@ export class RemoteDirectory {
   }
 
   /**
-   * Validates an incoming topic list up to the remote per-shard cap, or null
+   * Validates an incoming topic list, or null
    * @param data raw payload received from another shard
    */
-  private readTopics(data: unknown): Set<string> | null {
+  private static readTopics(data: unknown): Set<string> | null {
     if (!Array.isArray(data)) return null
 
-    const limit = this.maxRemoteTopicsPerShard
     const topics = new Set<string>()
     for (const item of data) {
       if (typeof item !== 'string' || item.length === 0) return null
-      if (limit > 0 && topics.size >= limit) break
 
       topics.add(item)
     }

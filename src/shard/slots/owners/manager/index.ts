@@ -9,6 +9,7 @@ import type { SlotSnapshot } from '../snapshot/index.ts'
 import { SlotState } from '../state/index.ts'
 import type { ShardSlotsStats } from '../stats/index.ts'
 import { SlotSurvey } from '../survey/index.ts'
+import { SlotSync } from '../sync/index.ts'
 import { SlotTransfer } from '../transfer/index.ts'
 
 /**
@@ -42,6 +43,11 @@ export class ShardSlots {
   private readonly survey: SlotSurvey
 
   /**
+   * Swaps tables with shards that missed something
+   */
+  private readonly sync: SlotSync
+
+  /**
    * Slot migration coordinator
    */
   private readonly transfer: SlotTransfer
@@ -62,9 +68,19 @@ export class ShardSlots {
   private readonly left: (shard: number) => void
 
   /**
+   * Called for each shard whose connection drops
+   */
+  private readonly lost: (shard: number) => void
+
+  /**
    * Called if this shard loses its place
    */
   private readonly fenced: () => void
+
+  /**
+   * Called once the link closes
+   */
+  private readonly closed: () => void
 
   /**
    * Runs upkeep
@@ -93,14 +109,18 @@ export class ShardSlots {
       options.name,
       options.mover,
       logger,
+      (shard: number): void => {
+        this.sync.owe(shard)
+      },
     )
+    this.sync = new SlotSync(this.state, (): void => {
+      this.tick()
+    })
     this.survey = new SlotSurvey(this.state, settle)
     this.transfer = new SlotTransfer(
       this.state,
       concurrency,
-      (slot: number): void => {
-        this.survey.clearReservation(slot)
-      },
+      this.survey,
       (): void => {
         this.checkEmpty()
       },
@@ -113,14 +133,22 @@ export class ShardSlots {
     )
     this.timer = null
     this.emptied = null
-    this.joined = (): void => {
+    this.joined = (shard: number): void => {
+      this.sync.greet(shard)
       this.changed()
+    }
+    this.lost = (shard: number): void => {
+      this.sync.owe(shard)
     }
     this.left = (shard: number): void => {
       this.state.dropShard(shard)
+      this.sync.dropShard(shard)
       this.rebalance.dropShard(shard)
-      this.survey.noteLeave(this.link.grace)
+      this.survey.noteLeave(shard, this.link.grace)
       this.changed()
+    }
+    this.closed = (): void => {
+      this.close()
     }
     this.fenced = (): void => {
       this.fence()
@@ -138,9 +166,7 @@ export class ShardSlots {
     const slots = new ShardSlots(options)
     slots.listen()
     slots.state.retarget()
-    void slots.catchUp().then((): void => {
-      slots.tick()
-    })
+    slots.tick()
     slots.timer = setInterval((): void => {
       slots.tick()
     }, ShardSlots.tickEvery)
@@ -197,6 +223,14 @@ export class ShardSlots {
   }
 
   /**
+   * Resolves once a slot isn't on the move
+   * @param slot the slot
+   */
+  public whenSettled(slot: number): Promise<undefined> {
+    return this.state.whenSettled(slot)
+  }
+
+  /**
    * Counts since the slots opened
    */
   public get stats(): ShardSlotsStats {
@@ -213,7 +247,7 @@ export class ShardSlots {
     const self = this.link.id
     if (!this.state.draining.has(self)) {
       this.state.draining.add(self)
-      this.link.broadcast(this.state.topic('drain'), self)
+      this.state.tell('drain', self)
       this.state.retarget()
     }
 
@@ -240,12 +274,12 @@ export class ShardSlots {
   }
 
   /**
-   * Stops upkeep and stops answering other shards
+   * Stops serving slots and stops answering other shards
    */
   public close(): void {
     if (this.timer !== null) clearInterval(this.timer)
     this.timer = null
-    this.state.stopped = true
+    this.state.close()
     this.link
       .unhandle(this.state.topic('claims'))
       .unhandle(this.state.topic('adopt'))
@@ -258,6 +292,8 @@ export class ShardSlots {
       .offJoin(this.joined)
       .offLeave(this.left)
       .offFence(this.fenced)
+      .offClose(this.closed)
+      .unwatch(this.lost)
     this.emptied?.resolve(undefined)
     this.emptied = null
   }
@@ -293,8 +329,10 @@ export class ShardSlots {
     this.link
       .handle(
         this.state.topic('claims'),
-        (data: unknown, from: number): number[] =>
-          this.survey.claims(data, from),
+        (data: unknown, from: number): number[] => {
+          this.meet(from)
+          return this.survey.claims(data, from)
+        },
       )
       .handle(
         this.state.topic('adopt'),
@@ -304,10 +342,15 @@ export class ShardSlots {
       .handle(this.state.topic('holds'), (data: unknown): SlotAnswer =>
         this.transfer.answer(String(data)),
       )
-      .handle(this.state.topic('table'), (): SlotSnapshot =>
-        this.state.snapshot(),
+      .handle(
+        this.state.topic('table'),
+        (data: unknown, from: number): SlotSnapshot => {
+          this.meet(from)
+          return this.sync.answer(data, from)
+        },
       )
       .on(this.state.topic('owner'), (data: unknown, from: number): void => {
+        this.meet(from)
         this.state.hear(data, from)
       })
       .on(this.state.topic('load'), (data: unknown, from: number): void => {
@@ -327,23 +370,16 @@ export class ShardSlots {
       .onJoin(this.joined)
       .onLeave(this.left)
       .onFence(this.fenced)
+      .onClose(this.closed)
+      .watch(this.lost)
   }
 
   /**
-   * Learns where slots live from the first shard that answers
+   * Holds back from free slots after hearing from a shard not listed yet
+   * @param from the shard
    */
-  private async catchUp(): Promise<void> {
-    const others = this.state.others()
-    if (others.length === 0) return
-
-    const snapshot = await Promise.any<SlotSnapshot>(
-      others.map((shard: number): Promise<SlotSnapshot> =>
-        this.link.request<SlotSnapshot>(shard, this.state.topic('table'), null),
-      ),
-    ).catch((): null => null)
-    if (snapshot === null || this.state.stopped) return
-
-    this.state.applySnapshot(snapshot)
+  private meet(from: number): void {
+    if (!this.link.has(from)) this.survey.noteChange()
   }
 
   /**
@@ -361,9 +397,12 @@ export class ShardSlots {
     if (this.state.stopped) return
 
     const now = performance.now()
+    this.sync.run(now)
     this.transfer.shed()
     this.checkEmpty()
-    if (this.survey.shouldRun(now)) void this.survey.run(now)
+    if (this.sync.isCaughtUp && this.survey.shouldRun(now)) {
+      void this.survey.run(now)
+    }
 
     if (!this.rebalance.due(now)) return
 

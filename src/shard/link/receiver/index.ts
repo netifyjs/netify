@@ -5,6 +5,7 @@ import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import type { LinkCipher } from '../../cipher/index.ts'
 import { LinkHandshake, type LinkHello } from '../../handshake/index.ts'
+import { LinkFormat } from '../format/index.ts'
 import type { LinkGate } from '../gate/index.ts'
 
 /**
@@ -182,6 +183,11 @@ export class ShardReceiver extends InboundHandlerAdapter<ByteBuf> {
       const hello = LinkHandshake.readHello(bytes)
       if (hello === null) {
         this.refuse(context, 'Link version does not match')
+        return
+      }
+
+      if (!LinkFormat.own().reads(hello.format)) {
+        this.refuse(context, LinkHandshake.foreign)
         return
       }
 

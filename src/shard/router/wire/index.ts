@@ -118,6 +118,18 @@ export class RouteWire {
   }
 
   /**
+   * First sender of a message that was passed on, or null
+   * @param payload raw payload from ShardLink
+   */
+  public static senderOf(payload: unknown): number | null {
+    const sender: unknown = Array.isArray(payload) ? payload[2] : null
+
+    return typeof sender === 'number' && Number.isInteger(sender)
+      ? sender
+      : null
+  }
+
+  /**
    * Remaining milliseconds before a deadline, or null
    * @param deadline monotonic expiry timestamp, or null
    */
@@ -149,6 +161,31 @@ export class RouteWire {
     return Promise.race<T>([promise, deadline.promise]).finally((): void => {
       clearTimeout(timer)
     })
+  }
+
+  /**
+   * Whether something settles within a time limit
+   * @param work what to wait for
+   * @param limit most milliseconds to wait
+   */
+  public static async within(
+    work: Promise<unknown>,
+    limit: number,
+  ): Promise<boolean> {
+    const late = Promise.withResolvers<boolean>()
+    const timer = setTimeout((): void => {
+      late.resolve(false)
+    }, limit)
+    timer.unref()
+
+    try {
+      return await Promise.race<boolean>([
+        work.then((): boolean => true),
+        late.promise,
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**

@@ -1,9 +1,10 @@
-import type { Logger } from '../../../logger/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
 import type { Discovery, ShardMember, ShardPeer } from '../../member/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import type { ShardFence } from '../fence/index.ts'
 import type { ShardMembership } from '../membership/index.ts'
+import { LinkRpc } from '../rpc/index.ts'
 import { PeerTransport } from '../transport/index.ts'
 
 /**
@@ -27,14 +28,9 @@ type Stranger = {
  */
 export class LinkDiscovery {
   /**
-   * This shard
+   * What every part of the link shares
    */
-  private readonly id: number
-
-  /**
-   * Names this process, new on every start
-   */
-  private readonly instance: string
+  private readonly context: LinkContext
 
   /**
    * Finds shards as they come and go, or null for a fixed list
@@ -45,21 +41,6 @@ export class LinkDiscovery {
    * Milliseconds between discovery checks
    */
   private readonly refreshEvery: number
-
-  /**
-   * Request timeout in milliseconds
-   */
-  private readonly timeout: number
-
-  /**
-   * Hears about discovery failures and fencing
-   */
-  private readonly logger: Logger
-
-  /**
-   * Checks whether the link is closed
-   */
-  private readonly isClosed: () => boolean
 
   /**
    * Drops the connection to a shard that left or moved
@@ -127,40 +108,28 @@ export class LinkDiscovery {
   private readonly fences: Set<ShardFence>
 
   /**
-   * @param id this shard
-   * @param instance unique process identifier
+   * @param context what every part of the link shares
    * @param discovery cluster discovery adapter, or null
    * @param initialPeers static or initial address entries
    * @param refreshEvery milliseconds between discovery polls
-   * @param timeout milliseconds to hold messages for unlisted shards
-   * @param logger hears about discovery failures and fencing
-   * @param isClosed checks whether the link closed
    * @param onDisconnect drops connections for departed or moved shards
    * @param onPost flushes queued stranger messages
    * @param onShed drops expired stranger messages
    */
   public constructor(
-    id: number,
-    instance: string,
+    context: LinkContext,
     discovery: Discovery | null,
     initialPeers: Map<number, ShardPeer>,
     refreshEvery: number,
-    timeout: number,
-    logger: Logger,
-    isClosed: () => boolean,
     onDisconnect: (shard: number) => void,
     onPost: (message: ShardMessage) => boolean,
     onShed: (message: ShardMessage, reason: string) => void,
   ) {
-    this.id = id
-    this.instance = instance
+    this.context = context
     this.discovery = discovery
     this.peers = initialPeers
-    this.roster = LinkDiscovery.sorted(this.peers.keys(), id)
+    this.roster = LinkDiscovery.sorted(this.peers.keys(), context.id)
     this.refreshEvery = refreshEvery
-    this.timeout = timeout
-    this.logger = logger
-    this.isClosed = isClosed
     this.onDisconnect = onDisconnect
     this.onPost = onPost
     this.onShed = onShed
@@ -221,7 +190,7 @@ export class LinkDiscovery {
    * @param shard the id
    */
   public has(shard: number): boolean {
-    return this.peers.has(shard) || shard === this.id
+    return this.peers.has(shard) || shard === this.context.id
   }
 
   /**
@@ -314,7 +283,11 @@ export class LinkDiscovery {
    */
   public hold(message: ShardMessage): boolean {
     const shard = message.to
-    if (this.discovery === null || this.isClosed() || this.peers.has(shard)) {
+    if (
+      this.discovery === null ||
+      this.context.isClosed ||
+      this.peers.has(shard)
+    ) {
       return false
     }
 
@@ -332,9 +305,9 @@ export class LinkDiscovery {
       const gone = this.strangers.get(shard)
       this.strangers.delete(shard)
       for (const late of gone?.messages ?? []) {
-        this.onShed(late, 'Shard is down')
+        this.onShed(late, LinkRpc.down)
       }
-    }, this.timeout)
+    }, this.context.timeout)
     timer.unref()
     this.strangers.set(shard, { messages: [message], timer })
     this.tick()
@@ -361,7 +334,7 @@ export class LinkDiscovery {
    */
   public async leave(): Promise<void> {
     await this.discovery?.leave().catch((err: unknown): void => {
-      this.logger.warn({ err }, 'Shard could not leave')
+      this.context.logger.warn({ err }, 'Shard could not leave')
     })
   }
 
@@ -370,7 +343,7 @@ export class LinkDiscovery {
    */
   private tick(): void {
     this.guard()
-    if (this.reading || this.fenced || this.isClosed()) return
+    if (this.reading || this.fenced || this.context.isClosed) return
 
     this.reading = true
     void this.refresh().finally((): void => {
@@ -389,11 +362,11 @@ export class LinkDiscovery {
     try {
       members = await discovery.members()
     } catch (err) {
-      this.logger.warn({ err }, 'Shard discovery failed')
+      this.context.logger.warn({ err }, 'Shard discovery failed')
       return
     }
 
-    if (!this.isClosed() && !this.fenced) this.apply(members)
+    if (!this.context.isClosed && !this.fenced) this.apply(members)
     this.guard()
   }
 
@@ -416,12 +389,15 @@ export class LinkDiscovery {
     const listed = new Map<number, ShardPeer>()
     let present = false
     for (const member of members) {
-      if (member.id !== this.id) {
+      if (member.id !== this.context.id) {
         listed.set(member.id, member.address)
         continue
       }
 
-      if (member.instance !== null && member.instance !== this.instance) {
+      if (
+        member.instance !== null &&
+        member.instance !== this.context.instance
+      ) {
         this.fence()
         return
       }
@@ -438,7 +414,7 @@ export class LinkDiscovery {
     const joined: number[] = []
     const left: number[] = []
     for (const shard of [...this.peers.keys()]) {
-      if (shard !== this.id && !listed.has(shard)) {
+      if (shard !== this.context.id && !listed.has(shard)) {
         this.peers.delete(shard)
         left.push(shard)
       }
@@ -453,7 +429,7 @@ export class LinkDiscovery {
 
     if (joined.length === 0 && left.length === 0) return
 
-    this.roster = LinkDiscovery.sorted(this.peers.keys(), this.id)
+    this.roster = LinkDiscovery.sorted(this.peers.keys(), this.context.id)
     for (const shard of left) this.onDisconnect(shard)
     for (const shard of left) {
       for (const listener of [...this.leavers]) listener(shard)
@@ -487,7 +463,7 @@ export class LinkDiscovery {
     this.fenced = true
     if (this.poller !== null) clearInterval(this.poller)
     this.poller = null
-    this.logger.warn({ shard: this.id }, 'Shard lost its place')
+    this.context.logger.warn({ shard: this.context.id }, 'Shard lost its place')
     for (const listener of [...this.fences]) listener()
   }
 

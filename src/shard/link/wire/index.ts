@@ -1,8 +1,8 @@
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { BufferText } from '../../../buffer/text/index.ts'
-import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { ShardBytesListener } from '../bytes/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import type { LinkPeer } from '../peer/index.ts'
 import type { ShardRelay } from '../relay/index.ts'
@@ -49,14 +49,9 @@ export class RelayWire {
   private static readonly headLimit: number = 256
 
   /**
-   * This shard
+   * What every part of the link shares
    */
-  private readonly id: number
-
-  /**
-   * Hears about listeners that threw
-   */
-  private readonly logger: Logger
+  private readonly context: LinkContext
 
   /**
    * Running totals
@@ -67,11 +62,6 @@ export class RelayWire {
    * Frame serialiser and flusher
    */
   private readonly framer: LinkFramer
-
-  /**
-   * Checks whether the link is closed
-   */
-  private readonly isClosed: () => boolean
 
   /**
    * Who hears raw bytes, by topic
@@ -119,24 +109,13 @@ export class RelayWire {
   private readonly heardCache: Map<number, HeardTopic>
 
   /**
-   * @param id this shard
-   * @param logger hears about failed listeners
-   * @param tally shared counters
+   * @param context what every part of the link shares
    * @param framer frame serialiser and flusher
-   * @param isClosed checks whether the link closed
    */
-  public constructor(
-    id: number,
-    logger: Logger,
-    tally: LinkTally,
-    framer: LinkFramer,
-    isClosed: () => boolean,
-  ) {
-    this.id = id
-    this.logger = logger
-    this.tally = tally
+  public constructor(context: LinkContext, framer: LinkFramer) {
+    this.context = context
+    this.tally = context.tally
     this.framer = framer
-    this.isClosed = isClosed
     this.routes = new Map<string, BytesRoute>()
     this.routeList = []
     this.heads = new Map<string, Uint8Array>()
@@ -199,7 +178,8 @@ export class RelayWire {
    * @param copy cloned payload bytes
    */
   public dispatchLocalBytes(topic: string, copy: Uint8Array): void {
-    if (!this.isClosed()) this.routes.get(topic)?.listener(copy, this.id)
+    if (!this.context.isClosed)
+      this.routes.get(topic)?.listener(copy, this.context.id)
   }
 
   /**
@@ -293,7 +273,7 @@ export class RelayWire {
 
     if (relayed.readableBytes === 0) {
       relayed.writeUint8(LinkFramer.relayKind)
-      relayed.writeUint16(this.id)
+      relayed.writeUint16(this.context.id)
     }
 
     relayed.writeBytes(head).writeBytes(bytes)
@@ -304,7 +284,7 @@ export class RelayWire {
    * @param body the frame without its kind
    */
   public unpack(body: Uint8Array): void {
-    if (this.isClosed() || body.length < 2) return
+    if (this.context.isClosed || body.length < 2) return
 
     const relayer = this.relayer
     const from = ((body[0] ?? 0) << 8) | (body[1] ?? 0)
@@ -331,7 +311,7 @@ export class RelayWire {
         if (route !== null) route.listener(payload, from)
         else relayer?.(this.topicAt(body, at + 2, named), payload, from)
       } catch (error) {
-        this.logger.warn({ err: error, from }, 'Shard listener failed')
+        this.context.logger.warn({ err: error, from }, 'Shard listener failed')
       }
 
       at = start + size

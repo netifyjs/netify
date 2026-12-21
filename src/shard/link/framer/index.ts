@@ -1,10 +1,12 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Channel } from '../../../channel/index.ts'
-import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { LinkCipher } from '../../cipher/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
+import { LinkBatch } from '../batch/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import type { LinkPeer } from '../peer/index.ts'
+import { LengthPrefix } from '../prefix/index.ts'
 
 /**
  * Serialises message batches and flushes framed bytes onto shard channels
@@ -22,6 +24,16 @@ export class LinkFramer {
   public static readonly relayKind: number = 1
 
   /**
+   * Marks a frame of messages laid out flat
+   */
+  public static readonly flatKind: number = 2
+
+  /**
+   * First link protocol with flat messages
+   */
+  private static readonly flatSince: number = 6
+
+  /**
    * Bytes of relayed records one frame is filled to
    */
   public static readonly relayLimit: number = 256 * 1024
@@ -32,14 +44,13 @@ export class LinkFramer {
   public static readonly relayStart: number = 4096
 
   /**
-   * Goes in front of sealed messages
+   * Goes in front of a sealed frame, by its kind
    */
-  private static readonly messageLead: Uint8Array = Uint8Array.of(0)
-
-  /**
-   * Goes in front of sealed relayed records
-   */
-  private static readonly relayLead: Uint8Array = Uint8Array.of(1)
+  private static readonly leads: readonly Uint8Array[] = [
+    Uint8Array.of(0),
+    Uint8Array.of(1),
+    Uint8Array.of(2),
+  ]
 
   /**
    * Most messages in one frame
@@ -52,14 +63,9 @@ export class LinkFramer {
   private static readonly stagedBelow: number = 4092
 
   /**
-   * Biggest message in bytes
+   * What every part of the link shares
    */
-  private readonly maxMessageSize: number
-
-  /**
-   * Hears about serialisation failures
-   */
-  private readonly logger: Logger
+  private readonly context: LinkContext
 
   /**
    * Rejects a pending request whose envelope could not be framed
@@ -67,22 +73,19 @@ export class LinkFramer {
   private readonly failRequest: (id: number, reason: string) => void
 
   /**
-   * @param maxMessageSize biggest message in bytes
-   * @param logger hears about serialisation errors
+   * @param context what every part of the link shares
    * @param failRequest fails a pending request by id
    */
   public constructor(
-    maxMessageSize: number,
-    logger: Logger,
+    context: LinkContext,
     failRequest: (id: number, reason: string) => void,
   ) {
-    this.maxMessageSize = maxMessageSize
-    this.logger = logger
+    this.context = context
     this.failRequest = failRequest
   }
 
   /**
-   * Turns a connection's queued messages into frames
+   * Turns a connection's queued messages into frames, or parks them
    * @param peer the connection
    */
   public frameMessages(peer: LinkPeer): void {
@@ -90,23 +93,48 @@ export class LinkFramer {
     if (queue.length === 0) return
     peer.queue = []
 
+    if (peer.channel === null) {
+      peer.parked.push({ messages: queue })
+      peer.parkedMessages += queue.length
+      return
+    }
+
+    this.frameBatches(peer, peer.channel, queue)
+  }
+
+  /**
+   * Turns messages into frames on a channel
+   * @param peer the connection
+   * @param channel its channel
+   * @param queue the messages
+   */
+  private frameBatches(
+    peer: LinkPeer,
+    channel: Channel,
+    queue: readonly ShardMessage[],
+  ): void {
+    const isFlat = peer.version >= LinkFramer.flatSince
     const limit = LinkFramer.batchLimit
     for (let start = 0; start < queue.length; start += limit) {
       const batch =
         queue.length <= limit ? queue : queue.slice(start, start + limit)
       let bytes: Uint8Array
       try {
-        bytes = Runtime.current.serialize(batch)
+        bytes = Runtime.current.serialize(
+          isFlat ? new LinkBatch(batch).flatten() : batch,
+        )
       } catch {
-        this.frameSingly(peer, batch)
+        this.frameSingly(peer, channel, batch)
         continue
       }
 
-      if (bytes.length <= this.maxMessageSize) {
-        this.emit(peer, LinkFramer.messageKind, bytes)
-      } else {
-        this.frameSingly(peer, batch)
+      if (bytes.length > this.context.maxMessageSize) {
+        this.frameSingly(peer, channel, batch)
+        continue
       }
+
+      const kind = isFlat ? LinkFramer.flatKind : LinkFramer.messageKind
+      LinkFramer.write(channel, peer.cipher, kind, bytes)
     }
   }
 
@@ -128,7 +156,7 @@ export class LinkFramer {
       )
     }
 
-    const copied = this.emit(peer, -1, relayed.toUint8Array())
+    const copied = LinkFramer.emitRelay(peer, relayed.toUint8Array())
     if (copied) {
       relayed.clear()
       return null
@@ -153,8 +181,11 @@ export class LinkFramer {
     if (parked.length > 0) {
       peer.parked = []
       peer.parkedBytes = 0
+      peer.parkedMessages = 0
       for (const frame of parked) {
-        LinkFramer.write(channel, peer.cipher, frame.kind, frame.body)
+        if ('messages' in frame)
+          this.frameBatches(peer, channel, frame.messages)
+        else LinkFramer.write(channel, peer.cipher, -1, frame.relayed)
       }
     }
 
@@ -174,30 +205,43 @@ export class LinkFramer {
   /**
    * Gives each message of an oversized batch its own frame
    * @param peer the connection
+   * @param channel its channel
    * @param batch messages too big to share one
    */
-  private frameSingly(peer: LinkPeer, batch: readonly ShardMessage[]): void {
+  private frameSingly(
+    peer: LinkPeer,
+    channel: Channel,
+    batch: readonly ShardMessage[],
+  ): void {
     for (const message of batch) {
       let single: Uint8Array
       try {
         single = Runtime.current.serialize([message])
       } catch (err) {
-        this.logger.warn({ err }, 'Shard message could not be serialised')
+        this.context.logger.warn(
+          { err },
+          'Shard message could not be serialised',
+        )
         if (message.kind === 'request') {
           this.failRequest(message.id, 'Message could not be serialised')
         } else if (message.kind === 'reply') {
-          this.emitReplyError(peer, message, 'Message could not be serialised')
+          this.emitReplyError(
+            peer,
+            channel,
+            message,
+            'Message could not be serialised',
+          )
         }
 
         continue
       }
 
-      if (single.length <= this.maxMessageSize) {
-        this.emit(peer, LinkFramer.messageKind, single)
+      if (single.length <= this.context.maxMessageSize) {
+        LinkFramer.write(channel, peer.cipher, LinkFramer.messageKind, single)
       } else if (message.kind === 'request') {
         this.failRequest(message.id, 'Message is too large')
       } else if (message.kind === 'reply') {
-        this.emitReplyError(peer, message, 'Message is too large')
+        this.emitReplyError(peer, channel, message, 'Message is too large')
       }
     }
   }
@@ -205,11 +249,13 @@ export class LinkFramer {
   /**
    * Sends a compact error reply after a reply fails to frame
    * @param peer the connection
+   * @param channel its channel
    * @param message reply that could not be framed
    * @param error reason reported to the requester
    */
   private emitReplyError(
     peer: LinkPeer,
+    channel: Channel,
     message: ShardMessage,
     error: string,
   ): void {
@@ -229,25 +275,24 @@ export class LinkFramer {
       return
     }
 
-    if (bytes.length <= this.maxMessageSize) {
-      this.emit(peer, LinkFramer.messageKind, bytes)
+    if (bytes.length <= this.context.maxMessageSize) {
+      LinkFramer.write(channel, peer.cipher, LinkFramer.messageKind, bytes)
     }
   }
 
   /**
-   * Writes a frame or parks it, true if the body can be reused
+   * Writes relayed records or parks them, true if the body can be reused
    * @param peer the connection
-   * @param kind messages, relayed records or -1 if already in body
-   * @param body what the frame carries
+   * @param body the records with their kind in front
    */
-  private emit(peer: LinkPeer, kind: number, body: Uint8Array): boolean {
+  private static emitRelay(peer: LinkPeer, body: Uint8Array): boolean {
     const channel = peer.channel
     if (channel !== null) {
-      return LinkFramer.write(channel, peer.cipher, kind, body)
+      return LinkFramer.write(channel, peer.cipher, -1, body)
     }
 
-    peer.parked.push({ kind, body })
-    peer.parkedBytes += kind < 0 ? body.length - 1 : body.length
+    peer.parked.push({ relayed: body })
+    peer.parkedBytes += body.length - 1
     return false
   }
 
@@ -265,87 +310,34 @@ export class LinkFramer {
     body: Uint8Array,
   ): boolean {
     if (cipher !== null) {
-      const lead =
-        kind < 0
-          ? null
-          : kind === LinkFramer.relayKind
-            ? LinkFramer.relayLead
-            : LinkFramer.messageLead
+      const lead = LinkFramer.leads[kind] ?? null
       cipher.sealTo(channel, body, lead)
       return true
     }
 
-    if (kind < 0) {
-      const size = body.length
-      if (size <= LinkFramer.stagedBelow) {
-        const offset = channel.reserve(size + 4)
-        if (offset >= 0) {
-          const target = channel.stagingBuffer
-          target[offset] = size >>> 24
-          target[offset + 1] = (size >>> 16) & 0xff
-          target[offset + 2] = (size >>> 8) & 0xff
-          target[offset + 3] = size & 0xff
-          ByteBuf.copyBytes(body, 0, target, offset + 4, size)
-          channel.commit()
-          return true
-        }
-      }
-
-      const headOffset = channel.reserve(4)
-      if (headOffset >= 0) {
-        const target = channel.stagingBuffer
-        target[headOffset] = size >>> 24
-        target[headOffset + 1] = (size >>> 16) & 0xff
-        target[headOffset + 2] = (size >>> 8) & 0xff
-        target[headOffset + 3] = size & 0xff
-        channel.commit()
-      } else {
-        const head = new Uint8Array(4)
-        head[0] = size >>> 24
-        head[1] = (size >>> 16) & 0xff
-        head[2] = (size >>> 8) & 0xff
-        head[3] = size & 0xff
-        channel.queueOutbound(head)
-      }
-
-      channel.send(body)
-      return false
-    }
-
-    const size = body.length + 1
+    const prefix = LengthPrefix.shared
+    const lead = kind < 0 ? 0 : 1
+    const start = prefix.size + lead
+    const size = body.length + lead
     if (size <= LinkFramer.stagedBelow) {
-      const offset = channel.reserve(size + 4)
+      const offset = channel.reserve(size + prefix.size)
       if (offset >= 0) {
         const target = channel.stagingBuffer
-        target[offset] = size >>> 24
-        target[offset + 1] = (size >>> 16) & 0xff
-        target[offset + 2] = (size >>> 8) & 0xff
-        target[offset + 3] = size & 0xff
-        target[offset + 4] = kind
-        ByteBuf.copyBytes(body, 0, target, offset + 5, body.length)
+        prefix.put(target, offset, size)
+        if (lead > 0) target[offset + prefix.size] = kind
+        ByteBuf.copyBytes(body, 0, target, offset + start, body.length)
         channel.commit()
         return true
       }
     }
 
-    const headOffset = channel.reserve(5)
-    if (headOffset >= 0) {
-      const target = channel.stagingBuffer
-      target[headOffset] = size >>> 24
-      target[headOffset + 1] = (size >>> 16) & 0xff
-      target[headOffset + 2] = (size >>> 8) & 0xff
-      target[headOffset + 3] = size & 0xff
-      target[headOffset + 4] = kind
-      channel.commit()
-    } else {
-      const head = new Uint8Array(5)
-      head[0] = size >>> 24
-      head[1] = (size >>> 16) & 0xff
-      head[2] = (size >>> 8) & 0xff
-      head[3] = size & 0xff
-      head[4] = kind
-      channel.queueOutbound(head)
-    }
+    const offset = channel.reserve(start)
+    const head = offset >= 0 ? channel.stagingBuffer : new Uint8Array(start)
+    const at = Math.max(0, offset)
+    prefix.put(head, at, size)
+    if (lead > 0) head[at + prefix.size] = kind
+    if (offset >= 0) channel.commit()
+    else channel.queueOutbound(head)
 
     channel.send(body)
     return false
