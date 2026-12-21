@@ -53,7 +53,7 @@ export type Transport = {
   end(): void
 
   /**
-   * Cuts the socket off after a fault, end() is used if left out
+   * Cuts the socket off after a fault
    */
   abort?(): void
 
