@@ -25,7 +25,10 @@ import {
   type WebSocketBootstrapOptions,
   type WebSocketState,
 } from '../../src/serve/index.ts'
-import type { RuntimeWebSocketServer } from '../../src/runtime/index.ts'
+import type {
+  RuntimeTlsOptions,
+  RuntimeWebSocketServer,
+} from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
@@ -972,5 +975,75 @@ describe('WebSocketBootstrap', (): void => {
     } finally {
       process.off('unhandledRejection', onUnhandled)
     }
+  })
+
+  test('rolls back a failed reload and stops it on a closed server', async (): Promise<void> => {
+    const stopped: string[] = []
+    const running = (name: string): RuntimeWebSocketServer<WebSocketState> =>
+      ({
+        /**
+         * Notes who stopped
+         */
+        stop: (): void => {
+          stopped.push(name)
+        },
+      }) as unknown as RuntimeWebSocketServer<WebSocketState>
+    const before = {
+      /**
+       * Certificate in use
+       */
+      cert: 'before',
+      /**
+       * Key in use
+       */
+      key: 'before',
+    }
+    const restarts: unknown[] = []
+    let closing = false
+    const server: WebSocketServer = new WebSocketServer(
+      running('first'),
+      new Set<WebSocketChannel>(),
+      new WebSocketTopics(1024, (): void => undefined),
+      {
+        /**
+         * Fails on any certificate except the first
+         * @param tls certificates to serve
+         */
+        restart: async (
+          tls: RuntimeTlsOptions,
+        ): Promise<RuntimeWebSocketServer<WebSocketState>> => {
+          restarts.push(tls)
+          if (tls !== before) throw new Error('Server is closed')
+          if (!closing) return running('rollback')
+
+          await server.close()
+          return running('late')
+        },
+        /**
+         * Certificates in use
+         */
+        tls: before,
+      },
+    )
+    const next = {
+      /**
+       * Replacement certificate
+       */
+      cert: 'after',
+      /**
+       * Replacement key
+       */
+      key: 'after',
+    }
+
+    const failed = await caught(server.reloadTls(next))
+    expect<string>(failed.message).toBe('TLS reload failed')
+    expect<unknown[]>(restarts).toEqual([next, before])
+    expect<string[]>(stopped).toEqual(['first'])
+
+    closing = true
+    const late = await caught(server.reloadTls(next))
+    expect<string>(late.message).toBe('Server is closed')
+    expect<string | undefined>(stopped.at(-1)).toBe('late')
   })
 })
