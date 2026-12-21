@@ -23,6 +23,12 @@ export type DispatcherEvents = {
   failed(error: Error): void
 
   /**
+   * Fires in place of failed for a socket whose channel couldn't be built
+   * @param error what the options or socket threw
+   */
+  unbuilt?(error: Error): void
+
+  /**
    * Gets a say before a channel is built, false turns the socket away
    * @param address the peer's IP
    */

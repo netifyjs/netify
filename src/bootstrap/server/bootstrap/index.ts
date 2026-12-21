@@ -1,5 +1,6 @@
 import type { Channel } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
+import { ConsoleLogger } from '../../../logger/console/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeListenOptions,
@@ -148,6 +149,7 @@ export class ServerBootstrap {
 
     const children = new Set<Channel>()
     const gate = this.admission()
+    const logger = this.childSettings.logger ?? new ConsoleLogger()
     const events: DispatcherEvents = {
       ...gate.events,
       /**
@@ -167,10 +169,18 @@ export class ServerBootstrap {
         return
       },
       /**
-       * A child that never got going has nothing to clean up
+       * Notes a connection that never got going
+       * @param err why it failed
        */
-      failed: (): void => {
-        return
+      failed: (err: Error): void => {
+        logger.debug({ err }, 'Connection failed')
+      },
+      /**
+       * Warns about options no channel can be built with
+       * @param err what was thrown
+       */
+      unbuilt: (err: Error): void => {
+        logger.warn({ err }, 'Channel was not built')
       },
     }
     const dispatcher = this.dispatcher(initializer, events)

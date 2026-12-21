@@ -398,6 +398,27 @@ describe('Bootstrap', (): void => {
     ])
   }, 5000)
 
+  test('logs a TLS handshake that failed', async (): Promise<void> => {
+    const logger = new MemoryLogger()
+    const server = await bind(
+      new ServerBootstrap()
+        .options({ tls: await createCertificate() })
+        .childOptions({ logger })
+        .childHandler((): void => undefined),
+    )
+    const socket = await Bun.connect({
+      hostname,
+      port: server.port,
+      socket: { data: (): void => undefined },
+    })
+    socket.write('not a client hello\r\n\r\n')
+    while (logger.entries.length === 0) await Bun.sleep(1)
+
+    expect<string | undefined>(logger.entries[0]?.message).toBe(
+      'Connection failed',
+    )
+  }, 5000)
+
   test('filters sockets before channel allocation without leaking slots', async (): Promise<void> => {
     let allow = false
     let allocations = 0
