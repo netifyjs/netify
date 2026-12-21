@@ -1,8 +1,8 @@
 import { Buffer } from 'node:buffer'
 import type * as net from 'node:net'
 
-import { ByteBuf } from '../../../../buffer/index.ts'
-import type { Transport } from '../../../../channel/transport/index.ts'
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
+import type { Transport } from '../../../channel/transport/index.ts'
 
 /**
  * Adapts a Node net.Socket to Netify's Transport contract for HTTP and WebSocket channels
@@ -118,7 +118,7 @@ export class NodeChannelTransport implements Transport {
     if (this.backpressured) return 0
 
     const copy = Buffer.allocUnsafe(length)
-    ByteBuf.copyBytes(bytes, offset, copy, 0, length)
+    RuntimeBytesHelper.copyBytes(bytes, offset, copy, 0, length)
     const accepted = this.raw.write(copy)
     if (!accepted) this.backpressured = true
 

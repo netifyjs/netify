@@ -1,5 +1,5 @@
-import { ByteBuf } from '../../../../buffer/bytes/index.ts'
-import { WebSocketOpcode } from '../../../../codec/websocket/frame/opcode/index.ts'
+import { ByteBuf } from '../../../buffer/bytes/index.ts'
+import { WebSocketOpcode } from '../../../codec/websocket/frame/opcode/index.ts'
 
 /**
  * Encodes unmasked RFC 6455 server frames directly into owned byte arrays

@@ -3,18 +3,18 @@ import { createHash } from 'node:crypto'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 
-import { Channel } from '../../../../channel/connection/index.ts'
-import type { Outbound } from '../../../../channel/outbound/contract/index.ts'
-import type { OutboundEvents } from '../../../../channel/outbound/events/index.ts'
-import type { OutboundLimits } from '../../../../channel/outbound/limits/index.ts'
-import { StreamOutbound } from '../../../../channel/outbound/stream/index.ts'
-import type { Transport } from '../../../../channel/transport/contract/index.ts'
-import { HttpObjectAggregator } from '../../../../codec/http/aggregator/index.ts'
-import { HttpHeaders } from '../../../../codec/http/headers/index.ts'
-import type { FullHttpRequest } from '../../../../codec/http/message/full/request/index.ts'
-import { HttpMethod } from '../../../../codec/http/method/index.ts'
-import { HttpServerCodec } from '../../../../codec/http/server/index.ts'
-import { WebSocketKey } from '../../../../codec/websocket/key/index.ts'
+import { Channel } from '../../../channel/connection/index.ts'
+import type { Outbound } from '../../../channel/outbound/contract/index.ts'
+import type { OutboundEvents } from '../../../channel/outbound/events/index.ts'
+import type { OutboundLimits } from '../../../channel/outbound/limits/index.ts'
+import { StreamOutbound } from '../../../channel/outbound/stream/index.ts'
+import type { Transport } from '../../../channel/transport/contract/index.ts'
+import { HttpObjectAggregator } from '../../../codec/http/aggregator/index.ts'
+import { HttpHeaders } from '../../../codec/http/headers/index.ts'
+import type { FullHttpRequest } from '../../../codec/http/message/full/request/index.ts'
+import { HttpMethod } from '../../../codec/http/method/index.ts'
+import { HttpServerCodec } from '../../../codec/http/server/index.ts'
+import { WebSocketKey } from '../../../codec/websocket/key/index.ts'
 import type {
   RuntimeServeWebSocketOptions,
   RuntimeTimeout,
@@ -22,8 +22,8 @@ import type {
   RuntimeWebSocketHandler,
   RuntimeWebSocketServer,
   RuntimeWebSocketUpgradeOptions,
-} from '../../../types/index.ts'
-import { NodeTlsConverter } from '../../tls/index.ts'
+} from '../../../runtime/types/index.ts'
+import { NodeTlsConverter } from '../../../runtime/node/tls/index.ts'
 import type { BoundAddress } from '../address/index.ts'
 import { NodeWebSocketIdleMonitor } from '../idle/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'

@@ -1,15 +1,15 @@
 import { Buffer } from 'node:buffer'
 import type * as net from 'node:net'
 
-import type { Channel } from '../../../../channel/connection/index.ts'
-import type { Outbound } from '../../../../channel/outbound/contract/index.ts'
-import { CloseWebSocketFrame } from '../../../../codec/websocket/frame/close/index.ts'
-import { PingWebSocketFrame } from '../../../../codec/websocket/frame/ping/index.ts'
-import { PongWebSocketFrame } from '../../../../codec/websocket/frame/pong/index.ts'
+import type { Channel } from '../../../channel/connection/index.ts'
+import type { Outbound } from '../../../channel/outbound/contract/index.ts'
+import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
+import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
+import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
 import type {
   RuntimeWebSocket,
   RuntimeWebSocketHandler,
-} from '../../../types/index.ts'
+} from '../../../runtime/types/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
 import type { NodeChannelTransport } from '../transport/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'

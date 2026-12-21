@@ -1,4 +1,4 @@
-import type { RuntimeTimeout } from '../../../types/timeout/index.ts'
+import type { RuntimeTimeout } from '../../../runtime/types/timeout/index.ts'
 
 /**
  * Shared sweep timer and monotonic tick counter for WebSocket idle timeouts

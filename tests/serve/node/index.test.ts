@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
 import * as net from 'node:net'
 
-import { NodeWebSocketServer } from '../../../src/runtime/node/websocket/index.ts'
+import { NodeWebSocketServer } from '../../../src/serve/node/index.ts'
 import type {
   RuntimeHeadersInit,
   RuntimeWebSocket,

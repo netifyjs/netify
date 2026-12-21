@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import type * as net from 'node:net'
 
-import { ByteBuf } from '../../../../buffer/bytes/index.ts'
+import { RuntimeBytesHelper } from '../../../bytes/index.ts'
 import type { RuntimeSocket } from '../../../types/index.ts'
 
 /**
@@ -106,7 +106,7 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
     if (count <= 0) return 0
 
     const copy = Buffer.allocUnsafe(count)
-    ByteBuf.copyBytes(bytes, start, copy, 0, count)
+    RuntimeBytesHelper.copyBytes(bytes, start, copy, 0, count)
     const accepted = this.raw.write(copy)
     if (!accepted) this.backpressured = true
 

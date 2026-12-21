@@ -1,8 +1,8 @@
 import type * as net from 'node:net'
 
-import type { Channel } from '../../../../channel/index.ts'
-import type { FullHttpRequest } from '../../../../codec/http/message/full/request/index.ts'
-import type { RuntimeWebSocketUpgradeOptions } from '../../../types/index.ts'
+import type { Channel } from '../../../channel/index.ts'
+import type { FullHttpRequest } from '../../../codec/http/message/full/request/index.ts'
+import type { RuntimeWebSocketUpgradeOptions } from '../../../runtime/types/index.ts'
 
 /**
  * Pending HTTP upgrade state associated with a Request during fetch

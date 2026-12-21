@@ -1,20 +1,20 @@
-import type { ByteBuf } from '../../../../buffer/index.ts'
-import type { HandlerContext } from '../../../../channel/context/index.ts'
-import { InboundHandlerAdapter } from '../../../../channel/handler/inbound/index.ts'
-import { CorruptedFrameError } from '../../../../codec/websocket/error/index.ts'
-import { BinaryWebSocketFrame } from '../../../../codec/websocket/frame/binary/index.ts'
-import { CloseWebSocketFrame } from '../../../../codec/websocket/frame/close/index.ts'
-import { ContinuationWebSocketFrame } from '../../../../codec/websocket/frame/continuation/index.ts'
-import { WebSocketOpcode } from '../../../../codec/websocket/frame/opcode/index.ts'
-import { PingWebSocketFrame } from '../../../../codec/websocket/frame/ping/index.ts'
-import { PongWebSocketFrame } from '../../../../codec/websocket/frame/pong/index.ts'
-import { TextWebSocketFrame } from '../../../../codec/websocket/frame/text/index.ts'
-import { RuntimeBytesHelper } from '../../../bytes/index.ts'
+import type { ByteBuf } from '../../../buffer/index.ts'
+import type { HandlerContext } from '../../../channel/context/index.ts'
+import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
+import { CorruptedFrameError } from '../../../codec/websocket/error/index.ts'
+import { BinaryWebSocketFrame } from '../../../codec/websocket/frame/binary/index.ts'
+import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
+import { ContinuationWebSocketFrame } from '../../../codec/websocket/frame/continuation/index.ts'
+import { WebSocketOpcode } from '../../../codec/websocket/frame/opcode/index.ts'
+import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
+import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
+import { TextWebSocketFrame } from '../../../codec/websocket/frame/text/index.ts'
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type {
   RuntimeBytes,
   RuntimeWebSocket,
   RuntimeWebSocketHandler,
-} from '../../../types/index.ts'
+} from '../../../runtime/types/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
 
 /**
