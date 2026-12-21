@@ -60,10 +60,21 @@ export class DatagramChannel extends Channel {
     options: ChannelOptions,
     pooled = false,
   ) {
-    super(transport, { ...options, outbound: DatagramOutbound.of })
+    const built: DatagramOutbound[] = []
+    super(transport, {
+      ...options,
+      /**
+       * Builds the packet queue and keeps hold of it
+       */
+      outbound: (_transport, limits, events): DatagramOutbound => {
+        const queue = new DatagramOutbound(transport, limits, events)
+        built.push(queue)
+        return queue
+      },
+    })
 
-    const outbound = transport.outbound
-    if (outbound === null) throw new Error('Outbound is missing')
+    const [outbound] = built
+    if (outbound === undefined) throw new Error('Outbound is missing')
 
     this.udpTransport = transport
     this.sender = outbound

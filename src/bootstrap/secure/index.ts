@@ -81,7 +81,7 @@ export class SecureDispatcher extends Dispatcher {
         if (!success) {
           socket.terminate()
           channel?.ended()
-          if (authorizationError !== null) this.fail(authorizationError)
+          this.fail(authorizationError ?? new Error('TLS handshake failed'))
           return
         }
 

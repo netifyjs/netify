@@ -4,22 +4,12 @@ import type { PeerOptions } from '../options/index.ts'
 import { Receipt } from '../receipt/index.ts'
 
 /**
- * Per-peer decryption gate, bad-packet budget and inbound rate limiter
+ * Per-peer decryption gate, forgery cap and inbound rate limiter
  * @class
  */
 export class PeerGuard {
   /**
-   * Default pre-decrypt bad packets tolerated per second
-   */
-  public static readonly defaultMaxBadPacketsPerSecond: number = 64
-
-  /**
-   * Default failed decryptions allowed under one key
-   */
-  public static readonly defaultMaxAuthFailures: number = 256
-
-  /**
-   * Whether authentication failures crossed the peer limit
+   * Whether forged packets went past the cap
    */
   public authFailed: boolean
 
@@ -44,32 +34,17 @@ export class PeerGuard {
   private inboundRefilledAt: number
 
   /**
-   * Pre-decrypt bad packet budget per second
-   */
-  private readonly maxBadPacketsPerSecond: number
-
-  /**
-   * Authentication failures allowed under one key
+   * Forged packets allowed before giving up, 0 for unlimited
    */
   private readonly maxAuthFailures: number
 
   /**
-   * Remaining pre-decrypt bad packet tokens
-   */
-  private badTokens: number
-
-  /**
-   * Last timestamp the bad packet bucket refilled
-   */
-  private badRefilledAt: number
-
-  /**
-   * Total authentication failures recorded on this peer
+   * Forged packets so far
    */
   private authFailures: number
 
   /**
-   * Fresh rate and integrity limits for one peer
+   * Starts with a full inbound budget
    * @param options peer rate and authentication settings
    * @param createdAt creation timestamp in ms
    */
@@ -79,32 +54,17 @@ export class PeerGuard {
     this.maxPacketsPerSecond = options.maxPacketsPerSecond ?? 0
     this.inboundTokens = this.maxPacketsPerSecond
     this.inboundRefilledAt = createdAt
-    this.maxBadPacketsPerSecond =
-      options.maxBadPacketsPerSecond ?? PeerGuard.defaultMaxBadPacketsPerSecond
-    this.maxAuthFailures =
-      options.maxAuthFailures ?? PeerGuard.defaultMaxAuthFailures
-    this.badTokens = this.maxBadPacketsPerSecond
-    this.badRefilledAt = Number.NEGATIVE_INFINITY
+    this.maxAuthFailures = options.maxAuthFailures ?? 0
     this.authFailures = 0
   }
 
   /**
-   * Opens a sealed data packet against the bad-packet budget, or null
+   * Opens a sealed packet, or null
    * @param cipher active peer cipher
-   * @param bytes sealed data packet
-   * @param now current time in ms
+   * @param bytes sealed packet
    */
-  public open(
-    cipher: PacketCipher,
-    bytes: Uint8Array,
-    now: number,
-  ): Uint8Array | null {
+  public open(cipher: PacketCipher, bytes: Uint8Array): Uint8Array | null {
     if (this.authFailed) {
-      this.failureReceipt = Receipt.refused
-      return null
-    }
-
-    if (this.maxBadPacketsPerSecond > 0 && !this.hasBadBudget(now)) {
       this.failureReceipt = Receipt.refused
       return null
     }
@@ -120,32 +80,6 @@ export class PeerGuard {
     this.recordAuthFailure()
     this.failureReceipt = Receipt.malformed
     return null
-  }
-
-  /**
-   * Authenticates a sealed control packet against the bad-packet budget
-   * @param cipher active peer cipher, or null
-   * @param bytes sealed control packet
-   * @param now current time in ms
-   */
-  public authenticate(
-    cipher: PacketCipher | null,
-    bytes: Uint8Array,
-    now: number,
-  ): ReceiptKind {
-    if (cipher === null) return Receipt.taken
-    if (this.authFailed) return Receipt.refused
-    if (this.maxBadPacketsPerSecond > 0 && !this.hasBadBudget(now)) {
-      return Receipt.refused
-    }
-
-    const replays = cipher.replays
-    const opened = cipher.open(bytes)
-    if (opened !== null) return Receipt.taken
-    if (cipher.replays !== replays) return Receipt.replayed
-
-    this.recordAuthFailure()
-    return Receipt.malformed
   }
 
   /**
@@ -172,32 +106,9 @@ export class PeerGuard {
   }
 
   /**
-   * Whether room remains in the pre-decrypt bad-packet budget
-   * @param now current time in ms
-   */
-  private hasBadBudget(now: number): boolean {
-    const rate = this.maxBadPacketsPerSecond
-    if (!Number.isFinite(this.badRefilledAt)) {
-      this.badRefilledAt = now
-    } else {
-      const elapsed = now - this.badRefilledAt
-      if (elapsed > 0) {
-        this.badTokens = Math.min(
-          rate,
-          this.badTokens + (rate * elapsed) / 1000,
-        )
-        this.badRefilledAt = now
-      }
-    }
-
-    return this.badTokens >= 1
-  }
-
-  /**
-   * Charges one failed decryption against the bad-packet budget and integrity cap
+   * Counts one forged packet towards the cap
    */
   private recordAuthFailure(): void {
-    if (this.badTokens > 0) this.badTokens -= 1
     this.authFailures += 1
     if (this.maxAuthFailures > 0 && this.authFailures >= this.maxAuthFailures) {
       this.authFailed = true

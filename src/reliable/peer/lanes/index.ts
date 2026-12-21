@@ -1,5 +1,6 @@
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { BufferText } from '../../../buffer/text/index.ts'
+import { SendQueueFullError } from '../../full/index.ts'
 import { Lane, type LaneLimits, type LaneOptions } from '../../lane/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
 import type { PeerOptions } from '../options/index.ts'
@@ -35,6 +36,11 @@ export class LaneSet {
   private readonly maxMessageSize: number
 
   /**
+   * Reliable messages allowed in flight per lane
+   */
+  private readonly window: number
+
+  /**
    * Default queued bytes cap per lane
    */
   private readonly maxQueuedBytes: number
@@ -48,6 +54,7 @@ export class LaneSet {
     this.maxFragments = Math.ceil(options.maxMessageSize / this.payloadSize)
     this.maxMessageSize = options.maxMessageSize
     this.maxQueuedBytes = options.maxQueuedBytes
+    this.window = options.window
 
     const limits: LaneLimits = {
       window: options.window,
@@ -76,14 +83,35 @@ export class LaneSet {
     const bytes = LaneSet.bytesOf(content)
     const target = this.all[lane]
     if (target === undefined) throw new RangeError('Lane is unknown')
-    const reason = this.refusal(target, bytes, closed)
-    if (reason !== null) throw new RangeError(reason)
+    const refusal = this.refusal(target, bytes, closed)
+    if (refusal !== null) throw refusal
 
     if (bytes.length <= this.payloadSize || !target.reliable) {
       target.enqueueOne(lane, bytes)
     } else {
       target.enqueue(lane, this.split(bytes))
     }
+  }
+
+  /**
+   * Most reliable messages every lane together can have unacked
+   */
+  public get maxInFlight(): number {
+    let total = 0
+    for (const lane of this.all) if (lane.reliable) total += this.window
+
+    return total
+  }
+
+  /**
+   * Whether nothing is waiting to go out or be acked
+   */
+  public isIdle(): boolean {
+    for (const lane of this.all) {
+      if (lane.waiting > 0 || lane.flights > 0) return false
+    }
+
+    return true
   }
 
   /**
@@ -171,11 +199,13 @@ export class LaneSet {
     lane: Lane,
     bytes: Uint8Array,
     closed: boolean,
-  ): string | null {
-    if (closed) return 'Peer is closed'
-    if (bytes.length > this.maxMessageSize) return 'Message is too large'
-    if (!lane.reliable && bytes.length > this.payloadSize) {
-      return 'Message is too large'
+  ): RangeError | null {
+    if (closed) return new RangeError('Peer is closed')
+    if (
+      bytes.length > this.maxMessageSize ||
+      (!lane.reliable && bytes.length > this.payloadSize)
+    ) {
+      return new RangeError('Message is too large')
     }
 
     const pieces =
@@ -184,9 +214,7 @@ export class LaneSet {
         : Math.ceil(bytes.length / this.payloadSize)
     const cost = bytes.length + pieces * Lane.messageOverhead
     const maxQueued = lane.maxQueuedBytes ?? this.maxQueuedBytes
-    if (lane.queuedBytes + cost > maxQueued) return 'Send queue is full'
-
-    return null
+    return lane.queuedBytes + cost > maxQueued ? new SendQueueFullError() : null
   }
 
   /**

@@ -2,7 +2,6 @@ import { Buffer } from 'node:buffer'
 import * as dgram from 'node:dgram'
 import { isIP } from 'node:net'
 
-import { ByteBuf } from '../../../../buffer/bytes/index.ts'
 import type {
   RuntimeUdpBufferKind,
   RuntimeUdpBufferResize,
@@ -18,6 +17,11 @@ import type { PendingNodeUdpDatagram } from '../pending/index.ts'
  * @class
  */
 export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
+  /**
+   * Bytes stuck in the socket before sends are refused
+   */
+  private static readonly queueLimit: number = 256 * 1024
+
   /**
    * Underlying Node datagram socket
    */
@@ -45,6 +49,11 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     ((socket: RuntimeUdpSocket, error: Error) => void) | null
 
   /**
+   * Called once a stuck socket has room again, or null
+   */
+  private readonly onDrain: ((socket: RuntimeUdpSocket) => void) | null
+
+  /**
    * Bound callback for asynchronous send completion
    */
   private readonly onSendResult: (error: Error | null) => void
@@ -55,11 +64,27 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   private isClosed: boolean
 
   /**
+   * Whether a send was refused and the queue hasn't emptied since
+   */
+  private stuck: boolean
+
+  /**
+   * Bytes handed to dgram since the last completed send
+   */
+  private handed: number
+
+  /**
+   * Sends dgram hasn't settled yet
+   */
+  private unsettled: number
+
+  /**
    * @param raw bound Node dgram socket
    * @param hostname bound local interface
    * @param port bound local port
    * @param connected peer address if connected, or null
    * @param onError optional error callback
+   * @param onDrain optional drain callback
    */
   private constructor(
     raw: dgram.Socket,
@@ -67,18 +92,28 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     port: number,
     connected: RuntimeUdpRemoteAddress | null,
     onError: ((socket: RuntimeUdpSocket, error: Error) => void) | null,
+    onDrain: ((socket: RuntimeUdpSocket) => void) | null,
   ) {
     this.raw = raw
     this.boundHostname = hostname
     this.boundPort = port
     this.connected = connected
     this.onError = onError
+    this.onDrain = onDrain
     this.isClosed = false
+    this.stuck = false
+    this.handed = 0
+    this.unsettled = 0
     this.onSendResult = (error: Error | null): void => {
-      if (error === null || this.isClosed) return
-      if ('code' in error && error.code === 'ECONNREFUSED') return
+      this.unsettled -= 1
+      if (this.isClosed) {
+        if (this.unsettled === 0) this.raw.close()
+        return
+      }
 
-      this.onError?.(this, error)
+      this.handed = 0
+      if (error !== null) this.sendFailed(error)
+      if (this.stuck) this.recover()
     }
   }
 
@@ -108,6 +143,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     const handler = options.socket
     const onData = handler.data
     const onError = handler.error
+    const onDrain = handler.drain
 
     let adapter: NodeUdpSocketAdapter | null = null
     const setup: {
@@ -203,6 +239,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
       local.port,
       connected,
       onError ?? null,
+      onDrain ?? null,
     )
     if (setup.closedEarly) created.markClosed()
     adapter = created
@@ -257,27 +294,15 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   }
 
   /**
-   * Sends one datagram
+   * Sends a copy of one datagram
    * @param bytes datagram payload
    * @param port recipient port for unconnected sockets
    * @param hostname recipient host for unconnected sockets
    */
   public send(bytes: Uint8Array, port?: number, hostname?: string): boolean {
-    if (this.isClosed) return false
+    if (!this.hasRoom()) return false
 
-    if (this.connected !== null) {
-      const payload = NodeUdpSocketAdapter.preparePayload(bytes)
-      this.raw.send(payload, this.onSendResult)
-      return true
-    }
-
-    if (port === undefined || hostname === undefined) {
-      throw new Error('Recipient is missing')
-    }
-
-    const payload = NodeUdpSocketAdapter.preparePayload(bytes)
-    this.raw.send(payload, port, hostname, this.onSendResult)
-    return true
+    return this.sendOwned(Buffer.from(bytes), port, hostname)
   }
 
   /**
@@ -291,13 +316,14 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     port?: number,
     hostname?: string,
   ): boolean {
-    if (this.isClosed) return false
+    if (!this.hasRoom()) return false
 
     const payload = Buffer.isBuffer(bytes)
       ? bytes
       : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     if (this.connected !== null) {
       this.raw.send(payload, this.onSendResult)
+      this.note(payload.length)
       return true
     }
 
@@ -306,6 +332,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     }
 
     this.raw.send(payload, port, hostname, this.onSendResult)
+    this.note(payload.length)
     return true
   }
 
@@ -328,6 +355,8 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
       return sent
     }
 
+    let original: Uint8Array | null = null
+    let copy: Uint8Array = Buffer.alloc(0)
     for (let index = 0; index + 2 < packets.length; index += 3) {
       const payload = packets[index]
       const port = packets[index + 1]
@@ -340,7 +369,12 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
         throw new Error('Invalid UDP packet triple')
       }
 
-      if (!this.send(payload, port, hostname)) break
+      if (payload !== original) {
+        original = payload
+        copy = Buffer.from(payload)
+      }
+
+      if (!this.sendOwned(copy, port, hostname)) break
 
       sent += 1
     }
@@ -349,13 +383,13 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   }
 
   /**
-   * Closes the UDP socket
+   * Closes the UDP socket after the sends already made
    */
   public close(): void {
     if (this.isClosed) return
 
     this.isClosed = true
-    this.raw.close()
+    if (this.unsettled === 0) this.raw.close()
   }
 
   /**
@@ -428,23 +462,45 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   }
 
   /**
-   * Passes owned arrays directly and copies subviews for async send
-   * @param bytes source payload
+   * Counts a datagram on its way to dgram
+   * @param length its size in bytes
    */
-  private static preparePayload(bytes: Uint8Array): Uint8Array {
-    if (
-      bytes.byteOffset === 0 &&
-      bytes.byteLength === bytes.buffer.byteLength
-    ) {
-      return bytes
-    }
+  private note(length: number): void {
+    this.handed += length
+    this.unsettled += 1
+  }
 
-    const length = bytes.byteLength
-    const copy = Buffer.allocUnsafe(length)
-    if (length > 0) {
-      ByteBuf.copyBytes(bytes, 0, copy, 0, length)
-    }
+  /**
+   * Whether the socket can take another datagram
+   */
+  private hasRoom(): boolean {
+    if (this.isClosed || this.stuck) return false
 
-    return copy
+    const queued = this.raw.getSendQueueSize() + this.handed
+    if (queued <= NodeUdpSocketAdapter.queueLimit) return true
+
+    this.stuck = true
+    return false
+  }
+
+  /**
+   * Takes sends again once half the limit has gone out
+   */
+  private recover(): void {
+    const left = this.raw.getSendQueueSize()
+    if (left > NodeUdpSocketAdapter.queueLimit / 2) return
+
+    this.stuck = false
+    this.onDrain?.(this)
+  }
+
+  /**
+   * Reports a datagram that never left
+   * @param error why it failed
+   */
+  private sendFailed(error: Error): void {
+    if ('code' in error && error.code === 'ECONNREFUSED') return
+
+    this.onError?.(this, error)
   }
 }

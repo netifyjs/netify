@@ -1,13 +1,13 @@
-import type { KeyPair } from '../../cipher/index.ts'
+import type { KeyExchange } from '../../cipher/index.ts'
 
 /**
  * Encryption settings with keys filled in
  */
 export type ResolvedEncryption = {
   /**
-   * Local key pair
+   * Local keys, ready for sessions
    */
-  readonly keyPair: KeyPair
+  readonly exchange: KeyExchange
 
   /**
    * Expected server key, or null

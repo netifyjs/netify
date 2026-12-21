@@ -48,12 +48,14 @@ export class PeerFactory {
    * @param session session id, or 0
    * @param salt the client's handshake number
    * @param terms limits both ends agreed on
+   * @param cipher seals and opens its packets, or null
    */
   public create(
     address: PacketAddress,
     session: number,
     salt: number,
     terms: Terms,
+    cipher: PacketCipher | null,
   ): ReliablePeer {
     const settings = this.settings
     const mtu =
@@ -76,6 +78,10 @@ export class PeerFactory {
          * Client handshake salt
          */
         salt,
+        /**
+         * Session cipher, or null
+         */
+        cipher,
         /**
          * Lane configuration
          */
@@ -123,6 +129,10 @@ export class PeerFactory {
          * Inbound data packet rate cap
          */
         maxPacketsPerSecond: settings.maxPacketsPerSecond,
+        /**
+         * Forgery cap
+         */
+        maxAuthFailures: settings.maxAuthFailures,
       },
       this.wake,
     )

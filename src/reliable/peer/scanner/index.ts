@@ -1,9 +1,8 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Deliver, Lane } from '../../lane/index.ts'
-import { ReliableMessage } from '../../message/index.ts'
 import { fragmentFlag } from '../../packet/index.ts'
+import type { Arrival } from '../arrival/index.ts'
 import type { ReceiptKind } from '../kind/index.ts'
-import type { ReliablePeer } from '../peer/index.ts'
 import { Receipt } from '../receipt/index.ts'
 
 /**
@@ -24,11 +23,6 @@ export class PacketScanner {
   )
 
   /**
-   * Peer that owns delivered messages
-   */
-  private readonly owner: ReliablePeer
-
-  /**
    * Peer lanes by index
    */
   private readonly lanes: readonly Lane[]
@@ -44,38 +38,31 @@ export class PacketScanner {
   private readonly maxFragments: number
 
   /**
-   * Messages from the packet being read
-   */
-  private reading: ReliableMessage[]
-
-  /**
    * Lane of the message being read
    */
   private readingLane: number
 
   /**
-   * Hands lane output to the reading list
+   * Hands lane output on with its lane number
    */
   private readonly deliver: Deliver
 
   /**
    * Fresh packet scanner for one peer
-   * @param owner peer that receives decoded messages
    * @param lanes peer lanes by index
    * @param maxMessageSize biggest assembled message in bytes
    * @param maxFragments maximum fragments allowed per message
+   * @param arrived gets each decoded message
    */
   public constructor(
-    owner: ReliablePeer,
     lanes: readonly Lane[],
     maxMessageSize: number,
     maxFragments: number,
+    arrived: Arrival,
   ) {
-    this.owner = owner
     this.lanes = lanes
     this.maxMessageSize = maxMessageSize
     this.maxFragments = maxFragments
-    this.reading = []
     this.readingLane = 0
     this.deliver = (
       content: Uint8Array,
@@ -92,9 +79,7 @@ export class PacketScanner {
               offset,
               offset + length,
             )
-      this.reading.push(
-        new ReliableMessage(this.owner, this.readingLane, buffer),
-      )
+      arrived(this.readingLane, buffer)
     }
   }
 
@@ -168,16 +153,10 @@ export class PacketScanner {
    * Hands scanned messages to their lanes without re-parsing headers
    * @param bytes the packet or its opened body
    * @param messageCount validated messages recorded in scanRecords
-   * @param out receives every decoded message
    */
-  public read(
-    bytes: Uint8Array,
-    messageCount: number,
-    out: ReliableMessage[],
-  ): ReceiptKind {
+  public read(bytes: Uint8Array, messageCount: number): ReceiptKind {
     let receipt: ReceiptKind = Receipt.taken
     const records = PacketScanner.scanRecords
-    this.reading = out
 
     for (let item = 0; item < messageCount; item++) {
       const slot = item * PacketScanner.scanStride

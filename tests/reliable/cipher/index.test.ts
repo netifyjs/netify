@@ -1,14 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 
-import { PacketCipher } from '../../../src/reliable/index.ts'
+import { KeyExchange, PacketCipher } from '../../../src/reliable/index.ts'
 
 describe('PacketCipher', (): void => {
   test('opens each packet once however late a copy turns up', (): void => {
-    const client = PacketCipher.generateKeyPair()
-    const server = PacketCipher.generateKeyPair()
+    const client = new KeyExchange(KeyExchange.generateKeyPair())
+    const server = new KeyExchange(KeyExchange.generateKeyPair())
     const salt = new Uint8Array(8)
-    const sender = PacketCipher.derive(client, server.publicKey, salt, true)
-    const receiver = PacketCipher.derive(server, client.publicKey, salt, false)
+    const sender = client.derive(server.publicKey, salt, true)
+    const receiver = server.derive(client.publicKey, salt, false)
     const packet = new Uint8Array(20).fill(3)
 
     const first = sender.seal(packet)
@@ -59,13 +59,8 @@ describe('PacketCipher', (): void => {
     expect<number>(receiver.replays).toBe(replaysBefore + 3)
 
     expect<number>(PacketCipher.maxCounter).toBe(0xffff_ffff)
-    const ceiling = PacketCipher.derive(client, server.publicKey, salt, true)
-    const ceilingReceiver = PacketCipher.derive(
-      server,
-      client.publicKey,
-      salt,
-      false,
-    )
+    const ceiling = client.derive(server.publicKey, salt, true)
+    const ceilingReceiver = server.derive(client.publicKey, salt, false)
     ;(ceiling as unknown as { counter: number }).counter =
       PacketCipher.maxCounter - 1
     const lastValid = ceiling.seal(packet)
@@ -75,7 +70,14 @@ describe('PacketCipher', (): void => {
     )
 
     expect<() => PacketCipher>((): PacketCipher =>
-      PacketCipher.derive(client, new Uint8Array(16), salt, true),
+      client.derive(new Uint8Array(16), salt, true),
     ).toThrow('Key exchange failed')
+    expect<() => KeyExchange>(
+      (): KeyExchange =>
+        new KeyExchange({
+          publicKey: client.publicKey,
+          privateKey: new Uint8Array(3),
+        }),
+    ).toThrow('Key pair is invalid')
   })
 })

@@ -148,6 +148,7 @@ export {
   ReliableHandler,
   ReliableMessage,
   ReliablePeer,
+  SendQueueFullError,
 } from './reliable/index.ts'
 export type {
   EncryptionOptions,

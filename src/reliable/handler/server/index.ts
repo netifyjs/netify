@@ -1,6 +1,6 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
-import { PacketCipher } from '../../cipher/index.ts'
+import type { PacketCipher } from '../../cipher/index.ts'
 import { CookieJar } from '../../cookie/index.ts'
 import {
   acceptPacket,
@@ -9,9 +9,9 @@ import {
   readUint32,
   refusePacket,
 } from '../../handshake/index.ts'
-import { PeerConnected } from '../../message/index.ts'
 import {
   ConnectField,
+  PacketKind,
   RefuseReason,
   connectSize,
   cookieSize,
@@ -24,15 +24,16 @@ import type { PeerRegistry } from '../../registry/index.ts'
 import { Terms } from '../../terms/index.ts'
 import type { HandlerCounters } from '../counters/index.ts'
 import { PeerFactory } from '../factory/index.ts'
-import type { PeerScheduler } from '../scheduler/index.ts'
+import type { Handshake } from '../handshake/index.ts'
+import type { PeerLifecycle } from '../lifecycle/index.ts'
 import type { HandlerSettings } from '../settings/index.ts'
 import type { PacketTransport } from '../transport/index.ts'
 
 /**
- * Server-side stateless cookie challenges, admission and peer arming
+ * Server-side stateless cookie challenges and admission
  * @class
  */
-export class ServerHandshake {
+export class ServerHandshake implements Handshake {
   /**
    * Milliseconds before a new salt from a peer's address can replace it
    */
@@ -42,6 +43,11 @@ export class ServerHandshake {
    * Cookies a host may spend per stretch for each peer it's allowed
    */
   private static readonly spendsPerPeer: number = 32
+
+  /**
+   * Always null, any client may talk
+   */
+  public readonly server: null
 
   /**
    * Resolved handler settings
@@ -69,9 +75,9 @@ export class ServerHandshake {
   private readonly counters: HandlerCounters
 
   /**
-   * Peer tick and flush scheduler
+   * Brings peers in and lets them go
    */
-  private readonly scheduler: PeerScheduler
+  private readonly lifecycle: PeerLifecycle
 
   /**
    * Factory for admitted peers
@@ -100,7 +106,7 @@ export class ServerHandshake {
    * @param registry active peer registry
    * @param transport outbound packet writer
    * @param counters shared drop and refusal counters
-   * @param scheduler peer tick and flush scheduler
+   * @param lifecycle brings peers in and lets them go
    * @param factory peer builder
    */
   public constructor(
@@ -109,7 +115,7 @@ export class ServerHandshake {
     registry: PeerRegistry,
     transport: PacketTransport,
     counters: HandlerCounters,
-    scheduler: PeerScheduler,
+    lifecycle: PeerLifecycle,
     factory: PeerFactory,
   ) {
     this.settings = settings
@@ -117,7 +123,8 @@ export class ServerHandshake {
     this.registry = registry
     this.transport = transport
     this.counters = counters
-    this.scheduler = scheduler
+    this.lifecycle = lifecycle
+    this.server = null
     this.factory = factory
     this.cookies = new CookieJar(
       Math.min(
@@ -130,24 +137,58 @@ export class ServerHandshake {
   }
 
   /**
-   * Handles a client connect packet on a server
+   * Rejects, there is no server to connect to
+   */
+  public get connected(): Promise<ReliablePeer> {
+    return Promise.reject(new Error('Handler is a server'))
+  }
+
+  /**
+   * Nothing to send, clients speak first
+   */
+  public start(): void {
+    return
+  }
+
+  /**
+   * Nothing to repeat, clients do that
+   */
+  public tick(): void {
+    return
+  }
+
+  /**
+   * Nothing to give up on
+   */
+  public interrupt(): void {
+    return
+  }
+
+  /**
+   * Nothing to give up on
+   */
+  public stop(): void {
+    return
+  }
+
+  /**
+   * Handles a client's connect packet
    * @param context pipeline slot to reply from
    * @param bytes the packet
    * @param sender who sent it
    * @param now current time in ms
    */
-  public connect(
+  public read(
     context: HandlerContext,
     bytes: Uint8Array,
     sender: PacketAddress,
     now: number,
   ): void {
-    if (this.settings.role !== 'server' || !isOurs(bytes)) {
-      this.counters.malformed += 1
-      return
-    }
-
-    if (bytes.length < connectSize) {
+    if (
+      ((bytes[0] ?? 0) & 0x7f) !== PacketKind.connect ||
+      !isOurs(bytes) ||
+      bytes.length < connectSize
+    ) {
       this.counters.malformed += 1
       return
     }
@@ -227,17 +268,22 @@ export class ServerHandshake {
       return
     }
 
-    const peer = this.factory.create(
-      sender,
-      PeerFactory.random(),
-      salt,
-      this.terms.meet(theirs),
-    )
-    if (!this.arm(peer, bytes)) {
+    const session = PeerFactory.random()
+    let cipher: PacketCipher | null
+    try {
+      cipher = this.cipherFor(bytes, salt, session)
+    } catch {
       this.refuse(context, sender, salt, RefuseReason.key)
       return
     }
 
+    const peer = this.factory.create(
+      sender,
+      session,
+      salt,
+      this.terms.meet(theirs),
+      cipher,
+    )
     this.admit(context, peer, existing, now)
   }
 
@@ -290,27 +336,21 @@ export class ServerHandshake {
   }
 
   /**
-   * Gives a new peer its cipher, or false
-   * @param peer the new peer
+   * Cipher for a new session, or null without encryption
    * @param bytes the client's connect packet
+   * @param salt the client's handshake number
+   * @param session the new session id
    */
-  private arm(peer: ReliablePeer, bytes: Uint8Array): boolean {
+  private cipherFor(
+    bytes: Uint8Array,
+    salt: number,
+    session: number,
+  ): PacketCipher | null {
     const encryption = this.settings.encryption
-    if (encryption === null) return true
+    if (encryption === null) return null
 
     const key = bytes.subarray(ConnectField.key, ConnectField.key + keySize)
-    try {
-      peer.cipher = PacketCipher.derive(
-        encryption.keyPair,
-        key,
-        keySalt(peer.salt, peer.session),
-        false,
-      )
-    } catch {
-      return false
-    }
-
-    return true
+    return encryption.exchange.derive(key, keySalt(salt, session), false)
   }
 
   /**
@@ -344,13 +384,10 @@ export class ServerHandshake {
     existing: ReliablePeer | undefined,
     now: number,
   ): void {
-    peer.state = 'connected'
-    peer.lastReceivedAt = now
-    if (existing !== undefined) this.scheduler.drop(context, existing, 'closed')
-    this.registry.add(peer)
-    this.scheduler.addAwake(peer)
+    if (existing !== undefined) this.lifecycle.drop(context, existing, 'closed')
+    this.lifecycle.open(peer, now)
     this.sendAccept(context, peer)
-    context.fireUserEventTriggered(new PeerConnected(peer))
+    this.lifecycle.announce(context, peer)
   }
 
   /**
@@ -359,7 +396,7 @@ export class ServerHandshake {
    * @param peer the new peer
    */
   private sendAccept(context: HandlerContext, peer: ReliablePeer): void {
-    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+    const publicKey = this.settings.encryption?.exchange.publicKey ?? null
 
     this.transport.emit(
       context,

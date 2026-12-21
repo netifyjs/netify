@@ -2,13 +2,11 @@ import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { type Flushable, FlushScheduler } from '../../../channel/flush/index.ts'
 import type { Outbound } from '../../../channel/outbound/contract/index.ts'
 import type { OutboundEvents } from '../../../channel/outbound/events/index.ts'
-import type { OutboundFactory } from '../../../channel/outbound/factory/index.ts'
 import type { OutboundLimits } from '../../../channel/outbound/limits/index.ts'
 import type { FlushWaiter } from '../../../channel/outbound/waiter/index.ts'
 import { FlushWaiters } from '../../../channel/outbound/waiters/index.ts'
-import type { Transport } from '../../../channel/transport/index.ts'
 import { DatagramPacket, type PacketAddress } from '../../packet/index.ts'
-import { DatagramTransport } from '../../transport/index.ts'
+import type { DatagramTransport } from '../../transport/index.ts'
 import { PacketRing } from '../ring/index.ts'
 
 /**
@@ -163,26 +161,6 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.bursting = false
     this.blocked = false
     this.failure = null
-  }
-
-  /**
-   * Builds one for a channel on a UDP socket
-   * @param transport has to be a DatagramTransport
-   * @param limits water marks, cap and delay
-   * @param events who hears about writability and failures
-   */
-  public static readonly of: OutboundFactory = (
-    transport: Transport,
-    limits: OutboundLimits,
-    events: OutboundEvents,
-  ): DatagramOutbound => {
-    if (!(transport instanceof DatagramTransport)) {
-      throw new TypeError('Transport is not UDP')
-    }
-
-    const outbound = new DatagramOutbound(transport, limits, events)
-    transport.attach(outbound)
-    return outbound
   }
 
   /**
@@ -424,11 +402,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets[slot] = payload
     this.recipients[slot] = recipient
     this.lent[slot] = lent
-    this.owned[slot] =
-      copied ||
-      (!borrowed &&
-        payload.byteOffset === 0 &&
-        payload.byteLength === payload.buffer.byteLength)
+    this.owned[slot] = copied
     this.count += 1
     if (lent) this.lending += 1
     this.actual += bytes.length

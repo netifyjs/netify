@@ -16,7 +16,7 @@ import {
   WebSocketFrameDecoder,
   WebSocketFrameEncoder,
 } from '../../src/index.ts'
-import { PacketCipher } from '../../src/reliable/cipher/index.ts'
+import { KeyExchange } from '../../src/reliable/cipher/index.ts'
 import { ReliableHandler } from '../../src/reliable/handler/index.ts'
 import { DatagramPacket } from '../../src/datagram/packet/index.ts'
 
@@ -304,21 +304,11 @@ describe('Fuzzing', (): void => {
 
   test('framing decoders and reliable UDP reject arbitrary corrupted inputs cleanly', (): void => {
     const random = new Random(0x99aabbcc)
-    const serverKey = PacketCipher.generateKeyPair()
-    const clientKey = PacketCipher.generateKeyPair()
+    const serverKey = new KeyExchange(KeyExchange.generateKeyPair())
+    const clientKey = new KeyExchange(KeyExchange.generateKeyPair())
     const salt = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8)
-    const sender = PacketCipher.derive(
-      clientKey,
-      serverKey.publicKey,
-      salt,
-      true,
-    )
-    const receiver = PacketCipher.derive(
-      serverKey,
-      clientKey.publicKey,
-      salt,
-      false,
-    )
+    const sender = clientKey.derive(serverKey.publicKey, salt, true)
+    const receiver = serverKey.derive(clientKey.publicKey, salt, false)
     const validPacket = sender.seal(new Uint8Array(20).fill(3))
     const open = receiver.open(validPacket)
     expect<boolean>(open !== null).toBe(true)

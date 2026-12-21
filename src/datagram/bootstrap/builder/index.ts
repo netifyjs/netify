@@ -132,7 +132,9 @@ export class DatagramBootstrap {
         /**
          * Falls back to every interface of the peer's family
          */
-        hostname: DatagramBootstrap.localFor(options),
+        hostname:
+          options.hostname ??
+          DatagramBootstrap.localFor(options.remoteHostname),
         /**
          * Zero means any free port
          */
@@ -199,13 +201,11 @@ export class DatagramBootstrap {
   }
 
   /**
-   * Local interface a connected socket binds
-   * @param options local address plus the peer to talk to
+   * Local interface that can reach a peer
+   * @param remote the peer's host
    */
-  private static localFor(options: DatagramConnectOptions): string {
-    if (options.hostname !== undefined) return options.hostname
-
-    return isIPv6(options.remoteHostname)
+  public static localFor(remote: string): string {
+    return isIPv6(remote)
       ? DatagramBootstrap.defaultHostname6
       : DatagramBootstrap.defaultHostname
   }

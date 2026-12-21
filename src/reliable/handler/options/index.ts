@@ -114,6 +114,11 @@ export type ReliableOptions = {
   readonly maxPacketsPerSecond?: number
 
   /**
+   * Forged packets before an encrypted peer is dropped, no limit by default
+   */
+  readonly maxAuthFailures?: number
+
+  /**
    * Outbound stateless challenge packets per second across all peers, 0 for unlimited
    */
   readonly maxChallengesPerSecond?: number

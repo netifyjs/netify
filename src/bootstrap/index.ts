@@ -13,6 +13,7 @@ export type {
   SocketData,
   SocketOptions,
 } from './dispatcher/index.ts'
+export { AdmissionGate } from './gate/index.ts'
 export { FirstReadHandler } from './deadline/index.ts'
 export { ServerChannel } from './listener/index.ts'
 export type {

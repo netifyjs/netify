@@ -1,4 +1,5 @@
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
+import type { PacketCipher } from '../../cipher/index.ts'
 import type { Lane, Outgoing } from '../../lane/index.ts'
 import {
   PacketKind,
@@ -9,7 +10,6 @@ import {
 } from '../../packet/index.ts'
 import type { PeerOptions } from '../options/index.ts'
 import type { PeerPacing } from '../pacing/index.ts'
-import type { ReliablePeer } from '../peer/index.ts'
 import type { PeerRtt } from '../rtt/index.ts'
 import type { PeerStats } from '../stats/index.ts'
 import type { PacketTracker } from '../tracker/index.ts'
@@ -41,6 +41,11 @@ export class PacketWire {
   private static slabOffset = 0
 
   /**
+   * Packet being built, shared by every peer
+   */
+  private static scratch: Uint8Array = new Uint8Array(0)
+
+  /**
    * Last time anything went to this peer
    */
   public lastSentAt: number
@@ -51,9 +56,14 @@ export class PacketWire {
   public failed: boolean
 
   /**
-   * Peer that owns active session keys
+   * Session id every packet carries
    */
-  private readonly owner: ReliablePeer
+  private readonly session: number
+
+  /**
+   * Seals finished packets, or null
+   */
+  private readonly cipher: PacketCipher | null
 
   /**
    * Peer lanes by index
@@ -106,11 +116,6 @@ export class PacketWire {
   private readonly keepalive: number
 
   /**
-   * Packet being built
-   */
-  private readonly scratch: Uint8Array
-
-  /**
    * Bytes used in scratch
    */
   private cursor: number
@@ -122,8 +127,7 @@ export class PacketWire {
 
   /**
    * Fresh datagram packer for one peer
-   * @param owner peer providing session id and active cipher
-   * @param options peer mtu, resend and keepalive settings
+   * @param options peer session, cipher, mtu, resend and keepalive settings
    * @param lanes peer lanes by index
    * @param sendOrder lanes sorted by packing priority
    * @param tracker sequence and ack tracker
@@ -133,7 +137,6 @@ export class PacketWire {
    * @param stats peer running counters
    */
   public constructor(
-    owner: ReliablePeer,
     options: PeerOptions,
     lanes: readonly Lane[],
     sendOrder: readonly Lane[],
@@ -145,7 +148,8 @@ export class PacketWire {
   ) {
     this.lastSentAt = Number.NEGATIVE_INFINITY
     this.failed = false
-    this.owner = owner
+    this.session = options.session
+    this.cipher = options.cipher
     this.lanes = lanes
     this.sendOrder = sendOrder
     this.tracker = tracker
@@ -156,7 +160,10 @@ export class PacketWire {
     this.mtu = options.mtu
     this.maxResends = options.maxResends
     this.keepalive = options.keepalive
-    this.scratch = new Uint8Array(options.mtu)
+    if (PacketWire.scratch.length < options.mtu) {
+      PacketWire.scratch = new Uint8Array(options.mtu)
+    }
+
     this.cursor = 0
     this.carried = []
   }
@@ -176,6 +183,7 @@ export class PacketWire {
       this.pacing.rest()
     }
 
+    this.catchUp(now, out)
     if (this.tracker.urgent.length > 0) this.resendUrgent(now, out)
     if (now >= this.rtt.nextResendAt) this.resend(now, out)
     for (const lane of this.sendOrder) this.fresh(lane, now, out)
@@ -188,6 +196,21 @@ export class PacketWire {
     }
 
     if (this.tracker.strays.length > 0) this.vouch(now, out)
+  }
+
+  /**
+   * Acks packets that came in too fast for one ack to cover
+   * @param now current time in ms
+   * @param out gets each ack packet
+   */
+  private catchUp(now: number, out: Uint8Array[]): void {
+    const tracker = this.tracker
+    let sequence = tracker.overdue()
+    while (sequence !== -1) {
+      this.cursor = dataHeaderSize
+      this.seal(now, out, sequence, tracker.around(sequence))
+      sequence = tracker.overdue()
+    }
   }
 
   /**
@@ -366,7 +389,7 @@ export class PacketWire {
     if (this.cursor + size + length > this.mtu) this.seal(now, out)
     if (this.cursor === 0) this.cursor = dataHeaderSize
 
-    const scratch = this.scratch
+    const scratch = PacketWire.scratch
     let offset = this.cursor
     scratch[offset++] = fragmented ? message.lane | fragmentFlag : message.lane
     scratch[offset++] = message.id >>> 8
@@ -435,9 +458,9 @@ export class PacketWire {
   ): void {
     if (this.cursor === 0) return
 
-    const scratch = this.scratch
+    const scratch = PacketWire.scratch
     const sequence = this.tracker.nextSequence
-    const session = this.owner.session
+    const session = this.session
     scratch[0] = PacketKind.data | (this.tracker.hasRemote ? ackFlag : 0)
     scratch[1] = session >>> 24
     scratch[2] = (session >>> 16) & 0xff
@@ -452,7 +475,7 @@ export class PacketWire {
     scratch[11] = (bits >>> 8) & 0xff
     scratch[12] = bits & 0xff
 
-    const cipher = this.owner.cipher
+    const cipher = this.cipher
     const packet =
       cipher === null
         ? PacketWire.copyPacket(scratch, this.cursor)
@@ -466,6 +489,7 @@ export class PacketWire {
       this.pacing.round,
       this.carried,
     )
+    if (ack === this.tracker.remoteSequence) this.tracker.settle()
     this.cursor = 0
     this.lastSentAt = now
     this.stats.packetsSent += 1

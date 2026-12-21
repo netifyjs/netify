@@ -149,9 +149,11 @@ export class Dispatcher {
       socket.data = undefined
       this.events.release?.(address)
       socket.terminate()
-      this.events.failed(
-        error instanceof Error ? error : new Error('Channel setup failed'),
-      )
+      const reason =
+        error instanceof Error ? error : new Error('Channel setup failed')
+      if (this.events.unbuilt === undefined) this.events.failed(reason)
+      else this.events.unbuilt(reason)
+
       return null
     }
 

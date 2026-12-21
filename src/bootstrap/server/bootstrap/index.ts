@@ -8,13 +8,13 @@ import type {
   RuntimeSocketHandler,
   RuntimeTlsOptions,
 } from '../../../runtime/types/index.ts'
-import { Admission } from '../../admission/index.ts'
 import {
   Dispatcher,
   type DispatcherEvents,
   type SocketData,
   type SocketOptions,
 } from '../../dispatcher/index.ts'
+import { AdmissionGate } from '../../gate/index.ts'
 import { ServerChannel } from '../../listener/channel/index.ts'
 import { SecureDispatcher } from '../../secure/index.ts'
 import type { BindOptions } from '../bind/index.ts'
@@ -22,22 +22,6 @@ import type { ServerOptions } from '../options/index.ts'
 import { ListenerSlot } from '../slot/index.ts'
 import type { TcpBindOptions } from '../tcp/index.ts'
 import type { UnixBindOptions } from '../unix/index.ts'
-
-/**
- * Dispatcher and raw pre-handshake admission callbacks
- */
-type AdmissionHooks = {
-  /**
-   * Admission callbacks for the socket dispatcher
-   */
-  readonly events: Pick<DispatcherEvents, 'admit' | 'release'>
-
-  /**
-   * Pre-handshake admission hook for Node TLS servers
-   */
-  readonly onRawConnection?:
-    ((remoteAddress: string) => (() => void) | false) | undefined
-}
 
 /**
  * Builder for servers, every accepted connection gets its own channel
@@ -148,7 +132,8 @@ export class ServerBootstrap {
     if (initializer === null) throw new Error('Handler is not set')
 
     const children = new Set<Channel>()
-    const gate = this.admission()
+    const gate = new AdmissionGate(this.serverSettings)
+    const logger = this.childSettings.logger ?? new ConsoleLogger()
     const events: DispatcherEvents = {
       ...gate.events,
       /**
@@ -168,10 +153,18 @@ export class ServerBootstrap {
         return
       },
       /**
-       * A child that never got going has nothing to clean up
+       * Notes a connection that never got going
+       * @param err why it failed
        */
-      failed: (): void => {
-        return
+      failed: (err: Error): void => {
+        logger.debug({ err }, 'Connection failed')
+      },
+      /**
+       * Warns about options no channel can be built with
+       * @param err what was thrown
+       */
+      unbuilt: (err: Error): void => {
+        logger.warn({ err }, 'Channel was not built')
       },
     }
     const dispatcher = this.dispatcher(initializer, events)
@@ -185,147 +178,6 @@ export class ServerBootstrap {
       )
     } catch (cause) {
       throw new Error('Bind failed', { cause })
-    }
-  }
-
-  /**
-   * Admission hooks for connection limits and custom filters, or none
-   */
-  private admission(): AdmissionHooks {
-    const maxTotal =
-      this.serverSettings.maxConnections ?? Number.POSITIVE_INFINITY
-    const maxPerAddress =
-      this.serverSettings.maxConnectionsPerAddress ?? Number.POSITIVE_INFINITY
-    const unlimited = Number.POSITIVE_INFINITY
-    const filter = this.serverSettings.admit
-    const hasTls = this.serverSettings.tls !== undefined
-    if (
-      maxTotal === unlimited &&
-      maxPerAddress === unlimited &&
-      filter === undefined
-    ) {
-      return { events: {} }
-    }
-
-    if (
-      maxTotal === unlimited &&
-      maxPerAddress === unlimited &&
-      filter !== undefined
-    ) {
-      if (!hasTls) {
-        return {
-          events: {
-            /**
-             * Turns away peers rejected by the admission hook
-             * @param address the peer's IP
-             */
-            admit: (address: string): boolean => filter(address),
-          },
-        }
-      }
-
-      const preAdmitted = new Map<string, number>()
-      return {
-        events: {
-          /**
-           * Reuses pre-handshake verdicts or runs the admission hook
-           * @param address the peer's IP
-           */
-          admit: (address: string): boolean => {
-            const pending = preAdmitted.get(address) ?? 0
-            if (pending > 0) {
-              if (pending === 1) preAdmitted.delete(address)
-              else preAdmitted.set(address, pending - 1)
-              return true
-            }
-
-            return filter(address)
-          },
-        },
-        onRawConnection: (address: string): (() => void) | false => {
-          if (!filter(address)) return false
-
-          preAdmitted.set(address, (preAdmitted.get(address) ?? 0) + 1)
-          let released = false
-          return (): void => {
-            if (released) return
-
-            released = true
-            const remaining = (preAdmitted.get(address) ?? 1) - 1
-            if (remaining <= 0) preAdmitted.delete(address)
-            else preAdmitted.set(address, remaining)
-          }
-        },
-      }
-    }
-
-    const admission = new Admission(maxTotal, maxPerAddress)
-    if (!hasTls) {
-      return {
-        events: {
-          /**
-           * Turns away rejected peers or connections past the limits
-           * @param address the peer's IP
-           */
-          admit: (address: string): boolean => {
-            if (filter !== undefined && !filter(address)) return false
-
-            return admission.admit(address)
-          },
-          /**
-           * Frees the slot an admitted connection held
-           * @param address the peer's IP
-           */
-          release: (address: string): void => {
-            admission.release(address)
-          },
-        },
-      }
-    }
-
-    const preAdmitted = new Map<string, number>()
-    return {
-      events: {
-        /**
-         * Reuses pre-handshake admission slots or enforces limits on open
-         * @param address the peer's IP
-         */
-        admit: (address: string): boolean => {
-          const pending = preAdmitted.get(address) ?? 0
-          if (pending > 0) {
-            if (pending === 1) preAdmitted.delete(address)
-            else preAdmitted.set(address, pending - 1)
-            return true
-          }
-
-          if (filter !== undefined && !filter(address)) return false
-
-          return admission.admit(address)
-        },
-        /**
-         * Frees the slot an admitted connection held
-         * @param address the peer's IP
-         */
-        release: (address: string): void => {
-          admission.release(address)
-        },
-      },
-      onRawConnection: (address: string): (() => void) | false => {
-        if (filter !== undefined && !filter(address)) return false
-        if (!admission.admit(address)) return false
-
-        preAdmitted.set(address, (preAdmitted.get(address) ?? 0) + 1)
-        let released = false
-        return (): void => {
-          if (released) return
-
-          released = true
-          const remaining = (preAdmitted.get(address) ?? 1) - 1
-          if (remaining <= 0) preAdmitted.delete(address)
-          else preAdmitted.set(address, remaining)
-          admission.release(address)
-        }
-      },
     }
   }
 

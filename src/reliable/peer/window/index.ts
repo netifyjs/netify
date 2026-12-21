@@ -37,6 +37,16 @@ export class CongestionWindow {
   private readonly enabled: boolean
 
   /**
+   * Whether pacing already holds sends to the path
+   */
+  private readonly paced: boolean
+
+  /**
+   * Window past which growth slows down
+   */
+  private threshold: number
+
+  /**
    * Most bytes per second sent, 0 for no limit
    */
   private readonly maxSendRate: number
@@ -66,6 +76,8 @@ export class CongestionWindow {
     this.mtu = options.mtu
     this.maxWindow = options.window
     this.enabled = options.congestion
+    this.paced = options.pacing
+    this.threshold = Number.POSITIVE_INFINITY
     this.maxSendRate = options.maxSendRate
     this.rateLimited = options.maxSendRate !== 0
     this.rtt = rtt
@@ -103,6 +115,7 @@ export class CongestionWindow {
 
     this.lastCutAt = now
     this.limit = Math.max(16, Math.floor(this.limit / 2))
+    if (!this.paced) this.threshold = this.limit
   }
 
   /**
@@ -112,6 +125,7 @@ export class CongestionWindow {
   public grow(count: number): void {
     if (!this.enabled) return
 
-    this.limit = Math.min(this.maxWindow, this.limit + count)
+    const step = this.limit < this.threshold ? count : count / this.limit
+    this.limit = Math.min(this.maxWindow, this.limit + step)
   }
 }

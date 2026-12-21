@@ -1,7 +1,6 @@
 import type { Channel } from '../../../channel/index.ts'
 import type { Transport } from '../../../channel/transport/index.ts'
 import type { RuntimeUdpSocket } from '../../../runtime/types/index.ts'
-import type { DatagramOutbound } from '../../outbound/index.ts'
 import type { PacketAddress } from '../../packet/address/index.ts'
 import type { UdpHandle } from '../handle/index.ts'
 
@@ -31,11 +30,6 @@ export class DatagramTransport implements Transport {
   private channel: Channel | null
 
   /**
-   * Outbound side built for this transport, or null
-   */
-  private side: DatagramOutbound | null
-
-  /**
    * Packets thrown away so far
    */
   private lost: number
@@ -49,15 +43,16 @@ export class DatagramTransport implements Transport {
     this.batch = []
     this.frames = []
     this.channel = null
-    this.side = null
     this.lost = 0
   }
 
   /**
    * Whether an error is the port unreachable a closed peer causes
-   * @param error what was thrown
+   * @param error what was thrown, undefined from a bound socket on Bun
    */
   public static isRefused(error: unknown): boolean {
+    if (error === undefined) return true
+
     return (
       error instanceof Error && 'code' in error && error.code === 'ECONNREFUSED'
     )
@@ -100,21 +95,6 @@ export class DatagramTransport implements Transport {
    */
   public get dropped(): number {
     return this.lost
-  }
-
-  /**
-   * Outbound side built for this transport, or null
-   */
-  public get outbound(): DatagramOutbound | null {
-    return this.side
-  }
-
-  /**
-   * Remembers the outbound side the channel built
-   * @param outbound the channel's outbound side
-   */
-  public attach(outbound: DatagramOutbound): void {
-    this.side = outbound
   }
 
   /**
