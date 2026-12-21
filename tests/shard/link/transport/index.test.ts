@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
 import { LinkCipher } from '../../../../src/shard/cipher/index.ts'
-import { LinkInsides } from '../../../fixtures/insides/index.ts'
+import type { PeerTransport } from '../../../../src/shard/link/transport/index.ts'
+import { peerOf } from '../../../fixtures/connection/index.ts'
 import { caught } from '../../../fixtures/rejection/index.ts'
 import { LocalShards } from '../../../fixtures/shards/index.ts'
 
@@ -31,7 +32,7 @@ describe('PeerTransport', (): void => {
 
     const spent = new LinkCipher(new Uint8Array(32))
     Object.assign(spent, { counter: LinkCipher.maxCounter })
-    LinkInsides.peerOf(first, 1).cipher = spent
+    peerOf(first, 1).cipher = spent
     first.send(1, 'chat', 'lost')
     await Bun.sleep(100)
     first.send(1, 'chat', 'back')
@@ -49,7 +50,8 @@ describe('PeerTransport', (): void => {
 
     second.handle('ping', (): string => 'pong')
     const before = first.request<string>(1, 'ping', null)
-    LinkInsides.of(first).disconnect(1)
+    const transport = Reflect.get(first, 'transport') as PeerTransport
+    transport.disconnect(1)
     const after = first.request<string>(1, 'ping', null)
 
     expect<string>((await caught(before)).message).toBe('Shard is down')

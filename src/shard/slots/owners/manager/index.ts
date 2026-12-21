@@ -98,9 +98,7 @@ export class ShardSlots {
     this.transfer = new SlotTransfer(
       this.state,
       concurrency,
-      (slot: number): void => {
-        this.survey.clearReservation(slot)
-      },
+      this.survey,
       (): void => {
         this.checkEmpty()
       },
@@ -119,7 +117,7 @@ export class ShardSlots {
     this.left = (shard: number): void => {
       this.state.dropShard(shard)
       this.rebalance.dropShard(shard)
-      this.survey.noteLeave(this.link.grace)
+      this.survey.noteLeave(shard, this.link.grace)
       this.changed()
     }
     this.fenced = (): void => {
@@ -293,8 +291,10 @@ export class ShardSlots {
     this.link
       .handle(
         this.state.topic('claims'),
-        (data: unknown, from: number): number[] =>
-          this.survey.claims(data, from),
+        (data: unknown, from: number): number[] => {
+          this.meet(from)
+          return this.survey.claims(data, from)
+        },
       )
       .handle(
         this.state.topic('adopt'),
@@ -308,6 +308,7 @@ export class ShardSlots {
         this.state.snapshot(),
       )
       .on(this.state.topic('owner'), (data: unknown, from: number): void => {
+        this.meet(from)
         this.state.hear(data, from)
       })
       .on(this.state.topic('load'), (data: unknown, from: number): void => {
@@ -344,6 +345,14 @@ export class ShardSlots {
     if (snapshot === null || this.state.stopped) return
 
     this.state.applySnapshot(snapshot)
+  }
+
+  /**
+   * Holds back from free slots after hearing from a shard not listed yet
+   * @param from the shard
+   */
+  private meet(from: number): void {
+    if (!this.link.has(from)) this.survey.noteChange()
   }
 
   /**

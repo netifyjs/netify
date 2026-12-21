@@ -275,7 +275,10 @@ export class SlotState {
 
       if (this.held[slot] === 2) continue
       if (this.held[slot] === 1 && owner !== this.link.id) {
-        this.clash(slot, owner, stamp)
+        if (this.clash(slot, owner, stamp)) {
+          this.announce([slot, this.link.id, this.table.stamps[slot] ?? 0])
+        }
+
         continue
       }
 
@@ -375,19 +378,16 @@ export class SlotState {
   }
 
   /**
-   * Settles a slot another shard says it holds too, newer or lower id winning
+   * Whether this shard keeps a slot another one holds too, dropping it if not
    * @param slot the slot
    * @param owner the other shard
    * @param stamp its hand changes
    */
-  private clash(slot: number, owner: number, stamp: number): void {
+  public clash(slot: number, owner: number, stamp: number): boolean {
     const mine = this.table.stamps[slot] ?? 0
     const keeps = mine > stamp || (mine === stamp && this.link.id < owner)
     this.logger.warn({ slot, owner, keeps }, 'Slot was held twice')
-    if (keeps) {
-      this.announce([slot, this.link.id, mine])
-      return
-    }
+    if (keeps) return true
 
     this.held[slot] = 0
     this.count -= 1
@@ -395,5 +395,6 @@ export class SlotState {
     this.table.owners[slot] = owner
     this.table.stamps[slot] = stamp
     this.mover.drop(slot)
+    return false
   }
 }

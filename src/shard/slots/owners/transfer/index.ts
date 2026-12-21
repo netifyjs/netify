@@ -7,6 +7,7 @@ import { SlotBackoff } from '../backoff/index.ts'
 import type { SlotOffer } from '../offer/index.ts'
 import type { SlotParcel } from '../parcel/index.ts'
 import type { SlotState } from '../state/index.ts'
+import type { SlotSurvey } from '../survey/index.ts'
 
 /**
  * A move taken here and what came of each slot
@@ -89,9 +90,9 @@ export class SlotTransfer {
   private readonly concurrency: number
 
   /**
-   * Clears any free-slot reservation after adoption
+   * Knows which free slots are promised
    */
-  private readonly onKeep: (slot: number) => void
+  private readonly survey: SlotSurvey
 
   /**
    * Checks whether drain can settle after a move finishes
@@ -134,6 +135,11 @@ export class SlotTransfer {
   private batches: number
 
   /**
+   * Newest move forgotten from each sender's process
+   */
+  private readonly forgotten: Map<string, number>
+
+  /**
    * Last move number used
    */
   private sequence: number
@@ -141,18 +147,18 @@ export class SlotTransfer {
   /**
    * @param state shared slot ownership ledger
    * @param concurrency most concurrent outbound batches
-   * @param onKeep clears a slot reservation after adoption
+   * @param survey knows which free slots are promised
    * @param onEmptiedCheck settles drain once no slots remain
    */
   public constructor(
     state: SlotState,
     concurrency: number,
-    onKeep: (slot: number) => void,
+    survey: SlotSurvey,
     onEmptiedCheck: () => void,
   ) {
     this.state = state
     this.concurrency = concurrency
-    this.onKeep = onKeep
+    this.survey = survey
     this.onEmptiedCheck = onEmptiedCheck
     this.taken = new Map<string, Receipt>()
     this.declined = new Map<string, number>()
@@ -160,6 +166,7 @@ export class SlotTransfer {
     this.deferred = new Set<number>()
     this.backoff = new SlotBackoff()
     this.unwanted = new Set<number>()
+    this.forgotten = new Map<string, number>()
     this.batches = 0
     this.sequence = 0
   }
@@ -247,12 +254,15 @@ export class SlotTransfer {
    * @param key names the move
    */
   public answer(key: string): SlotAnswer {
-    const receipt = this.taken.get(key)
-    if (receipt === undefined && key !== SlotTransfer.greeting) {
-      this.remember<number>(this.declined, key, performance.now())
-    }
+    const process = this.state.link.process
+    if (key === SlotTransfer.greeting) return { taken: null, process }
 
-    return { taken: receipt?.taken ?? null, process: this.state.link.process }
+    const receipt = this.taken.get(key)
+    if (receipt !== undefined) return { taken: receipt.taken, process }
+    if (this.isForgotten(key)) return { taken: null, process: '' }
+
+    this.remember<number>(this.declined, key, performance.now())
+    return { taken: null, process }
   }
 
   /**
@@ -261,7 +271,7 @@ export class SlotTransfer {
    */
   public prune(now: number): void {
     for (const [key, receipt] of this.taken) {
-      if (now - receipt.at > SlotTransfer.keepAnswers) this.taken.delete(key)
+      if (now - receipt.at > SlotTransfer.keepAnswers) this.forget(key)
     }
 
     for (const [key, at] of this.declined) {
@@ -522,10 +532,48 @@ export class SlotTransfer {
   private remember<T>(map: Map<string, T>, key: string, value: T): void {
     if (!map.has(key) && map.size >= SlotTransfer.maxTracked) {
       const oldest = map.keys().next().value
+      if (oldest !== undefined) this.forget(oldest)
       if (oldest !== undefined) map.delete(oldest)
     }
 
     map.set(key, value)
+  }
+
+  /**
+   * Drops the receipt of an old move and notes that it's gone
+   * @param key names the move
+   */
+  private forget(key: string): void {
+    if (!this.taken.delete(key)) return
+
+    const [sender, sequence] = SlotTransfer.partsOf(key)
+    const known = this.forgotten.get(sender) ?? 0
+    this.forgotten.delete(sender)
+    this.forgotten.set(sender, Math.max(known, sequence))
+    if (this.forgotten.size <= SlotTransfer.maxTracked) return
+
+    const oldest = this.forgotten.keys().next().value
+    if (oldest !== undefined) this.forgotten.delete(oldest)
+  }
+
+  /**
+   * Whether the receipt of a move may be gone by now
+   * @param key names the move
+   */
+  private isForgotten(key: string): boolean {
+    const [sender, sequence] = SlotTransfer.partsOf(key)
+
+    return sequence <= (this.forgotten.get(sender) ?? 0)
+  }
+
+  /**
+   * The sender's process and move number in a key
+   * @param key names the move
+   */
+  private static partsOf(key: string): readonly [string, number] {
+    const at = key.lastIndexOf(':')
+
+    return [key.slice(0, at), Number(key.slice(at + 1))]
   }
 
   /**
@@ -538,12 +586,13 @@ export class SlotTransfer {
 
     const { slot, stamp, bytes } = parcel as Partial<SlotParcel>
     if (!SlotTable.isSlot(slot) || !(bytes instanceof Uint8Array)) return false
+    if (typeof stamp !== 'number' || !Number.isInteger(stamp)) return false
+    if (this.state.held[slot] === 2 || this.spokenFor(slot, from)) return false
     if (
-      typeof stamp !== 'number' ||
-      !Number.isInteger(stamp) ||
-      this.state.held[slot] !== 0
+      this.state.held[slot] === 1 &&
+      this.state.clash(slot, from, stamp - 1)
     ) {
-      return false
+      return true
     }
 
     try {
@@ -559,7 +608,22 @@ export class SlotTransfer {
 
     this.unwanted.delete(slot)
     this.state.receive(slot, stamp)
-    this.onKeep(slot)
+    this.survey.clearReservation(slot)
     return true
+  }
+
+  /**
+   * Whether a slot is promised elsewhere, or would only have to leave again
+   * @param slot the slot
+   * @param from the shard handing it over
+   */
+  private spokenFor(slot: number, from: number): boolean {
+    const promised = this.survey.promisedTo(slot, performance.now())
+    if (promised !== null && promised !== from) return true
+
+    const self = this.state.link.id
+    return (
+      this.state.draining.has(self) && this.state.table.targets[slot] !== self
+    )
   }
 }
