@@ -24,11 +24,17 @@ import {
   type HandlerContext,
   type InboundHandler,
 } from '../../src/channel/index.ts'
-import type { RuntimeSocket } from '../../src/runtime/index.ts'
+import {
+  NodeRuntime,
+  Runtime,
+  type RuntimeListener,
+  type RuntimeListenOptions,
+  type RuntimeSocket,
+} from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { Collector } from '../fixtures/collector/index.ts'
 import { EchoHandler } from '../fixtures/handlers/index.ts'
-import { MemoryLogger } from '../fixtures/logger/index.ts'
+import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
 
 /**
@@ -825,5 +831,44 @@ describe('Bootstrap', (): void => {
     })
     await closed.promise
     expect<number>(liveActivations).toBe(0)
+  })
+
+  test('logs faults a listener has after the bind', async (): Promise<void> => {
+    const reports: ((error: Error) => void)[] = []
+
+    /**
+     * Keeps hold of what listeners report to
+     * @class
+     */
+    class FaultyRuntime extends NodeRuntime {
+      /**
+       * Notes the callback and listens as usual
+       * @param options where to listen
+       */
+      public override listen<T>(
+        options: RuntimeListenOptions<T>,
+      ): Promise<RuntimeListener> {
+        if (options.onError !== undefined) reports.push(options.onError)
+        return super.listen<T>(options)
+      }
+    }
+
+    const logger = new MemoryLogger()
+    const fault = new Error('Too many open files')
+    Runtime.use(new FaultyRuntime())
+    try {
+      const server = await new ServerBootstrap()
+        .childOptions({ logger })
+        .childHandler((): void => undefined)
+        .bind({ port: 0 })
+      for (const report of reports) report(fault)
+      await server.close()
+    } finally {
+      Runtime.reset()
+    }
+
+    expect<LogEntry[]>(logger.entries).toEqual([
+      { level: 'warn', fields: { err: fault }, message: 'Listener failed' },
+    ])
   })
 })

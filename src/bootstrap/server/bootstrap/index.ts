@@ -1,5 +1,6 @@
 import type { Channel } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
+import { ConsoleLogger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeListenOptions,
@@ -394,6 +395,17 @@ export class ServerBootstrap {
   }
 
   /**
+   * Logs listener faults where the channels log theirs
+   */
+  private faults(): (error: Error) => void {
+    const logger = this.childSettings.logger ?? new ConsoleLogger()
+
+    return (error: Error): void => {
+      logger.warn({ err: error }, 'Listener failed')
+    }
+  }
+
+  /**
    * Opens a Unix domain socket listener
    * @param address socket file path
    * @param socket callbacks shared by accepted sockets
@@ -407,6 +419,7 @@ export class ServerBootstrap {
     onRawConnection:
       ((remoteAddress: string) => (() => void) | false) | undefined,
   ): Promise<ServerChannel> {
+    const onError = this.faults()
     const initialTls = this.serverSettings.tls
     if (initialTls === undefined) {
       const listener = await Runtime.current.listen<SocketData>({
@@ -418,6 +431,10 @@ export class ServerBootstrap {
          * Callbacks shared by every accepted socket
          */
         socket,
+        /**
+         * Logs faults the listener has later on
+         */
+        onError,
       })
       return new ServerChannel({ unix: address.unix }, children, (): void => {
         listener.stop(false)
@@ -434,6 +451,10 @@ export class ServerBootstrap {
          * Callbacks shared by every accepted socket
          */
         socket,
+        /**
+         * Logs faults the listener has later on
+         */
+        onError,
         /**
          * Active TLS certificates
          */
@@ -473,6 +494,7 @@ export class ServerBootstrap {
     onRawConnection:
       ((remoteAddress: string) => (() => void) | false) | undefined,
   ): Promise<ServerChannel> {
+    const onError = this.faults()
     const initialTls = this.serverSettings.tls
     const reusePort = this.serverSettings.reusePort ?? false
     const settings: RuntimeListenOptions<SocketData> = {
@@ -492,6 +514,10 @@ export class ServerBootstrap {
        * Callbacks shared by every accepted socket
        */
       socket,
+      /**
+       * Logs faults the listener has later on
+       */
+      onError,
       ...(initialTls === undefined
         ? {}
         : { tls: this.tlsWithTimeout(initialTls) }),
@@ -528,6 +554,10 @@ export class ServerBootstrap {
          * Callbacks shared by every accepted socket
          */
         socket,
+        /**
+         * Logs faults the listener has later on
+         */
+        onError,
         /**
          * Replacement TLS certificates
          */
