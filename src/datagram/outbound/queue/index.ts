@@ -424,11 +424,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     this.packets[slot] = payload
     this.recipients[slot] = recipient
     this.lent[slot] = lent
-    this.owned[slot] =
-      copied ||
-      (!borrowed &&
-        payload.byteOffset === 0 &&
-        payload.byteLength === payload.buffer.byteLength)
+    this.owned[slot] = copied
     this.count += 1
     if (lent) this.lending += 1
     this.actual += bytes.length
