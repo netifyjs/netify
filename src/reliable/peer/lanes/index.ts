@@ -36,6 +36,11 @@ export class LaneSet {
   private readonly maxMessageSize: number
 
   /**
+   * Reliable messages allowed in flight per lane
+   */
+  private readonly window: number
+
+  /**
    * Default queued bytes cap per lane
    */
   private readonly maxQueuedBytes: number
@@ -49,6 +54,7 @@ export class LaneSet {
     this.maxFragments = Math.ceil(options.maxMessageSize / this.payloadSize)
     this.maxMessageSize = options.maxMessageSize
     this.maxQueuedBytes = options.maxQueuedBytes
+    this.window = options.window
 
     const limits: LaneLimits = {
       window: options.window,
@@ -85,6 +91,27 @@ export class LaneSet {
     } else {
       target.enqueue(lane, this.split(bytes))
     }
+  }
+
+  /**
+   * Most reliable messages every lane together can have unacked
+   */
+  public get maxInFlight(): number {
+    let total = 0
+    for (const lane of this.all) if (lane.reliable) total += this.window
+
+    return total
+  }
+
+  /**
+   * Whether nothing is waiting to go out or be acked
+   */
+  public isIdle(): boolean {
+    for (const lane of this.all) {
+      if (lane.waiting > 0 || lane.flights > 0) return false
+    }
+
+    return true
   }
 
   /**

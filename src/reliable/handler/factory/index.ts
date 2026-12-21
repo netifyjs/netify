@@ -123,6 +123,10 @@ export class PeerFactory {
          * Inbound data packet rate cap
          */
         maxPacketsPerSecond: settings.maxPacketsPerSecond,
+        /**
+         * Forgery cap
+         */
+        maxAuthFailures: settings.maxAuthFailures,
       },
       this.wake,
     )

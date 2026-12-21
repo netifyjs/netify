@@ -7,6 +7,7 @@ import {
 import type { DatagramChannel } from '../../../datagram/channel/index.ts'
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
 import { ReliableHandler } from '../../handler/index.ts'
+import { ServerHost } from '../../host/index.ts'
 import type { ReliableClient } from '../client/index.ts'
 import type { ReliableServer } from '../server/index.ts'
 import type { ReliableSettings } from '../settings/index.ts'
@@ -83,15 +84,17 @@ export class ReliableBootstrap {
 
   /**
    * Connects and finishes the handshake
-   * @param server where the server is
+   * @param server the server's host name or IP and its port
    */
   public async connect(server: PacketAddress): Promise<ReliableClient> {
+    const hostname = await ReliableBootstrap.resolve(server.hostname)
     const handler = new ReliableHandler({
       ...this.settings,
       role: 'client',
-      server,
+      server: { hostname, port: server.port },
     })
     const channel = await this.datagram(handler).bind({
+      hostname: DatagramBootstrap.localFor(hostname),
       port: 0,
       pooled: true,
     })
@@ -101,6 +104,18 @@ export class ReliableBootstrap {
       return { channel, handler, peer }
     } catch (cause) {
       await channel.close()
+      throw new Error('Connection failed', { cause })
+    }
+  }
+
+  /**
+   * IP the server's host points at
+   * @param hostname a name or an IP
+   */
+  private static async resolve(hostname: string): Promise<string> {
+    try {
+      return await new ServerHost(hostname).resolve()
+    } catch (cause) {
       throw new Error('Connection failed', { cause })
     }
   }

@@ -266,19 +266,51 @@ export class PeerScheduler {
     now: number,
     force: boolean,
   ): boolean {
-    const outcome = this.transport.sendPeer(
-      context,
-      peer,
-      now,
-      force,
-      this.backed,
-    )
-    if (outcome < 0) {
-      this.drop(context, peer, 'local')
+    if (this.backed) return false
+
+    try {
+      return this.transport.sendPeer(context, peer, now, force)
+    } catch (error) {
+      this.fail(context, peer, error)
       return false
     }
+  }
 
-    return outcome > 0
+  /**
+   * Sends everything a peer has once and says goodbye
+   * @param context pipeline slot to reply from
+   * @param peer the peer hanging up
+   * @param now current time in ms
+   */
+  public hangUp(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    now: number,
+  ): void {
+    this.backed = false
+    this.send(context, peer, now, true)
+    if (PeerScheduler.isConnected(peer)) {
+      this.transport.sendDisconnect(context, peer)
+    }
+  }
+
+  /**
+   * Reports what went wrong with a peer and drops it
+   * @param context pipeline slot to reply from
+   * @param peer the peer to drop
+   * @param error what went wrong
+   */
+  public fail(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    error: unknown,
+  ): void {
+    context.fireExceptionCaught(error)
+    if (!PeerScheduler.isConnected(peer)) return
+
+    this.transport.sendDisconnect(context, peer)
+    context.flush()
+    this.drop(context, peer, 'local')
   }
 
   /**
@@ -389,6 +421,7 @@ export class PeerScheduler {
 
     let wrote = false
     for (const peer of this.acking) {
+      if (this.backed) this.rouse(peer)
       if (peer.state === 'connected' && peer.owesAck) {
         if (this.send(context, peer, now, true)) wrote = true
       }
@@ -450,21 +483,22 @@ export class PeerScheduler {
       if (now - peer.lastReceivedAt > settings.timeout) {
         gone.push(peer)
         reasons.push('timeout')
-      } else if (peer.failed || peer.closing) {
-        this.send(context, peer, now, true)
-        if (PeerScheduler.isConnected(peer)) {
-          this.transport.sendDisconnect(context, peer)
-          wrote = true
-          gone.push(peer)
-          reasons.push(peer.failed ? 'resends' : 'local')
-        }
-      } else {
-        if (peer.isDue(now) && this.send(context, peer, now, true)) {
-          wrote = true
-        }
-
-        if (PeerScheduler.isConnected(peer)) this.rest(peer, now)
+        continue
       }
+
+      const reason = this.backed ? null : peer.ending(now)
+      if (reason !== null) {
+        this.hangUp(context, peer, now)
+        wrote = true
+        if (!PeerScheduler.isConnected(peer)) continue
+
+        gone.push(peer)
+        reasons.push(reason)
+        continue
+      }
+
+      if (peer.isDue(now) && this.send(context, peer, now, true)) wrote = true
+      if (PeerScheduler.isConnected(peer)) this.rest(peer, now)
     }
 
     if (wrote) context.flush()

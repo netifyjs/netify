@@ -1,6 +1,9 @@
+import { isIP } from 'node:net'
+
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
 import { PacketCipher } from '../../cipher/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
+import { ServerHost } from '../../host/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
 import type { EncryptionOptions } from '../encryption/index.ts'
 import type { ResolvedEncryption } from '../keys/index.ts'
@@ -127,6 +130,11 @@ export class HandlerSettings {
   public readonly maxPacketsPerSecond: number
 
   /**
+   * Forged packets before a peer is dropped, 0 for no limit
+   */
+  public readonly maxAuthFailures: number
+
+  /**
    * Outbound challenge packet rate cap, 0 for unlimited
    */
   public readonly maxChallengesPerSecond: number
@@ -139,7 +147,7 @@ export class HandlerSettings {
     const simulate = options.simulate
 
     this.role = options.role
-    this.server = options.server ?? null
+    this.server = HandlerSettings.canonical(options.server)
     this.lanes = options.lanes ?? HandlerSettings.defaultLanes
     this.mtu = options.mtu ?? 1200
     this.timeout = options.timeout ?? 10_000
@@ -167,6 +175,7 @@ export class HandlerSettings {
           }
     this.admit = options.admit ?? null
     this.maxPacketsPerSecond = options.maxPacketsPerSecond ?? 0
+    this.maxAuthFailures = options.maxAuthFailures ?? 0
     this.maxChallengesPerSecond = options.maxChallengesPerSecond ?? 0
   }
 
@@ -189,6 +198,19 @@ export class HandlerSettings {
     return this.encryption === null
       ? this.mtu
       : this.mtu - PacketCipher.overhead
+  }
+
+  /**
+   * Server address with its IP spelt as sockets report it, or null
+   * @param server the caller's address
+   */
+  private static canonical(
+    server: PacketAddress | undefined,
+  ): PacketAddress | null {
+    if (server === undefined) return null
+
+    const hostname = new ServerHost(server.hostname).address ?? server.hostname
+    return { hostname, port: server.port }
   }
 
   /**
@@ -217,6 +239,10 @@ export class HandlerSettings {
       return 'Server is not set'
     }
 
+    if (this.server !== null && isIP(this.server.hostname) === 0) {
+      return 'Server address is not an IP'
+    }
+
     if (this.mtu < 256 || this.mtu > 65_507) return 'MTU is out of range'
     if (this.lanes.length < 1 || this.lanes.length > 127) {
       return 'Lane count is out of range'
@@ -242,6 +268,10 @@ export class HandlerSettings {
       this.maxPacketsPerSecond < 0
     ) {
       return 'Packet rate is invalid'
+    }
+
+    if (!Number.isInteger(this.maxAuthFailures) || this.maxAuthFailures < 0) {
+      return 'Forged packet limit is invalid'
     }
 
     if (

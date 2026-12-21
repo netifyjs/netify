@@ -76,12 +76,7 @@ export type PeerOptions = {
   readonly maxPacketsPerSecond?: number
 
   /**
-   * Pre-decrypt bad packets per second tolerated from this peer, 64 by default
-   */
-  readonly maxBadPacketsPerSecond?: number
-
-  /**
-   * Authentication failures allowed before disconnecting this peer, 256 by default
+   * Forged packets before this peer is dropped, 0 for no limit
    */
   readonly maxAuthFailures?: number
 }

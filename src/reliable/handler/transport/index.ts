@@ -120,36 +120,32 @@ export class PacketTransport {
   }
 
   /**
-   * Packs a peer's packets and writes them, returning 1 if written, 0 if skipped, -1 on pack error
+   * Packs a peer's packets and writes them, returning whether there were any
    * @param context pipeline slot to reply from
    * @param peer the peer
    * @param now current time in ms
    * @param force send a lone ack if one is owed
-   * @param backed whether the socket backlog is above the limit
    */
   public sendPeer(
     context: HandlerContext,
     peer: ReliablePeer,
     now: number,
     force: boolean,
-    backed: boolean,
-  ): number {
-    if (backed) return 0
-
+  ): boolean {
     const outbox = this.outbox
     try {
       peer.pack(now, outbox, force)
-    } catch {
+    } catch (cause) {
       outbox.length = 0
-      return -1
+      throw new Error('Packet was not built', { cause })
     }
 
-    if (outbox.length === 0) return 0
+    if (outbox.length === 0) return false
 
     for (const bytes of outbox) this.emit(context, bytes, peer.address, true)
 
     outbox.length = 0
-    return 1
+    return true
   }
 
   /**
@@ -228,7 +224,10 @@ export class PacketTransport {
     let sealed: Uint8Array
     try {
       sealed = peer.cipher.seal(bytes)
-    } catch {
+    } catch (cause) {
+      context.fireExceptionCaught(
+        new Error('Disconnect was not sent', { cause }),
+      )
       return
     }
 

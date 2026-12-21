@@ -176,6 +176,7 @@ export class PacketWire {
       this.pacing.rest()
     }
 
+    this.catchUp(now, out)
     if (this.tracker.urgent.length > 0) this.resendUrgent(now, out)
     if (now >= this.rtt.nextResendAt) this.resend(now, out)
     for (const lane of this.sendOrder) this.fresh(lane, now, out)
@@ -188,6 +189,21 @@ export class PacketWire {
     }
 
     if (this.tracker.strays.length > 0) this.vouch(now, out)
+  }
+
+  /**
+   * Acks packets that came in too fast for one ack to cover
+   * @param now current time in ms
+   * @param out gets each ack packet
+   */
+  private catchUp(now: number, out: Uint8Array[]): void {
+    const tracker = this.tracker
+    let sequence = tracker.overdue()
+    while (sequence !== -1) {
+      this.cursor = dataHeaderSize
+      this.seal(now, out, sequence, tracker.around(sequence))
+      sequence = tracker.overdue()
+    }
   }
 
   /**
@@ -466,6 +482,7 @@ export class PacketWire {
       this.pacing.round,
       this.carried,
     )
+    if (ack === this.tracker.remoteSequence) this.tracker.settle()
     this.cursor = 0
     this.lastSentAt = now
     this.stats.packetsSent += 1

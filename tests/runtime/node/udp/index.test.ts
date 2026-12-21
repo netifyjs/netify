@@ -77,7 +77,7 @@ describe('NodeUdpSocketAdapter', (): void => {
         const callback = values.at(-1)
         if (typeof callback === 'function') {
           done.push((error: Error | null): void => {
-            callback(error)
+            Reflect.apply(callback, undefined, [error])
           })
         }
       },

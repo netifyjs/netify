@@ -1,5 +1,6 @@
 import type { Lane, Outgoing } from '../../lane/index.ts'
 import { isNewer, messageHeaderSize } from '../../packet/index.ts'
+import { ReplayWindow } from '../../replay/index.ts'
 import type { PeerPacing } from '../pacing/index.ts'
 import { PeerRtt } from '../rtt/index.ts'
 import type { CongestionWindow } from '../window/index.ts'
@@ -10,19 +11,29 @@ import type { CongestionWindow } from '../window/index.ts'
  */
 export class PacketTracker {
   /**
-   * Most packets remembered for acks, a power of two
+   * Fewest packets either ring can remember, a power of two
    */
-  private static readonly ringSize: number = 1024
+  private static readonly minRing: number = 1024
+
+  /**
+   * Most packets either ring can remember, a power of two
+   */
+  private static readonly maxRing: number = 16_384
+
+  /**
+   * Packets one ack covers, its own included
+   */
+  private static readonly ackReach: number = 33
+
+  /**
+   * Packets at the end of an ack that aren't judged lost yet
+   */
+  private static readonly ackSlack: number = 3
 
   /**
    * Sent packets a peer remembers to begin with, a power of two
    */
   private static readonly sentStart: number = 64
-
-  /**
-   * Masks a sequence down to a ring slot
-   */
-  private static readonly ringMask: number = PacketTracker.ringSize - 1
 
   /**
    * Late packets remembered for an ack of their own
@@ -100,9 +111,19 @@ export class PacketTracker {
   private lostBytes: Uint16Array
 
   /**
-   * Sequence held in each received slot, or -1
+   * Biggest the sent rings can grow, a power of two
    */
-  private readonly receivedSequences: Int32Array
+  private readonly maxSent: number
+
+  /**
+   * Packets had lately, numbered without the wrap
+   */
+  private readonly received: ReplayWindow
+
+  /**
+   * Newest packet number acked so far
+   */
+  private ackedTo: number
 
   /**
    * Whether an ack has been processed from the remote peer
@@ -126,8 +147,12 @@ export class PacketTracker {
 
   /**
    * Fresh packet sequence and acknowledgement state
+   * @param maxInFlight most reliable messages unacked at once
    */
-  public constructor() {
+  public constructor(maxInFlight: number) {
+    const ring = PacketTracker.ringFor(maxInFlight)
+
+    this.maxSent = ring
     this.nextSequence = 0
     this.sentMask = PacketTracker.sentStart - 1
     this.sentSequences = new Int32Array(PacketTracker.sentStart).fill(-1)
@@ -137,7 +162,8 @@ export class PacketTracker {
     ).fill(null)
     this.sentRounds = new Uint32Array(PacketTracker.sentStart)
     this.lostBytes = new Uint16Array(PacketTracker.sentStart)
-    this.receivedSequences = new Int32Array(PacketTracker.ringSize).fill(-1)
+    this.received = new ReplayWindow(ring)
+    this.ackedTo = -1
     this.remoteSequence = 0
     this.receivedBits = 0
     this.strays = []
@@ -156,17 +182,7 @@ export class PacketTracker {
    * @param sequence its sequence
    */
   public stale(sequence: number): boolean {
-    if (
-      this.receivedSequences[sequence & PacketTracker.ringMask] === sequence
-    ) {
-      return true
-    }
-
-    return (
-      this.hasRemote &&
-      !isNewer(sequence, this.remoteSequence) &&
-      ((this.remoteSequence - sequence) & 0xffff) >= PacketTracker.ringSize
-    )
+    return this.hasRemote && this.received.refuses(this.numberOf(sequence))
   }
 
   /**
@@ -174,9 +190,11 @@ export class PacketTracker {
    * @param sequence packet number
    */
   public track(sequence: number): void {
-    this.receivedSequences[sequence & PacketTracker.ringMask] = sequence
+    const number = this.numberOf(sequence)
+    this.received.add(number)
     if (!this.hasRemote) {
       this.hasRemote = true
+      this.ackedTo = number - 1
       this.remoteSequence = sequence
       this.receivedBits = 0
       return
@@ -197,7 +215,10 @@ export class PacketTracker {
     const distance = (this.remoteSequence - sequence) & 0xffff
     if (distance <= 32) {
       this.receivedBits = (this.receivedBits | (1 << (distance - 1))) >>> 0
-    } else if (this.strays.length < PacketTracker.maxStrays) {
+    } else if (
+      number <= this.ackedTo &&
+      this.strays.length < PacketTracker.maxStrays
+    ) {
       this.strays.push(sequence)
     }
   }
@@ -215,15 +236,46 @@ export class PacketTracker {
    * @param sequence the packet's sequence
    */
   public around(sequence: number): number {
+    const number = this.numberOf(sequence)
     let bits = 0
     for (let distance = 1; distance <= 32; distance++) {
-      const older = (sequence - distance) & 0xffff
-      if (this.receivedSequences[older & PacketTracker.ringMask] === older) {
-        bits |= 1 << (distance - 1)
-      }
+      if (this.received.contains(number - distance)) bits |= 1 << (distance - 1)
     }
 
     return bits >>> 0
+  }
+
+  /**
+   * Next packet to ack that an ack for the newest can't reach, or -1
+   */
+  public overdue(): number {
+    const received = this.received
+    const newest = received.newest
+    this.ackedTo = Math.max(this.ackedTo, newest - received.size)
+
+    while (newest - this.ackedTo > PacketTracker.ackReach) {
+      const from = this.ackedTo
+      const to = from + PacketTracker.ackReach - PacketTracker.ackSlack
+      this.ackedTo = to
+
+      for (let number = to; number > from; number--) {
+        if (!received.contains(number)) continue
+
+        this.ackedTo = number
+        return number & 0xffff
+      }
+    }
+
+    return -1
+  }
+
+  /**
+   * Notes that an ack for the newest packet went out
+   */
+  public settle(): void {
+    this.ackedTo = this.received.newest
+    this.ackPending = false
+    this.unacked = 0
   }
 
   /**
@@ -254,8 +306,6 @@ export class PacketTracker {
     }
 
     this.nextSequence = (sequence + 1) & 0xffff
-    this.ackPending = false
-    this.unacked = 0
     return nextCarried
   }
 
@@ -344,16 +394,37 @@ export class PacketTracker {
   }
 
   /**
+   * Ring size with room for everything in flight
+   * @param maxInFlight most reliable messages unacked at once
+   */
+  private static ringFor(maxInFlight: number): number {
+    const size = Math.min(
+      PacketTracker.maxRing,
+      Math.max(PacketTracker.minRing, maxInFlight),
+    )
+
+    return 2 ** Math.ceil(Math.log2(size))
+  }
+
+  /**
+   * Packet number behind a sequence that may have wrapped
+   * @param sequence its sequence
+   */
+  private numberOf(sequence: number): number {
+    if (!this.hasRemote) return sequence + 0x10000
+
+    const newest = this.received.newest
+    return newest + (((sequence - newest) << 16) >> 16)
+  }
+
+  /**
    * Slot a new packet is remembered in
    * @param sequence the packet's sequence
    * @param now current time in ms
    */
   private slotFor(sequence: number, now: number): number {
     const slot = sequence & this.sentMask
-    if (
-      this.sentMask >= PacketTracker.ringMask ||
-      this.sentSequences[slot] === -1
-    ) {
+    if (this.sentMask + 1 >= this.maxSent || this.sentSequences[slot] === -1) {
       return slot
     }
 

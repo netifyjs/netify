@@ -278,6 +278,119 @@ describe('ReliableHandler', (): void => {
     expect<string[]>(otherInbox.texts).toEqual(['last words'])
   })
 
+  test('sends the whole queue once on close and all of it on finish', async (): Promise<void> => {
+    const counts: number[] = []
+    const reasons: (string | null)[] = []
+    const hangUps = [
+      (peer: ReliablePeer): void => {
+        peer.close()
+      },
+      (peer: ReliablePeer, channel: DatagramChannel): void => {
+        void channel.close()
+      },
+      (peer: ReliablePeer): void => {
+        peer.finish()
+      },
+    ]
+    for (const [index, hangUp] of hangUps.entries()) {
+      const { serverInbox, client, clientInbox } = await pair(
+        index === 2 ? { simulate: lossy } : {},
+      )
+      const channel = channels.at(-1)
+      if (channel === undefined) throw new Error('Client is missing')
+
+      const peer = await client.connected
+      const count = index === 2 ? 500 : 60
+      for (let sent = 0; sent < count; sent++) {
+        peer.send(0, new Uint8Array(1000))
+      }
+
+      hangUp(peer, channel)
+      expect<() => void>((): void => {
+        peer.send(0, 'late')
+      }).toThrow('Peer is closed')
+      await until((): boolean => clientInbox.events.length === 2)
+      await Bun.sleep(50)
+      const left = clientInbox.events[1]
+      counts.push(serverInbox.messages.length)
+      reasons.push(left instanceof PeerDisconnected ? left.reason : null)
+    }
+
+    expect<number[]>(counts).toEqual([60, 60, 500])
+    expect<(string | null)[]>(reasons).toEqual(['local', 'local', 'local'])
+  })
+
+  test('gives up on finishing once the time is up', async (): Promise<void> => {
+    const { server, client, clientInbox } = await pair()
+    const peer = await client.connected
+    server.pauseReads()
+    peer.send(0, 'nobody hears this')
+    peer.finish(50)
+    await until((): boolean => clientInbox.events.length === 2)
+    const left = clientInbox.events[1]
+
+    expect<string | null>(
+      left instanceof PeerDisconnected ? left.reason : null,
+    ).toBe('timeout')
+  })
+
+  test('keeps an encrypted peer through a flood of forged packets', async (): Promise<void> => {
+    for (const maxAuthFailures of [0, 20]) {
+      const [server, handler, inbox] = await open({
+        role: 'server',
+        encryption: true,
+        maxAuthFailures,
+      })
+      const [local, client] = await open({
+        role: 'client',
+        encryption: true,
+        server: { hostname, port: server.localAddress.port },
+      })
+      const peer = await client.connected
+      const forged = new Uint8Array(60)
+      forged.set(disconnectPacket(peer.session))
+      forged[0] = PacketKind.data
+      for (let index = 0; index < 500; index++) {
+        server.receiveDatagram(
+          forged.slice(),
+          hostname,
+          local.localAddress.port,
+        )
+      }
+
+      peer.send(0, 'still here')
+      if (maxAuthFailures === 0) {
+        await until((): boolean => inbox.texts.length === 1)
+        expect<number>(handler.snapshot().malformed).toBe(500)
+        continue
+      }
+
+      await until((): boolean => peer.state === 'closed')
+      expect<number>(handler.peers.size).toBe(0)
+      expect<string[]>(inbox.errors).toEqual(['Too many forged packets'])
+    }
+  })
+
+  test('reports a packing fault and tells the other side', async (): Promise<void> => {
+    const [server, handler, inbox] = await open({ role: 'server' })
+    const [, client] = await open({
+      role: 'client',
+      server: { hostname, port: server.localAddress.port },
+    })
+    const peer = await client.connected
+    await until((): boolean => handler.peers.size === 1)
+    const broken = [...handler.peers][0]
+    if (broken === undefined) throw new Error('Peer is missing')
+
+    broken.pack = (): void => {
+      throw new TypeError('Lane is broken')
+    }
+    broken.send(0, 'x')
+    await until((): boolean => peer.state === 'closed')
+
+    expect<string[]>(inbox.errors).toEqual(['Packet was not built'])
+  })
+
   test('holds to the send rate', async (): Promise<void> => {
     const { serverInbox, client } = await pair({ maxSendRate: 50_000 })
     const peer = await client.connected
@@ -576,12 +689,61 @@ describe('ReliableBootstrap', (): void => {
     expect<string | undefined>(inbox.texts[49]).toBe('secret 49')
   })
 
+  test('connects by name and over IPv6', async (): Promise<void> => {
+    const targets = [
+      ['127.0.0.1', 'localhost'],
+      ['::1', '::1'],
+      ['::1', '0:0:0:0:0:0:0:1'],
+      ['127.0.0.1', '::FFFF:127.0.0.1'],
+    ] as const
+
+    for (const [local, remote] of targets) {
+      const server = await new ReliableBootstrap().bind({ hostname: local })
+      channels.push(server.channel)
+      const client = await new ReliableBootstrap()
+        .options({ timeout: 500 })
+        .connect({
+          hostname: remote,
+          port: server.channel.localAddress.port,
+        })
+      channels.push(client.channel)
+
+      expect<string>(client.peer.state).toBe('connected')
+    }
+
+    expect<() => unknown>(
+      (): ReliableHandler =>
+        new ReliableHandler({
+          role: 'client',
+          server: { hostname: 'localhost', port: 1 },
+        }),
+    ).toThrow('Server address is not an IP')
+  })
+
+  test('fails at once when nothing can be sent or found', async (): Promise<void> => {
+    const started = performance.now()
+    const unsendable = await caught(
+      new ReliableBootstrap()
+        .channelOptions({ logger: new MemoryLogger() })
+        .connect({ hostname: '255.255.255.255', port: 9 }),
+    )
+    const unknown = await caught(
+      new ReliableBootstrap().connect({ hostname: 'nobody.invalid', port: 9 }),
+    )
+
+    expect<string[]>([unsendable.message, unknown.message]).toEqual([
+      'Connection failed',
+      'Connection failed',
+    ])
+    expect<number>(performance.now() - started).toBeLessThan(5000)
+  })
+
   test('fails to connect to nobody or the wrong key', async (): Promise<void> => {
     const server = await new ReliableBootstrap()
       .options({ encryption: true })
       .bind({ hostname })
     channels.push(server.channel)
-    const [, nobody] = await open({
+    const [, nobody, inbox] = await open({
       role: 'client',
       server: { hostname, port: 9 },
       timeout: 150,
@@ -600,6 +762,7 @@ describe('ReliableBootstrap', (): void => {
     expect<string>((await caught(nobody.connected)).message).toBe(
       'Connection timed out',
     )
+    expect<string[]>(inbox.errors).toEqual([])
     expect<string>(wrongKey.message).toBe('Connection failed')
     expect<unknown>(wrongKey.cause).toEqual(
       new Error('Server key does not match'),
@@ -769,7 +932,10 @@ describe('ReliableBootstrap', (): void => {
         event instanceof PeerDisconnected && event.peer === exhaustedPeer,
     )
     expect<string | undefined>(disconnected?.reason).toBe('local')
-    expect<string[]>(serverInbox.errors).toEqual([])
+    expect<string[]>(serverInbox.errors).toEqual([
+      'Packet was not built',
+      'Disconnect was not sent',
+    ])
     expect<string[]>(secondInbox.texts).toEqual(['still-alive'])
   })
 })

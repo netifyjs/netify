@@ -104,7 +104,7 @@ export class PeerPacing {
   /**
    * Whether flight pacing is enabled
    */
-  private readonly enabled: boolean
+  private enabled: boolean
 
   /**
    * Peer round trip tracker
@@ -288,6 +288,15 @@ export class PeerPacing {
       this.flightLimit,
       Math.max(PeerPacing.initialFlight * this.mtu, this.flightBase),
     )
+  }
+
+  /**
+   * Stops limiting what's in flight
+   */
+  public lift(): void {
+    this.enabled = false
+    this.cruising = false
+    this.flightLimit = Number.POSITIVE_INFINITY
   }
 
   /**

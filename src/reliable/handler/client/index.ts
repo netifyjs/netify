@@ -245,7 +245,7 @@ export class ClientHandshake {
       const key = bytes.subarray(acceptSize, acceptSize + keySize)
       const pinned = encryption.serverPublicKey
       if (pinned !== null && !Buffer.from(pinned).equals(key)) {
-        this.fail(old, 'Server key does not match')
+        this.fail(old, new Error('Server key does not match'))
         return
       }
 
@@ -256,13 +256,14 @@ export class ClientHandshake {
           keySalt(peer.salt, peer.session),
           true,
         )
-      } catch {
-        this.fail(old, 'Server key does not match')
+      } catch (cause) {
+        this.fail(old, new Error('Server key does not match', { cause }))
         return
       }
     }
 
     old.state = 'closed'
+    this.scheduler.detach(old)
     peer.state = 'connected'
     peer.lastReceivedAt = now
     this.server = peer
@@ -287,19 +288,30 @@ export class ClientHandshake {
 
     if (readUint32(bytes, 5) !== peer.salt) return
 
-    this.fail(peer, refusalMessage(bytes[9] ?? 0))
+    this.fail(peer, new Error(refusalMessage(bytes[9] ?? 0)))
+  }
+
+  /**
+   * Stops connecting over a socket error
+   * @param error what the socket reported
+   */
+  public interrupt(error: unknown): void {
+    const peer = this.server
+    if (peer?.state !== 'connecting') return
+
+    this.fail(peer, new Error('Connect was not sent', { cause: error }))
   }
 
   /**
    * Gives up on connecting, with the reason
    * @param peer the client's peer for the server
-   * @param message why it can't connect
+   * @param error why it can't connect
    */
-  private fail(peer: ReliablePeer, message: string): void {
+  private fail(peer: ReliablePeer, error: Error): void {
     peer.state = 'closed'
     this.registry.remove(peer)
     this.scheduler.detach(peer)
-    this.connecting.reject(new Error(message))
+    this.connecting.reject(error)
   }
 
   /**

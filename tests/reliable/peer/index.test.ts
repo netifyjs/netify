@@ -5,6 +5,7 @@ import {
   PacketCipher,
   Receipt,
   ReliablePeer,
+  SendQueueFullError,
   type PeerOptions,
   type ReliableMessage,
 } from '../../../src/reliable/index.ts'
@@ -309,7 +310,7 @@ describe('ReliablePeer', (): void => {
       sender.send(0, Uint8Array.of(1))
     }
 
-    expect<() => void>(over).toThrow('Send queue is full')
+    expect<() => void>(over).toThrow(SendQueueFullError)
     expect<number>(
       transfer(sender, peerOf(), (): boolean => false).length,
     ).toBe(1000)
@@ -482,66 +483,80 @@ describe('ReliablePeer', (): void => {
     ).toBe(Receipt.taken)
   })
 
-  test('enforces pre-decrypt bad-packet budgets and integrity failure caps', (): void => {
+  test('shrugs off forged packets and drops the peer only past a cap', (): void => {
     const keys = PacketCipher.generateKeyPair()
     const salt = new Uint8Array(8)
-    const sender = peerOf({ pacing: false })
-    const receiver = peerOf({
-      /**
-       * Tight pre-decrypt bad-packet budget per second
-       */
-      maxBadPacketsPerSecond: 3,
-      /**
-       * Disconnect after 5 total failed decryptions
-       */
-      maxAuthFailures: 5,
-    })
+    const sender = peerOf()
+    const receiver = peerOf()
+    const strict = peerOf({ maxAuthFailures: 5 })
     sender.cipher = PacketCipher.derive(keys, keys.publicKey, salt, true)
-    const cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
-    receiver.cipher = cipher
+    receiver.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    strict.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    const packets: Uint8Array[] = []
+    sender.send(0, 'hello')
+    sender.pack(1000, packets, false)
+    const packet = packets[0] ?? new Uint8Array(0)
+    const forged = packet.with(packet.length - 1, (packet.at(-1) ?? 0) ^ 0xff)
 
-    let openCalls = 0
-    const realOpen = cipher.open.bind(cipher)
-    cipher.open = (packet: Uint8Array): Uint8Array | null => {
-      openCalls += 1
-      return realOpen(packet)
+    const receipts = new Set<number>()
+    for (let index = 0; index < 1000; index++) {
+      receipts.add(receiver.receive(forged, 1000, []))
     }
 
-    const valid: Uint8Array[] = []
-    for (let index = 0; index < 10; index++) {
-      sender.send(0, `ok-${String(index)}`)
-      sender.pack(1000, valid, false)
-    }
+    for (let index = 0; index < 5; index++) strict.receive(forged, 1000, [])
 
-    for (const packet of valid) {
-      expect<number>(receiver.receive(packet, 1000, [])).toBe(Receipt.taken)
-    }
-
-    expect<boolean>(receiver.authFailed).toBe(false)
-    const callsAfterValid = openCalls
-
-    const forged = (valid[0] ?? new Uint8Array(0)).slice()
-    forged[20] = 99
-    forged[forged.length - 1] = ((forged[forged.length - 1] ?? 0) ^ 0xff) & 0xff
-
-    const firstSecond = Array.from({ length: 6 }, (): number =>
-      receiver.receive(forged, 1000, []),
-    )
-    expect<number[]>(firstSecond).toEqual([
-      Receipt.malformed,
-      Receipt.malformed,
-      Receipt.malformed,
-      Receipt.refused,
-      Receipt.refused,
-      Receipt.refused,
+    expect<number[]>([...receipts]).toEqual([Receipt.malformed])
+    expect<number>(receiver.receive(packet, 1000, [])).toBe(Receipt.taken)
+    expect<boolean[]>([receiver.authFailed, strict.authFailed]).toEqual([
+      false,
+      true,
     ])
-    expect<number>(openCalls - callsAfterValid).toBe(3)
-    expect<boolean>(receiver.authFailed).toBe(false)
+  })
 
-    expect<number>(receiver.receive(forged, 2000, [])).toBe(Receipt.malformed)
-    expect<boolean>(receiver.authFailed).toBe(false)
-    expect<number>(receiver.receive(forged, 2000, [])).toBe(Receipt.malformed)
-    expect<boolean>(receiver.authFailed).toBe(true)
-    expect<number>(receiver.receive(forged, 3000, [])).toBe(Receipt.refused)
+  test('acks everything that came in while it could not send', (): void => {
+    const sender = peerOf({ pacing: false, window: 4096 })
+    const receiver = peerOf({ window: 4096 })
+    const inFlight: number[] = []
+
+    for (const count of [33, 120, 3000]) {
+      const packets: Uint8Array[] = []
+      const acks: Uint8Array[] = []
+      for (let index = 0; index < count; index++) {
+        sender.send(0, new Uint8Array(1100))
+      }
+
+      sender.pack(1000, packets, false)
+      for (const [index, packet] of packets.entries()) {
+        if (index !== 40) receiver.receive(packet, 1001, [])
+      }
+
+      receiver.pack(1002, acks, true)
+      for (const ack of acks) sender.receive(ack, 1003, [])
+      inFlight.push(sender.snapshot().inFlight)
+
+      receiver.receive(packets[40] ?? new Uint8Array(0), 1004, [])
+      receiver.pack(1004, acks, true)
+      for (const ack of acks) sender.receive(ack, 1005, [])
+    }
+
+    expect<number[]>(inFlight).toEqual([0, 1, 1])
+    expect<number>(sender.snapshot().inFlight).toBe(0)
+  })
+
+  test('settles the congestion window near what the link carries', (): void => {
+    const crossing = cross(
+      peerOf({ pacing: false, congestion: true }),
+      peerOf(),
+      {
+        rate: 1000,
+        queue: 40_000,
+        delay: 25,
+        loss: 0,
+        doublesAt: Infinity,
+      },
+    )
+
+    expect<number>(crossing.delivered).toBe(3000)
+    expect<number>(crossing.resends).toBeLessThan(300)
   })
 })

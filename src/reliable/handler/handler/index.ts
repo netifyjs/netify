@@ -232,6 +232,19 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
+   * Gives up on connecting if the error came before the server answered
+   * @param context pipeline slot to pass it on from
+   * @param error whatever was thrown
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): Outcome {
+    this.clientHandshake.interrupt(error)
+    context.fireExceptionCaught(error)
+  }
+
+  /**
    * Sorts incoming packets by kind
    * @param context pipeline slot to reply from
    * @param message usually a DatagramPacket
@@ -275,7 +288,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
         this.clientHandshake.accept(context, bytes, now)
         return
       case PacketKind.disconnect:
-        this.hangup(context, bytes, message.sender, now)
+        this.hangup(context, bytes, message.sender)
         return
       case PacketKind.refuse:
         this.clientHandshake.refused(bytes)
@@ -313,10 +326,8 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     for (const peer of this.registry.peers) {
       if (peer.state !== 'connected') continue
 
-      this.scheduler.send(context, peer, now, true)
-      if (PeerScheduler.isConnected(peer)) {
-        this.transport.sendDisconnect(context, peer)
-      }
+      peer.close()
+      this.scheduler.hangUp(context, peer, now)
     }
 
     context.flush()
@@ -385,7 +396,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       const receipt = peer.receive(bytes, now, messages)
       if (receipt !== Receipt.taken) this.counters.count(receipt)
       if (peer.authFailed) {
-        this.scheduler.drop(context, peer, 'local')
+        this.expel(context, peer)
         return
       }
 
@@ -403,13 +414,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * @param context pipeline slot to reply from
    * @param bytes the packet
    * @param sender who sent it
-   * @param now current time in ms
    */
   private hangup(
     context: HandlerContext,
     bytes: Uint8Array,
     sender: PacketAddress,
-    now: number,
   ): void {
     const peer = this.clientHandshake.server ?? this.registry.find(sender)
     if (
@@ -421,15 +430,22 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    if (peer.cipher !== null) {
-      const receipt = peer.authenticate(bytes, now)
-      if (receipt !== Receipt.taken) {
-        this.counters.count(receipt)
-        if (peer.authFailed) this.scheduler.drop(context, peer, 'local')
-        return
-      }
+    const receipt = peer.authenticate(bytes)
+    if (receipt !== Receipt.taken) {
+      this.counters.count(receipt)
+      if (peer.authFailed) this.expel(context, peer)
+      return
     }
 
     this.scheduler.drop(context, peer, 'closed')
+  }
+
+  /**
+   * Drops a peer whose session keeps getting forged packets
+   * @param context pipeline slot to reply from
+   * @param peer the peer
+   */
+  private expel(context: HandlerContext, peer: ReliablePeer): void {
+    this.scheduler.fail(context, peer, new Error('Too many forged packets'))
   }
 }

@@ -1,7 +1,7 @@
 import type { ByteBuf } from '../../../buffer/index.ts'
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
 import type { PacketCipher } from '../../cipher/index.ts'
-import type { ReliableMessage } from '../../message/index.ts'
+import type { DisconnectReason, ReliableMessage } from '../../message/index.ts'
 import { ackFlag, dataHeaderSize } from '../../packet/index.ts'
 import { PeerGuard } from '../guard/index.ts'
 import type { ReceiptKind } from '../kind/index.ts'
@@ -24,16 +24,9 @@ import { PacketWire } from '../wire/index.ts'
  */
 export class ReliablePeer {
   /**
-   * Default pre-decrypt bad packets tolerated per second
+   * Longest finish waits for acks in ms
    */
-  public static readonly defaultMaxBadPacketsPerSecond: number =
-    PeerGuard.defaultMaxBadPacketsPerSecond
-
-  /**
-   * Default failed decryptions allowed under one key
-   */
-  public static readonly defaultMaxAuthFailures: number =
-    PeerGuard.defaultMaxAuthFailures
+  public static readonly defaultFinishTimeout: number = 5000
 
   /**
    * Where its packets go
@@ -76,11 +69,6 @@ export class ReliablePeer {
   public restingIn: number
 
   /**
-   * Set by close, the handler hangs up on the next pass
-   */
-  public closing: boolean
-
-  /**
    * Whether this peer is already queued in the handler's dirty set
    */
   public dirty: boolean
@@ -94,6 +82,11 @@ export class ReliablePeer {
    * Seals and opens data packets, or null
    */
   public cipher: PacketCipher | null
+
+  /**
+   * Latest moment to hang up in ms, or null
+   */
+  private deadline: number | null
 
   /**
    * Keepalive interval in ms
@@ -167,7 +160,7 @@ export class ReliablePeer {
     }
     this.createdAt = now
     this.lastReceivedAt = now
-    this.closing = false
+    this.deadline = null
     this.dirty = false
     this.restingIn = -1
     this.data = null
@@ -179,7 +172,7 @@ export class ReliablePeer {
     this.rttEstimator = new PeerRtt()
     this.window = new CongestionWindow(options, this.rttEstimator, now)
     this.pacing = new PeerPacing(options, this.rttEstimator)
-    this.tracker = new PacketTracker()
+    this.tracker = new PacketTracker(lanes.maxInFlight)
     this.scanner = new PacketScanner(
       this,
       lanes.all,
@@ -230,18 +223,10 @@ export class ReliablePeer {
   }
 
   /**
-   * Whether authentication failures crossed the peer limit
+   * Whether forged packets went past the cap
    */
   public get authFailed(): boolean {
     return this.guard.authFailed
-  }
-
-  /**
-   * Updates authentication failure state
-   * @param value failure flag
-   */
-  public set authFailed(value: boolean) {
-    this.guard.authFailed = value
   }
 
   /**
@@ -307,13 +292,49 @@ export class ReliablePeer {
   }
 
   /**
-   * Hangs up on the next pass
+   * Whether it's hanging up
+   */
+  public get closing(): boolean {
+    return this.deadline !== null
+  }
+
+  /**
+   * Sends what's queued once and hangs up on the next pass
    */
   public close(): void {
     if (this.state === 'closed') return
 
-    this.closing = true
+    this.deadline = Number.NEGATIVE_INFINITY
+    this.pacing.lift()
     this.wake(this)
+  }
+
+  /**
+   * Hangs up once every reliable message is acked
+   * @param timeout longest it may take in ms, 5 seconds by default
+   */
+  public finish(timeout: number = ReliablePeer.defaultFinishTimeout): void {
+    if (!Number.isFinite(timeout) || timeout < 0) {
+      throw new RangeError('Timeout is invalid')
+    }
+
+    if (this.state === 'closed' || this.closing) return
+
+    this.deadline = performance.now() + timeout
+    this.wake(this)
+  }
+
+  /**
+   * Why it should hang up now, or null
+   * @param now current time in ms
+   */
+  public ending(now: number): DisconnectReason | null {
+    if (this.wire.failed) return 'resends'
+    if (this.deadline === null) return null
+    if (this.deadline === Number.NEGATIVE_INFINITY) return 'local'
+    if (this.lanes.isIdle()) return 'local'
+
+    return now >= this.deadline ? 'timeout' : null
   }
 
   /**
@@ -332,7 +353,7 @@ export class ReliablePeer {
     if (cipher === null) {
       body = bytes
     } else {
-      const opened = this.guard.open(cipher, bytes, now)
+      const opened = this.guard.open(cipher, bytes)
       if (opened === null) return this.guard.failureReceipt
 
       body = opened
@@ -378,12 +399,16 @@ export class ReliablePeer {
   }
 
   /**
-   * Authenticates a sealed control packet against the peer's bad-packet budget
-   * @param bytes the sealed control packet
-   * @param now current time in ms
+   * Checks a control packet really came from the other side
+   * @param bytes the control packet
    */
-  public authenticate(bytes: Uint8Array, now: number): ReceiptKind {
-    return this.guard.authenticate(this.cipher, bytes, now)
+  public authenticate(bytes: Uint8Array): ReceiptKind {
+    const cipher = this.cipher
+    if (cipher === null) return Receipt.taken
+
+    return this.guard.open(cipher, bytes) === null
+      ? this.guard.failureReceipt
+      : Receipt.taken
   }
 
   /**
@@ -395,7 +420,7 @@ export class ReliablePeer {
       queued: this.lanes.queued(),
       inFlight: this.lanes.inFlight(),
       rtt: this.rttEstimator.smoothed,
-      window: this.window.limit,
+      window: Math.floor(this.window.limit),
       flightLimit: this.pacing.flightLimit,
     }
 

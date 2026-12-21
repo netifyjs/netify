@@ -9,6 +9,8 @@ export type { KeyPair } from './cipher/index.ts'
 export { CookieJar } from './cookie/index.ts'
 export { SendQueueFullError } from './full/index.ts'
 export { ReliableHandler } from './handler/index.ts'
+export { ServerHost } from './host/index.ts'
+export { ReplayWindow } from './replay/index.ts'
 export {
   acceptPacket,
   challengePacket,
