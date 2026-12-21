@@ -3,7 +3,7 @@ import type { RuntimeTimeout } from '../../../../../runtime/types/index.ts'
 import type { HeadExpiry } from '../expiry/index.ts'
 
 /**
- * Gives a message head a fixed time to arrive in full
+ * Clock on a message head, and on the pace of its body
  * @class
  */
 export class HeadDeadline {
@@ -18,7 +18,12 @@ export class HeadDeadline {
   private readonly timeout: number
 
   /**
-   * Told about a head that ran out of time
+   * Fewest bytes a body may bring in one window
+   */
+  private readonly quota: number
+
+  /**
+   * Told about a message that ran out of time
    */
   private readonly expiry: HeadExpiry
 
@@ -28,9 +33,14 @@ export class HeadDeadline {
   private readonly check: () => void
 
   /**
-   * performance.now() at the head's first bytes, or -1
+   * performance.now() at the start of the window, or -1
    */
   private since: number
+
+  /**
+   * Channel bytes read before the body window, or -1 for a head
+   */
+  private mark: number
 
   /**
    * Pending timer, or null
@@ -38,22 +48,25 @@ export class HeadDeadline {
   private timer: RuntimeTimeout | null
 
   /**
-   * Slot the head came through, or null
+   * Slot the message came through, or null
    */
   private context: HandlerContext | null
 
   /**
    * @param timeout ms a head gets from its first bytes
-   * @param expiry told about a head that ran out of time
+   * @param expiry told about a message that ran out of time
+   * @param minBodyRate bytes per second a body has to keep up
    */
-  public constructor(timeout: number, expiry: HeadExpiry) {
+  public constructor(timeout: number, expiry: HeadExpiry, minBodyRate = 0) {
     this.timeout = timeout
+    this.quota = Math.max(1, Math.ceil((minBodyRate * timeout) / 1000))
     this.expiry = expiry
     this.check = (): void => {
       this.timer = null
       this.expire()
     }
     this.since = -1
+    this.mark = -1
     this.timer = null
     this.context = null
   }
@@ -66,12 +79,24 @@ export class HeadDeadline {
     if (this.since !== -1) return
 
     this.since = performance.now()
+    this.mark = -1
     this.context = context
     if (this.timer === null) this.schedule(this.timeout)
   }
 
   /**
-   * Stops the clock on a head that arrived in full
+   * Starts the clock on a body unless it's already running
+   * @param context slot the body is coming through
+   */
+  public startBody(context: HandlerContext): void {
+    if (this.since !== -1) return
+
+    this.start(context)
+    this.mark = context.channel.bytesRead
+  }
+
+  /**
+   * Stops the clock on whatever arrived in full
    */
   public stop(): void {
     this.since = -1
@@ -100,7 +125,7 @@ export class HeadDeadline {
   }
 
   /**
-   * Gives up on a late head
+   * Gives up on a late head or a body that fell behind
    */
   private expire(): void {
     const context = this.context
@@ -112,7 +137,14 @@ export class HeadDeadline {
       return
     }
 
-    if (context.channel.isReadPaused) {
+    const channel = context.channel
+    const kept = this.mark !== -1 && channel.bytesRead - this.mark >= this.quota
+    if (channel.isReadPaused || kept) {
+      if (this.mark !== -1) {
+        this.since = performance.now()
+        this.mark = channel.bytesRead
+      }
+
       this.schedule(this.timeout)
       return
     }

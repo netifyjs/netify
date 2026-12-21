@@ -18,9 +18,14 @@ export type HttpDecoderOptions = {
   readonly maxChunkSize?: number
 
   /**
-   * Ms a head gets to arrive in full, off by default
+   * Ms a head gets to arrive in full and a body may stall, off by default
    */
   readonly headerTimeout?: number
+
+  /**
+   * Bytes per second a body keeps up over each headerTimeout, 240 by default
+   */
+  readonly minBodyRate?: number
 
   /**
    * Maximum header lines per message, 100 by default
