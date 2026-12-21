@@ -1,4 +1,5 @@
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
+import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 
 /**
@@ -15,11 +16,6 @@ export class RemoteDirectory {
    * Milliseconds before another try at a shard that didn't answer
    */
   private static readonly retryDelay: number = 1000
-
-  /**
-   * What a link says for a shard with no gateway
-   */
-  private static readonly absent: string = 'Topic has no handler'
 
   /**
    * Carries publishes and topic syncs to other shards
@@ -248,9 +244,7 @@ export class RemoteDirectory {
     this.link
       .request<boolean>(shard, this.syncTopic, this.localTopics())
       .catch((error: unknown): void => {
-        const absent =
-          error instanceof Error && error.message === RemoteDirectory.absent
-        if (!absent) this.owe(shard)
+        if (!(error instanceof NoHandlerError)) this.owe(shard)
       })
   }
 

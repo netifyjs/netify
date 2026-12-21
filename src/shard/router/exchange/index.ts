@@ -1,3 +1,4 @@
+import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import type { ShardMap } from '../../map/index.ts'
 import type { ShardSlots } from '../../slots/owners/index.ts'
@@ -185,7 +186,7 @@ export class RouteExchange {
         }
 
         const handler = this.handlers.get(topic)
-        if (handler === undefined) throw new Error('Topic has no handler')
+        if (handler === undefined) throw new NoHandlerError()
 
         const pending = Promise.resolve<R>(
           handler(data, this.link.id, keyText) as R | Promise<R>,

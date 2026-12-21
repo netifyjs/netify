@@ -1,4 +1,4 @@
-import { ShardStoppedError } from '../../../link/error/index.ts'
+import { ShardStoppedError } from '../../../link/error/stopped/index.ts'
 import { SlotTable } from '../../table/index.ts'
 import type { SlotState } from '../state/index.ts'
 

@@ -2,7 +2,11 @@ export type { ShardKind, ShardMessage } from './envelope/index.ts'
 export { Gateway } from './gateway/index.ts'
 export type { GatewayOptions, GatewayStats } from './gateway/index.ts'
 export { ShardLink } from './link/index.ts'
-export { ShardStoppedError } from './link/error/index.ts'
+export {
+  NoHandlerError,
+  ShardDownError,
+  ShardStoppedError,
+} from './link/error/index.ts'
 export type {
   ShardLinkOptions,
   ShardLinkStats,

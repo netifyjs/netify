@@ -456,7 +456,7 @@ export class PeerTransport {
    * @param peer the failed connection
    * @param reason what waiting requests are told
    */
-  private lose(shard: number, peer: LinkPeer, reason = 'Shard is down'): void {
+  private lose(shard: number, peer: LinkPeer, reason = LinkRpc.down): void {
     const current = this.connections.get(shard) === peer
     if (current) this.connections.delete(shard)
     if (peer.channel !== null) this.tally.drops += 1
@@ -502,6 +502,6 @@ export class PeerTransport {
 
     return code === 'ECONNREFUSED' || code === 'ENOENT'
       ? LinkRpc.stopped
-      : 'Shard is down'
+      : LinkRpc.down
   }
 }

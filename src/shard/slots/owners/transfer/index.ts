@@ -1,5 +1,5 @@
 import { Runtime } from '../../../../runtime/index.ts'
-import { ShardStoppedError } from '../../../link/error/index.ts'
+import { ShardStoppedError } from '../../../link/error/stopped/index.ts'
 import { ShardLink } from '../../../link/index.ts'
 import { SlotTable } from '../../table/index.ts'
 import type { SlotAnswer } from '../answer/index.ts'

@@ -2,7 +2,9 @@ import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
-import { ShardStoppedError } from '../error/index.ts'
+import { NoHandlerError } from '../error/absent/index.ts'
+import { ShardDownError } from '../error/down/index.ts'
+import { ShardStoppedError } from '../error/stopped/index.ts'
 import type { ShardListener } from '../listener/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
 import type { LinkTally } from '../tally/index.ts'
@@ -36,6 +38,11 @@ export class LinkRpc {
    * Marks a failed dial with nothing listening at the shard's address
    */
   public static readonly stopped: string = 'Shard is not running'
+
+  /**
+   * Reason given for a shard that can't be reached
+   */
+  public static readonly down: string = 'Shard is down'
 
   /**
    * This shard
@@ -205,7 +212,7 @@ export class LinkRpc {
         void this.answer(message)
         return
       case 'reply':
-        this.settle(message.id, message.data, message.error)
+        this.settle(message.id, message.data, LinkRpc.refusal(message.error))
     }
   }
 
@@ -234,7 +241,7 @@ export class LinkRpc {
    * @param reason failure message
    */
   public failRequest(id: number, reason: string): void {
-    this.settle(id, null, reason)
+    this.settle(id, null, LinkRpc.failure(reason))
   }
 
   /**
@@ -244,7 +251,8 @@ export class LinkRpc {
    */
   public failShard(shard: number, reason: string): void {
     for (const [id, waiting] of this.waiting) {
-      if (waiting.shard === shard) this.settle(id, null, reason)
+      if (waiting.shard !== shard) continue
+      this.settle(id, null, LinkRpc.failure(reason))
     }
   }
 
@@ -253,7 +261,7 @@ export class LinkRpc {
    */
   public close(): void {
     for (const id of [...this.waiting.keys()]) {
-      this.settle(id, null, 'Link is closed')
+      this.settle(id, null, new Error('Link is closed'))
     }
 
     if (this.sweeper !== null) clearTimeout(this.sweeper)
@@ -336,7 +344,7 @@ export class LinkRpc {
         return
       }
 
-      this.settle(id, null, 'Request timed out')
+      this.settle(id, null, new Error('Request timed out'))
     }
   }
 
@@ -347,7 +355,7 @@ export class LinkRpc {
   private async answer(request: ShardMessage): Promise<void> {
     const responder = this.responders.get(request.topic)
     if (responder === undefined) {
-      this.reply(request, null, 'Topic has no handler')
+      this.reply(request, null, NoHandlerError.text)
       return
     }
 
@@ -393,7 +401,7 @@ export class LinkRpc {
    * @param data the reply
    * @param error why it failed, or null
    */
-  private settle(id: number, data: unknown, error: string | null): void {
+  private settle(id: number, data: unknown, error: Error | null): void {
     const waiting = this.waiting.get(id)
     if (waiting === undefined) return
 
@@ -404,8 +412,27 @@ export class LinkRpc {
     }
 
     this.tally.failures += 1
-    waiting.resolvers.reject(
-      error === LinkRpc.stopped ? new ShardStoppedError() : new Error(error),
-    )
+    waiting.resolvers.reject(error)
+  }
+
+  /**
+   * The error for a request that never got through
+   * @param reason failure message
+   */
+  private static failure(reason: string): Error {
+    if (reason === LinkRpc.stopped) return new ShardStoppedError()
+    if (reason === LinkRpc.down) return new ShardDownError()
+
+    return new Error(reason)
+  }
+
+  /**
+   * The error another shard replied with, or null
+   * @param text what the reply said
+   */
+  private static refusal(text: string | null): Error | null {
+    if (text === null) return null
+
+    return text === NoHandlerError.text ? new NoHandlerError() : new Error(text)
   }
 }

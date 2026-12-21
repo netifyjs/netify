@@ -4,6 +4,7 @@ import type { ShardMessage } from '../../envelope/index.ts'
 import type { Discovery, ShardMember, ShardPeer } from '../../member/index.ts'
 import type { ShardFence } from '../fence/index.ts'
 import type { ShardMembership } from '../membership/index.ts'
+import { LinkRpc } from '../rpc/index.ts'
 import { PeerTransport } from '../transport/index.ts'
 
 /**
@@ -332,7 +333,7 @@ export class LinkDiscovery {
       const gone = this.strangers.get(shard)
       this.strangers.delete(shard)
       for (const late of gone?.messages ?? []) {
-        this.onShed(late, 'Shard is down')
+        this.onShed(late, LinkRpc.down)
       }
     }, this.timeout)
     timer.unref()

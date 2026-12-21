@@ -1,5 +1,6 @@
 import { Runtime } from '../../../runtime/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
+import { ShardDownError } from '../error/down/index.ts'
 import type { LinkTally } from '../tally/index.ts'
 
 /**
@@ -322,7 +323,7 @@ export class LinkHandoff {
         )
         return current !== instance
       } catch (error) {
-        const down = error instanceof Error && error.message === 'Shard is down'
+        const down = error instanceof ShardDownError
         if (!down || performance.now() >= deadline) throw error
       }
 

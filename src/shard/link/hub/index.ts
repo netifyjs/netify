@@ -889,7 +889,7 @@ export class ShardLink {
     if (peer === null) {
       if (this.cluster.hold(message)) return true
 
-      this.shed(message, 'Shard is down')
+      this.shed(message, LinkRpc.down)
       return false
     }
 
