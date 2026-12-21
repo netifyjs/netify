@@ -1,11 +1,9 @@
 import type { Channel } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
-import type {
-  RuntimeSocket,
-  RuntimeTimeout,
-} from '../../../runtime/types/index.ts'
+import type { RuntimeSocket } from '../../../runtime/types/index.ts'
 import { Dispatcher, type SocketData } from '../../dispatcher/index.ts'
+import { ConnectAttempt } from '../attempt/index.ts'
 import type { ConnectCallOptions } from '../call/index.ts'
 import type { ConnectOptions } from '../connect/index.ts'
 import type { ClientOptions } from '../options/index.ts'
@@ -78,113 +76,20 @@ export class Bootstrap {
     const initializer =
       before === null ? handler : Bootstrap.chain(before, handler)
 
-    const opening = Promise.withResolvers<Channel>()
-    void opening.promise.catch((): undefined => undefined)
-
-    let settled = false
-    let aborted = false
-    let socket: RuntimeSocket<SocketData> | null = null
-    let timer: RuntimeTimeout | null = null
-    let onAbort: (() => void) | null = null
-
-    const clear = (): void => {
-      if (timer !== null) {
-        clearTimeout(timer)
-        timer = null
-      }
-
-      if (signal !== undefined && onAbort !== null) {
-        signal.removeEventListener('abort', onAbort)
-        onAbort = null
-      }
-    }
-
-    const cancel = (error: Error): void => {
-      if (settled) return
-
-      settled = true
-      aborted = true
-      clear()
-      if (socket !== null) {
-        if (socket.data !== undefined) void socket.data.close()
-        else socket.terminate()
-      }
-
-      opening.reject(error)
-    }
-
-    if (timeout > 0) {
-      timer = setTimeout((): void => {
-        cancel(new Error('Connect timed out'))
-      }, timeout)
-      timer.unref()
-    }
-
-    if (signal !== undefined) {
-      onAbort = (): void => {
-        cancel(new Error('Connect aborted', { cause: signal.reason }))
-      }
-      signal.addEventListener('abort', onAbort, {
-        /**
-         * Fires at most once
-         */
-        once: true,
-      })
-    }
-
-    const dispatcher = new Dispatcher(initializer, this.settings, {
-      /**
-       * Hands the live channel back to connect
-       * @param channel the new connection
-       */
-      opened: (channel: Channel): void => {
-        if (aborted) {
-          void channel.close()
-          return
-        }
-
-        if (settled) return
-        settled = true
-        clear()
-        opening.resolve(channel)
-      },
-      /**
-       * Turns a socket or setup failure into a rejected connect
-       * @param cause what went wrong
-       */
-      failed: (cause: Error): void => {
-        if (settled) return
-
-        settled = true
-        clear()
-        opening.reject(new Error('Connection failed', { cause }))
-      },
-    })
-
-    let pending: Promise<RuntimeSocket<SocketData>>
-    try {
-      pending = this.open(address, dispatcher)
-    } catch (cause) {
-      settled = true
-      clear()
-      throw new Error('Connection failed', { cause })
-    }
-
-    pending.then(
-      (opened: RuntimeSocket<SocketData>): void => {
-        socket = opened
-        if (aborted) opened.terminate()
-      },
-      (cause: unknown): void => {
-        if (settled) return
-
-        settled = true
-        clear()
-        opening.reject(new Error('Connection failed', { cause }))
-      },
+    const attempt = new ConnectAttempt(timeout, signal)
+    const dispatcher = new Dispatcher(
+      initializer,
+      this.settings,
+      attempt.events,
     )
 
-    return await opening.promise
+    try {
+      attempt.follow(this.open(address, dispatcher))
+    } catch (cause) {
+      attempt.fail(cause)
+    }
+
+    return await attempt.channel
   }
 
   /**
