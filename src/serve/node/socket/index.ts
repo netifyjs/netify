@@ -6,12 +6,12 @@ import type { Outbound } from '../../../channel/outbound/contract/index.ts'
 import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
 import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
 import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
+import type { NodeSocketAdapter } from '../../../runtime/node/socket/adapter/index.ts'
 import type {
   RuntimeWebSocket,
   RuntimeWebSocketHandler,
 } from '../../../runtime/types/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
-import type { NodeChannelTransport } from '../transport/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'
 
 /**
@@ -45,9 +45,9 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   private readonly outbound: Outbound
 
   /**
-   * Transport adapter tracking socket backpressure and closure
+   * Runtime side of the Node socket
    */
-  private readonly transport: NodeChannelTransport
+  private readonly transport: NodeSocketAdapter<undefined>
 
   /**
    * Underlying Node socket
@@ -114,7 +114,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * @param remoteAddress peer IP
    * @param channel Netify channel with frame codecs installed
    * @param outbound outbound writer beneath the channel
-   * @param transport transport adapter beneath the channel
+   * @param transport runtime side of the Node socket
    * @param raw Node socket beneath the channel
    * @param server owning server
    * @param handler WebSocket protocol settings and callbacks
@@ -124,7 +124,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     remoteAddress: string,
     channel: Channel,
     outbound: Outbound,
-    transport: NodeChannelTransport,
+    transport: NodeSocketAdapter<undefined>,
     raw: net.Socket,
     server: NodeWebSocketServer<T>,
     handler: RuntimeWebSocketHandler<T>,

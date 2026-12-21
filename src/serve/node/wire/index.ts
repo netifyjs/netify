@@ -1,5 +1,6 @@
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { WebSocketOpcode } from '../../../codec/websocket/frame/opcode/index.ts'
+import { WebSocketFrameHeader } from '../../../codec/websocket/header/index.ts'
 
 /**
  * Encodes unmasked RFC 6455 server frames directly into owned byte arrays
@@ -23,7 +24,7 @@ export class NodeWebSocketWire {
    * @param payloadBytes payload length in bytes
    */
   public frameSize(payloadBytes: number): number {
-    return this.headerLength(payloadBytes) + payloadBytes
+    return WebSocketFrameHeader.shared.size(payloadBytes) + payloadBytes
   }
 
   /**
@@ -38,10 +39,12 @@ export class NodeWebSocketWire {
     bytes: Uint8Array,
   ): void {
     const payloadBytes = bytes.byteLength
-    const headerLength = this.writeHeaderAt(
+    const headerLength = WebSocketFrameHeader.shared.write(
       target,
       offset,
+      true,
       WebSocketOpcode.BINARY,
+      false,
       payloadBytes,
     )
     if (payloadBytes > 0) target.set(bytes, offset + headerLength)
@@ -60,10 +63,12 @@ export class NodeWebSocketWire {
     text: string,
     payloadBytes: number,
   ): void {
-    const headerLength = this.writeHeaderAt(
+    const headerLength = WebSocketFrameHeader.shared.write(
       target,
       offset,
+      true,
       WebSocketOpcode.TEXT,
+      false,
       payloadBytes,
     )
     if (payloadBytes > 0) {
@@ -107,53 +112,5 @@ export class NodeWebSocketWire {
     }
 
     return this.encodeBinary(message)
-  }
-
-  /**
-   * Wire header byte count for a given payload length
-   * @param payloadBytes payload length in bytes
-   */
-  private headerLength(payloadBytes: number): number {
-    return payloadBytes < 126 ? 2 : payloadBytes <= 0xffff ? 4 : 10
-  }
-
-  /**
-   * Writes an unmasked FIN frame header at an offset and returns the header size
-   * @param frame target buffer
-   * @param offset starting byte index in frame
-   * @param opcode RFC 6455 opcode
-   * @param payloadBytes payload length in bytes
-   */
-  private writeHeaderAt(
-    frame: Uint8Array,
-    offset: number,
-    opcode: number,
-    payloadBytes: number,
-  ): number {
-    frame[offset] = 0x80 | opcode
-    if (payloadBytes < 126) {
-      frame[offset + 1] = payloadBytes
-      return 2
-    }
-
-    if (payloadBytes <= 0xffff) {
-      frame[offset + 1] = 126
-      frame[offset + 2] = payloadBytes >>> 8
-      frame[offset + 3] = payloadBytes & 0xff
-      return 4
-    }
-
-    frame[offset + 1] = 127
-    const high = Math.floor(payloadBytes / 0x100000000)
-    const low = payloadBytes >>> 0
-    frame[offset + 2] = (high >>> 24) & 0xff
-    frame[offset + 3] = (high >>> 16) & 0xff
-    frame[offset + 4] = (high >>> 8) & 0xff
-    frame[offset + 5] = high & 0xff
-    frame[offset + 6] = (low >>> 24) & 0xff
-    frame[offset + 7] = (low >>> 16) & 0xff
-    frame[offset + 8] = (low >>> 8) & 0xff
-    frame[offset + 9] = low & 0xff
-    return 10
   }
 }

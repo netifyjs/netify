@@ -69,6 +69,13 @@ export class NodeSocketAdapter<T> implements RuntimeSocket<T> {
   }
 
   /**
+   * Whether Node still holds back earlier writes
+   */
+  public get isBackpressured(): boolean {
+    return this.backpressured
+  }
+
+  /**
    * Clears the backpressure flag once Node emits drain
    */
   public markDrained(): void {

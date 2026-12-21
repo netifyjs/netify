@@ -3,6 +3,7 @@ import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { MessageToByteEncoder } from '../../../encoder/index.ts'
 import { EncoderError } from '../../../error/index.ts'
 import { WebSocketFrame } from '../../frame/base/index.ts'
+import { WebSocketFrameHeader } from '../../header/index.ts'
 import { WebSocketMasker } from '../mask/index.ts'
 import type { WebSocketEncoderOptions } from '../options/index.ts'
 
@@ -87,25 +88,21 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     const length =
       text !== null ? this.measuredLength : message.content.readableBytes
     this.measuredLength = -1
-    const extended = length < 126 ? 0 : 2
-    const mask = this.maskPayload ? 0x80 : 0
-
-    target[offset] = (message.finalFragment ? 0x80 : 0) | message.opcode
-    if (extended === 0) {
-      target[offset + 1] = mask | length
-    } else {
-      target[offset + 1] = mask | 126
-      target[offset + 2] = length >>> 8
-      target[offset + 3] = length & 0xff
-    }
-
+    const plain = WebSocketFrameHeader.shared.write(
+      target,
+      offset,
+      message.finalFragment,
+      message.opcode,
+      this.maskPayload,
+      length,
+    )
     if (text !== null) {
-      this.stageText(text, target, offset + 2 + extended, length)
+      this.stageText(text, target, offset + plain, length)
     } else {
-      this.stagePayload(message.content, target, offset + 2 + extended, length)
+      this.stagePayload(message.content, target, offset + plain, length)
     }
 
-    return 2 + extended + (this.maskPayload ? 4 : 0) + length
+    return plain + (this.maskPayload ? 4 : 0) + length
   }
 
   /**
@@ -131,19 +128,16 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
         throw new EncoderError('Control frame is invalid')
       }
 
-      const extended = length < 126 ? 0 : length <= 0xffff ? 2 : 8
-      const headerLength = 2 + extended
       const channel = context.channel
-      const offset = channel.reserve(headerLength)
+      const offset = channel.reserve(WebSocketFrameHeader.shared.size(length))
       if (offset >= 0) {
-        WebSocketFrameEncoder.writeHeader(
+        WebSocketFrameHeader.shared.write(
           channel.stagingBuffer,
           offset,
           message.finalFragment,
           message.opcode,
           false,
           length,
-          extended,
         )
         channel.commit()
         if (length > 0) context.write(content)
@@ -244,18 +238,17 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
       throw new EncoderError('Control frame is invalid')
     }
 
-    const extended = length < 126 ? 0 : length <= 0xffff ? 2 : 8
-    const header = 2 + extended + (this.maskPayload ? 4 : 0)
+    const plain = WebSocketFrameHeader.shared.size(length)
+    const header = plain + (this.maskPayload ? 4 : 0)
     const bytes = new Uint8Array(header + length)
 
-    WebSocketFrameEncoder.writeHeader(
+    WebSocketFrameHeader.shared.write(
       bytes,
       0,
       frame.finalFragment,
       frame.opcode,
       this.maskPayload,
       length,
-      extended,
     )
 
     if (!this.maskPayload) {
@@ -264,7 +257,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
       return ByteBuf.wrap(bytes)
     }
 
-    const start = WebSocketMasker.shared.writeKey(bytes, 2 + extended)
+    const start = WebSocketMasker.shared.writeKey(bytes, plain)
 
     if (text !== null) {
       ByteBuf.writeUtf8(text, bytes, header, length)
@@ -281,51 +274,5 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
     }
 
     return ByteBuf.wrap(bytes)
-  }
-
-  /**
-   * Writes the 2, 4 or 10 byte RFC 6455 frame header into target
-   * @param target buffer receiving the header
-   * @param offset first header byte in target
-   * @param finalFragment FIN bit
-   * @param opcode four-bit opcode
-   * @param masked MASK bit
-   * @param length payload byte count
-   * @param extended extended length width
-   */
-  private static writeHeader(
-    target: Uint8Array,
-    offset: number,
-    finalFragment: boolean,
-    opcode: number,
-    masked: boolean,
-    length: number,
-    extended: 0 | 2 | 8,
-  ): void {
-    const mask = masked ? 0x80 : 0
-    target[offset] = (finalFragment ? 0x80 : 0) | opcode
-    if (extended === 0) {
-      target[offset + 1] = mask | length
-      return
-    }
-
-    if (extended === 2) {
-      target[offset + 1] = mask | 126
-      target[offset + 2] = length >>> 8
-      target[offset + 3] = length & 0xff
-      return
-    }
-
-    target[offset + 1] = mask | 127
-    const high = Math.floor(length / 0x100000000)
-    const low = length >>> 0
-    target[offset + 2] = (high >>> 24) & 0xff
-    target[offset + 3] = (high >>> 16) & 0xff
-    target[offset + 4] = (high >>> 8) & 0xff
-    target[offset + 5] = high & 0xff
-    target[offset + 6] = (low >>> 24) & 0xff
-    target[offset + 7] = (low >>> 16) & 0xff
-    target[offset + 8] = (low >>> 8) & 0xff
-    target[offset + 9] = low & 0xff
   }
 }

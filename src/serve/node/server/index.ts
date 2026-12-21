@@ -1,5 +1,4 @@
 import type { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 
@@ -9,12 +8,14 @@ import type { OutboundEvents } from '../../../channel/outbound/events/index.ts'
 import type { OutboundLimits } from '../../../channel/outbound/limits/index.ts'
 import { StreamOutbound } from '../../../channel/outbound/stream/index.ts'
 import type { Transport } from '../../../channel/transport/contract/index.ts'
+import { SocketTransport } from '../../../channel/transport/socket/index.ts'
 import { HttpObjectAggregator } from '../../../codec/http/aggregator/index.ts'
 import { HttpHeaders } from '../../../codec/http/headers/index.ts'
 import type { FullHttpRequest } from '../../../codec/http/message/full/request/index.ts'
-import { HttpMethod } from '../../../codec/http/method/index.ts'
 import { HttpServerCodec } from '../../../codec/http/server/index.ts'
 import { WebSocketKey } from '../../../codec/websocket/key/index.ts'
+import { WebSocketRequest } from '../../../codec/websocket/request/index.ts'
+import { NodeSocketAdapter } from '../../../runtime/node/socket/adapter/index.ts'
 import type {
   RuntimeServeWebSocketOptions,
   RuntimeTimeout,
@@ -29,7 +30,6 @@ import { NodeWebSocketIdleMonitor } from '../idle/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
 import { NodeWebSocketTopics } from '../topics/index.ts'
-import { NodeChannelTransport } from '../transport/index.ts'
 import { NodeHttpUpgradeHandler } from '../upgrade/index.ts'
 
 /**
@@ -307,21 +307,16 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
 
     const incoming = entry.request
     const rawKey = incoming.headers.getOnly('sec-websocket-key')
-    const key =
-      typeof rawKey === 'string'
-        ? new WebSocketKey(HttpHeaders.trim(rawKey))
-        : null
-    if (NodeWebSocketServer.refusal(incoming, key) !== null || key === null) {
-      return false
-    }
+    if (typeof rawKey !== 'string') return false
+
+    const key = new WebSocketKey(HttpHeaders.trim(rawKey))
+    if (NodeWebSocketServer.refusal(incoming, key) !== null) return false
 
     if (options.headers !== undefined) {
       NodeHttpUpgradeHandler.validateHeaders(options.headers)
     }
 
-    entry.accept = createHash('sha1')
-      .update(`${key.value}${WebSocketKey.GUID}`)
-      .digest('base64')
+    entry.accept = key.accept()
     entry.upgraded = true
     entry.options = options
     return true
@@ -452,9 +447,9 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
       preUpgradeTimer = null
     }
 
-    const transport = new NodeChannelTransport(raw)
+    const transport = new NodeSocketAdapter<undefined>(raw)
     const holder: { outbound: Outbound | null } = { outbound: null }
-    const channel = new Channel(transport, {
+    const channel = new Channel(new SocketTransport(transport), {
       /**
        * Captures the stream outbound for synchronous cork flushes
        * @param target socket transport
@@ -533,31 +528,16 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   }
 
   /**
-   * Validates RFC 6455 upgrade requirements and returns a refusal reason, or null
+   * Why an upgrade can't go ahead, or null
    * @param incoming decoded HTTP request
-   * @param key parsed Sec-WebSocket-Key, or null
+   * @param key parsed Sec-WebSocket-Key
    */
   private static refusal(
     incoming: FullHttpRequest,
-    key: WebSocketKey | null,
+    key: WebSocketKey,
   ): string | null {
-    if (incoming.method !== HttpMethod.GET) return 'Method is not allowed'
-    if (!incoming.version.keepAliveDefault) return 'Version is unsupported'
-    if (incoming.content.readableBytes !== 0) {
-      return 'Upgrade body is not allowed'
-    }
-
-    const host = incoming.headers.getOnly('host')
-    if (typeof host !== 'string' || HttpHeaders.trim(host) === '') {
-      return 'Host header is invalid'
-    }
-
     if (!incoming.headers.hasToken('upgrade', 'websocket')) {
       return 'Upgrade header is invalid'
-    }
-
-    if (!incoming.headers.hasToken('connection', 'upgrade')) {
-      return 'Connection header is invalid'
     }
 
     const version = incoming.headers.getOnly('sec-websocket-version')
@@ -565,9 +545,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
       return 'Version header is invalid'
     }
 
-    if (key?.isValid !== true) return 'Key is invalid'
-
-    return null
+    return WebSocketRequest.shared.refusal(incoming, key)
   }
 
   /**

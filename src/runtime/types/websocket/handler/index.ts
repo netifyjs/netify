@@ -44,10 +44,12 @@ export type RuntimeWebSocketHandler<T = unknown> = {
    * Fires for each text or binary message
    * @param socket receiving WebSocket
    * @param message decoded text or binary bytes
+   * @param byteLength UTF-8 size of a text message, if known
    */
   readonly message: (
     socket: RuntimeWebSocket<T>,
     message: string | Uint8Array,
+    byteLength?: number,
   ) => void
 
   /**
