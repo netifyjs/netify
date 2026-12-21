@@ -136,11 +136,6 @@ export class Channel {
   private outbound: Outbound
 
   /**
-   * Direct stream outbound reference, or null
-   */
-  private streamOutbound: StreamOutbound | null
-
-  /**
    * Resolves closed once requested, or null
    */
   private closing: PromiseWithResolvers<undefined> | null
@@ -294,8 +289,6 @@ export class Channel {
       },
     }
     this.outbound = build(transport, this.limits, this.events)
-    this.streamOutbound =
-      this.outbound instanceof StreamOutbound ? this.outbound : null
 
     const head = new HeadHandler(this, (): void => {
       this.shutdown()
@@ -557,26 +550,20 @@ export class Channel {
   public sendShared(bytes: Uint8Array): void {
     if (this.finished) return
 
-    const stream = this.streamOutbound
-    if (stream !== null) {
-      stream.writeShared(bytes)
-      stream.flush()
-      return
-    }
-
-    if (this.outbound.writeShared === undefined) {
+    const outbound = this.outbound
+    if (outbound.writeShared === undefined) {
       this.send(bytes)
       return
     }
 
     try {
-      this.outbound.writeShared(bytes)
+      outbound.writeShared(bytes)
     } catch (error) {
       this.pipeline.fireExceptionCaught(error)
       return
     }
 
-    this.outbound.flush()
+    outbound.flush()
   }
 
   /**
@@ -641,14 +628,9 @@ export class Channel {
     start: number,
     length: number,
   ): void {
-    const stream = this.streamOutbound
-    if (stream !== null) {
-      stream.writeBorrowedRange(source, start, length)
-      return
-    }
-
-    if (this.outbound.writeBorrowedRange !== undefined) {
-      this.outbound.writeBorrowedRange(source, start, length)
+    const outbound = this.outbound
+    if (outbound.writeBorrowedRange !== undefined) {
+      outbound.writeBorrowedRange(source, start, length)
       return
     }
 
@@ -663,7 +645,6 @@ export class Channel {
     const outbound = decorator(this.outbound, this.limits, this.events)
 
     this.outbound = outbound
-    this.streamOutbound = outbound instanceof StreamOutbound ? outbound : null
     return outbound
   }
 
@@ -825,20 +806,17 @@ export class Channel {
     resume: (() => void) | null,
     complete: boolean,
   ): void {
-    const stream = this.streamOutbound
-    const outbound = stream === null ? this.outbound : null
+    const outbound = this.outbound
 
     this.reading = true
     FlushScheduler.shared.enter()
-    if (stream !== null) stream.reading(true)
-    else outbound?.reading(true)
+    outbound.reading(true)
     try {
       if (resume === null) this.pipeline.fireChannelRead(message)
       else resume()
       if (complete && !this.finished) this.pipeline.fireChannelReadComplete()
     } finally {
-      if (stream !== null) stream.reading(false)
-      else outbound?.reading(false)
+      outbound.reading(false)
       FlushScheduler.shared.leave()
       this.reading = false
       if (

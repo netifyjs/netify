@@ -313,4 +313,70 @@ describe('StreamOutbound', (): void => {
     expect<number[]>(transport.written()).toEqual(expected)
     expect<number>(total).toBeLessThan(expected.length * 4)
   })
+
+  test('never changes bytes a socket is still holding', (): void => {
+    const held: Uint8Array[] = []
+
+    /**
+     * Keeps the arrays it's given, like a Node socket
+     * @class
+     */
+    class HoldingTransport extends FakeTransport {
+      /**
+       * Whether writes finish later
+       */
+      public readonly asyncWrite: boolean = true
+
+      /**
+       * Holds on to the bytes
+       * @param bytes what was offered
+       */
+      public writeOwned(bytes: Uint8Array): number {
+        held.push(bytes)
+        return bytes.length
+      }
+
+      /**
+       * Holds on to a copy
+       * @param bytes what was offered
+       */
+      public override write(bytes: Uint8Array): number {
+        return this.writeOwned(bytes.slice())
+      }
+    }
+
+    const buffer = StreamOutbound.of(
+      new HoldingTransport(),
+      {
+        highWaterMark: 1e6,
+        lowWaterMark: 1,
+        maxPendingBytes: 1e6,
+        flushDelay: 0,
+      },
+      { writability: (): void => undefined, failed: (): void => undefined },
+    )
+    const expected: number[] = []
+    for (const size of [8, 3000, 20_000, 40_000]) {
+      const first = new Uint8Array(size).fill(1)
+      const second = new Uint8Array(size).fill(2)
+      expected.push(...first, ...second, 3, 4)
+
+      buffer.reading(true)
+      buffer.writeBorrowedRange?.(first, 0, size)
+      buffer.writeBorrowedRange?.(second, 0, size)
+      buffer.flush()
+      buffer.reading(false)
+      first.fill(9)
+      second.fill(9)
+
+      const offset = buffer.reserve(4)
+      buffer.stagingBuffer.set([3, 4], offset)
+      buffer.commit(2)
+      buffer.flush()
+      buffer.send()
+    }
+
+    expect<number>(buffer.pendingBytes).toBe(0)
+    expect<number[]>([...Buffer.concat(held)]).toEqual(expected)
+  })
 })
