@@ -77,21 +77,29 @@ export class SlotState {
   private readonly prefix: string
 
   /**
+   * Hears about shards that couldn't be sent to
+   */
+  private readonly onMissed: (shard: number) => void
+
+  /**
    * @param link link between the shards
    * @param name slot group name
    * @param mover packs and unpacks what lives in a slot
    * @param logger hears about failed moves
+   * @param onMissed hears about shards that couldn't be sent to
    */
   public constructor(
     link: ShardLink,
     name: string,
     mover: SlotMover,
     logger: Logger,
+    onMissed: (shard: number) => void,
   ) {
     this.link = link
     this.mover = mover
     this.table = new SlotTable()
     this.logger = logger
+    this.onMissed = onMissed
     this.prefix = `netify:slots:${name}`
     this.held = new Uint8Array(SlotTable.size)
     this.count = 0
@@ -253,9 +261,43 @@ export class SlotState {
    * @param triples slot, holder and stamp, repeated
    */
   public announce(triples: readonly number[]): void {
-    if (this.link.members.length > 1) {
-      this.link.broadcast(this.topic('owner'), triples)
+    this.tell('owner', triples)
+  }
+
+  /**
+   * Sends every other shard something, noting who couldn't be sent to
+   * @param name the short topic name
+   * @param data what to say
+   */
+  public tell(name: string, data: unknown): void {
+    for (const shard of this.others()) this.say(shard, name, data)
+  }
+
+  /**
+   * Says everything again to a shard that can't read a table
+   * @param shard the shard
+   */
+  public repeat(shard: number): void {
+    const self = this.link.id
+    const triples: number[] = []
+    for (let slot = 0; slot < SlotTable.size; slot++) {
+      if (this.held[slot] === 0) continue
+      triples.push(slot, self, this.table.stamps[slot] ?? 0)
     }
+
+    this.say(shard, 'owner', triples)
+    if (this.draining.has(self)) this.say(shard, 'drain', self)
+    if (this.coordinator() === self) this.say(shard, 'override', this.pairs())
+  }
+
+  /**
+   * Sends one shard something, noting if it couldn't be sent to
+   * @param shard the shard
+   * @param name the short topic name
+   * @param data what to say
+   */
+  public say(shard: number, name: string, data: unknown): void {
+    if (!this.link.send(shard, this.topic(name), data)) this.onMissed(shard)
   }
 
   /**
@@ -264,8 +306,9 @@ export class SlotState {
    * @param from the shard that sent it
    */
   public hear(data: unknown, from: number): void {
-    if (!Array.isArray(data)) return
+    if (this.stopped || !Array.isArray(data)) return
 
+    const kept: number[] = []
     for (let index = 0; index + 2 < data.length; index += 3) {
       const slot: unknown = data[index]
       const owner: unknown = data[index + 1]
@@ -273,52 +316,49 @@ export class SlotState {
       if (!SlotTable.isSlot(slot) || typeof owner !== 'number') continue
       if (typeof stamp !== 'number' || owner !== from) continue
 
-      if (this.held[slot] === 2) continue
-      if (this.held[slot] === 1 && owner !== this.link.id) {
-        if (this.clash(slot, owner, stamp)) {
-          this.announce([slot, this.link.id, this.table.stamps[slot] ?? 0])
-        }
-
-        continue
-      }
-
-      this.table.learn(slot, owner, stamp)
+      this.placed(slot, from, stamp, kept)
     }
+
+    if (kept.length > 0) this.announce(kept)
   }
 
   /**
    * What this shard knows about where slots live
+   * @param ready whether it has read the others yet
    */
-  public snapshot(): SlotSnapshot {
-    const overrides: number[] = []
-    for (const [slot, to] of this.overrides) overrides.push(slot, to)
-
+  public snapshot(ready: boolean): SlotSnapshot {
     return {
       owners: this.table.owners,
       stamps: this.table.stamps,
-      overrides,
+      overrides: this.pairs(),
       draining: [...this.draining],
+      ready,
     }
   }
 
   /**
-   * Merges a table snapshot fetched from another shard
-   * @param snapshot owners, stamps, overrides and draining shards
+   * Merges what another shard knows
+   * @param snapshot its table, overrides and draining shards
+   * @param from the shard
+   * @param fresh whether this shard has yet to read the others
    */
-  public applySnapshot(snapshot: SlotSnapshot): void {
-    const { owners, stamps, overrides, draining } = snapshot
-    if (owners instanceof Uint16Array && owners.length === SlotTable.size) {
-      for (let slot = 0; slot < SlotTable.size; slot++) {
-        this.table.learn(slot, owners[slot] ?? 0, stamps[slot] ?? 0)
-      }
-    }
+  public merge(snapshot: SlotSnapshot, from: number, fresh: boolean): void {
+    if (this.stopped || !SlotState.isSnapshot(snapshot)) return
 
-    this.steer(overrides)
-    for (const shard of draining) {
-      if (this.link.has(shard)) this.draining.add(shard)
-    }
+    this.mergeOwners(snapshot, from)
+    if (!snapshot.draining.includes(from)) this.draining.delete(from)
+    else if (this.link.has(from)) this.draining.add(from)
 
+    this.mergeOverrides(snapshot, from, fresh)
     this.retarget()
+  }
+
+  /**
+   * Counts a shard in again after it started over
+   * @param shard the shard
+   */
+  public revive(shard: number): void {
+    if (this.draining.delete(shard)) this.retarget()
   }
 
   /**
@@ -368,16 +408,6 @@ export class SlotState {
   }
 
   /**
-   * Marks a slot as held here
-   * @param slot the slot
-   */
-  private keep(slot: number): void {
-    this.held[slot] = 1
-    this.count += 1
-    this.unsettled = true
-  }
-
-  /**
    * Whether this shard keeps a slot another one holds too, dropping it if not
    * @param slot the slot
    * @param owner the other shard
@@ -396,5 +426,113 @@ export class SlotState {
     this.table.stamps[slot] = stamp
     this.mover.drop(slot)
     return false
+  }
+
+  /**
+   * Marks a slot as held here
+   * @param slot the slot
+   */
+  private keep(slot: number): void {
+    this.held[slot] = 1
+    this.count += 1
+    this.unsettled = true
+  }
+
+  /**
+   * Learns that another shard holds a slot
+   * @param slot the slot
+   * @param from the shard
+   * @param stamp its hand changes
+   * @param kept gathers slots this shard keeps
+   */
+  private placed(
+    slot: number,
+    from: number,
+    stamp: number,
+    kept: number[],
+  ): void {
+    if (this.held[slot] === 2) return
+    if (this.held[slot] === 0) {
+      this.table.learn(slot, from, stamp)
+      return
+    }
+
+    if (!this.clash(slot, from, stamp)) return
+    kept.push(slot, this.link.id, this.table.stamps[slot] ?? 0)
+  }
+
+  /**
+   * Learns slot holders from another shard's table
+   * @param snapshot the table
+   * @param from the shard
+   */
+  private mergeOwners(snapshot: SlotSnapshot, from: number): void {
+    const { owners, stamps, ready } = snapshot
+    const kept: number[] = []
+    for (let slot = 0; slot < SlotTable.size; slot++) {
+      const owner = owners[slot] ?? SlotTable.nobody
+      const stamp = stamps[slot] ?? 0
+      if (owner === from && ready !== undefined) {
+        this.placed(slot, from, stamp, kept)
+      } else if (this.held[slot] === 0) {
+        const holder = owner === this.link.id ? SlotTable.nobody : owner
+        this.table.learn(slot, holder, stamp)
+      }
+    }
+
+    if (kept.length > 0) this.announce(kept)
+  }
+
+  /**
+   * Takes the balancer's choices from another shard's snapshot
+   * @param snapshot the snapshot
+   * @param from the shard
+   * @param fresh whether this shard has yet to read the others
+   */
+  private mergeOverrides(
+    snapshot: SlotSnapshot,
+    from: number,
+    fresh: boolean,
+  ): void {
+    const coordinator = this.coordinator()
+    if (from === coordinator && snapshot.ready !== false) {
+      this.overrides.clear()
+      this.steer(snapshot.overrides)
+      return
+    }
+
+    const isEmpty = this.overrides.size === 0
+    if (fresh && isEmpty && coordinator === this.link.id) {
+      this.steer(snapshot.overrides)
+    }
+  }
+
+  /**
+   * The balancer's choices as slot and shard pairs
+   */
+  private pairs(): number[] {
+    const pairs: number[] = []
+    for (const [slot, to] of this.overrides) pairs.push(slot, to)
+
+    return pairs
+  }
+
+  /**
+   * Whether another shard sent a whole table
+   * @param value what it sent
+   */
+  private static isSnapshot(value: unknown): value is SlotSnapshot {
+    if (typeof value !== 'object' || value === null) return false
+
+    const { owners, stamps, overrides, draining } =
+      value as Partial<SlotSnapshot>
+    return (
+      owners instanceof Uint16Array &&
+      owners.length === SlotTable.size &&
+      stamps instanceof Uint32Array &&
+      stamps.length === SlotTable.size &&
+      Array.isArray(overrides) &&
+      Array.isArray(draining)
+    )
   }
 }

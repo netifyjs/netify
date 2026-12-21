@@ -21,4 +21,9 @@ export type SlotSnapshot = {
    * Shards on their way out
    */
   readonly draining: readonly number[]
+
+  /**
+   * Whether this shard has read the others, missing on older versions
+   */
+  readonly ready?: boolean
 }

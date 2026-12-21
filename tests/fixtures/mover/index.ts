@@ -36,6 +36,11 @@ export class KeyMover implements SlotMover {
   public readonly busy: Set<number>
 
   /**
+   * Runs after a slot arrives, or null
+   */
+  public onUnpack: (() => void) | null
+
+  /**
    * Times each slot was packed
    */
   public readonly packs: Map<number, number>
@@ -50,6 +55,7 @@ export class KeyMover implements SlotMover {
     this.refusing = false
     this.stuckBelow = 0
     this.busy = new Set<number>()
+    this.onUnpack = null
     this.packs = new Map<number, number>()
   }
 
@@ -78,6 +84,7 @@ export class KeyMover implements SlotMover {
       slot,
       JSON.parse(new TextDecoder().decode(bytes)) as string[],
     )
+    this.onUnpack?.()
   }
 
   /**

@@ -181,7 +181,7 @@ export class SlotRebalance {
     }
 
     this.state.steer(pairs)
-    this.state.link.broadcast(this.state.topic('override'), pairs)
+    this.state.tell('override', pairs)
     this.loads.clear()
     this.reportedAt.clear()
   }
