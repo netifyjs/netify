@@ -89,6 +89,18 @@ export class WebSocketTransport implements Transport {
   }
 
   /**
+   * Closes with an error status, or cuts a socket that's backed up
+   */
+  public abort(): void {
+    if (this.socket.getBufferedAmount() > 0) {
+      this.socket.terminate()
+      return
+    }
+
+    this.socket.close(1011, '')
+  }
+
+  /**
    * Stops reading for backpressure
    */
   public pause(): boolean {

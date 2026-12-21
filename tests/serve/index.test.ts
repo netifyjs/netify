@@ -683,6 +683,40 @@ describe('WebSocketBootstrap', (): void => {
     expect<number>(took).toBeLessThan(2000)
   })
 
+  test('closes with 1011 once a queue overflows', async (): Promise<void> => {
+    const handler = new RoomHandler()
+    const server = await start(handler, {}, new MemoryLogger(), {
+      maxPendingBytes: 1000,
+      maxBacklogBytes: 1000,
+    })
+    const codes: number[] = []
+    const opened = async (): Promise<WebSocket> => {
+      const { socket } = await connect(server.port)
+      socket.onclose = (event: CloseEvent): void => {
+        codes.push(event.code)
+      }
+
+      return socket
+    }
+
+    await opened()
+    await until((): boolean => server.connections === 1)
+    server.channels[0]?.writeAndFlush(new Uint8Array(2000))
+    await until((): boolean => codes.length === 1)
+
+    const reader = await opened()
+    await until((): boolean => server.connections === 1)
+    server.channels[0]?.pauseReads()
+    reader.send(new Uint8Array(2000))
+    await until((): boolean => codes.length === 2)
+
+    expect<number[]>(codes).toEqual([1011, 1011])
+    expect<string[]>(handler.errors.map(String)).toEqual([
+      'QueueFullError: Write queue is full',
+      'Error: Read backlog is full',
+    ])
+  })
+
   test('tells channels about a graceful shutdown and closes the rest at the deadline', async (): Promise<void> => {
     const leaving = new RoomHandler()
     leaving.leaves = true
