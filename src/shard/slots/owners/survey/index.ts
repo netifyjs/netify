@@ -33,6 +33,11 @@ export class SlotSurvey {
   private static readonly reserveFor: number = 10000
 
   /**
+   * First link protocol whose shards vouch for slots that moved on
+   */
+  private static readonly vouchesSince: number = 6
+
+  /**
    * Shared slot ownership ledger
    */
   private readonly state: SlotState
@@ -63,6 +68,11 @@ export class SlotSurvey {
   private lastSurvey: number
 
   /**
+   * Slots the last look found free
+   */
+  private free: Set<number>
+
+  /**
    * Whether a look for free slots is running
    */
   private surveying: boolean
@@ -78,6 +88,7 @@ export class SlotSurvey {
     this.stableSince = performance.now()
     this.quietUntil = 0
     this.lastSurvey = -Infinity
+    this.free = new Set<number>()
     this.surveying = false
   }
 
@@ -86,6 +97,7 @@ export class SlotSurvey {
    */
   public noteChange(): void {
     this.stableSince = performance.now()
+    this.free.clear()
   }
 
   /**
@@ -145,7 +157,11 @@ export class SlotSurvey {
       const answered = performance.now()
       if (answered - now > SlotSurvey.reserveFor / 2) return
 
+      const seen = this.free
+      this.free = new Set<number>(free)
+      const isUnsure = this.hasOlder()
       for (const slot of free) {
+        if (isUnsure && !seen.has(slot)) continue
         if (this.state.held[slot] !== 0) continue
         if (this.promisedTo(slot, answered) !== null) continue
         if (this.state.table.targets[slot] !== self) continue
@@ -271,6 +287,18 @@ export class SlotSurvey {
     if (!('members' in view) || !Array.isArray(view.members)) return null
 
     return view.members as readonly number[]
+  }
+
+  /**
+   * Whether some shard can't vouch for slots that moved on
+   */
+  private hasOlder(): boolean {
+    const link = this.state.link
+
+    return this.state.others().some((shard: number): boolean => {
+      const version = link.versionOf(shard)
+      return version !== null && version < SlotSurvey.vouchesSince
+    })
   }
 
   /**

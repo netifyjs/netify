@@ -1,6 +1,7 @@
 import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
+import { LinkBatch } from '../batch/index.ts'
 import { NoHandlerError } from '../error/absent/index.ts'
 import { ShardDownError } from '../error/down/index.ts'
 import { ShardStoppedError } from '../error/stopped/index.ts'
@@ -231,8 +232,12 @@ export class LinkRpc {
   /**
    * Reads a batch of messages out of a frame, or null
    * @param body the frame without its kind
+   * @param isFlat whether the messages were laid out flat
    */
-  public batchOf(body: Uint8Array): readonly ShardMessage[] | null {
+  public batchOf(
+    body: Uint8Array,
+    isFlat: boolean,
+  ): readonly ShardMessage[] | null {
     let batch: unknown
     try {
       batch = Runtime.current.deserialize(body)
@@ -241,7 +246,12 @@ export class LinkRpc {
       return null
     }
 
-    if (LinkRpc.isBatch(batch)) return batch
+    const messages = isFlat
+      ? (LinkBatch.gather(batch)?.messages ?? null)
+      : LinkRpc.isBatch(batch)
+        ? batch
+        : null
+    if (messages !== null) return messages
 
     this.logger.warn({}, 'Shard batch is invalid')
     return null

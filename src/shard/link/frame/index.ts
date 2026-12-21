@@ -1,14 +1,18 @@
-/**
- * One frame's contents before the length goes on
- */
-export type LinkFrame = {
-  /**
-   * Messages or relayed records
-   */
-  readonly kind: number
+import type { ShardMessage } from '../../envelope/index.ts'
 
-  /**
-   * What the frame carries
-   */
-  readonly body: Uint8Array
-}
+/**
+ * Something waiting for a connection before it becomes a frame
+ */
+export type LinkFrame =
+  | {
+      /**
+       * Messages that go out together
+       */
+      readonly messages: readonly ShardMessage[]
+    }
+  | {
+      /**
+       * Relayed records with their kind in front
+       */
+      readonly relayed: Uint8Array
+    }

@@ -4,6 +4,7 @@ import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts
 import type { LinkCipher } from '../../cipher/index.ts'
 import { LinkHandshake, type LinkChallenge } from '../../handshake/index.ts'
 import type { LinkAgreement } from '../agreement/index.ts'
+import { LinkFormat } from '../format/index.ts'
 
 /**
  * Dialler side of the shard handshake
@@ -67,7 +68,7 @@ export class ShardDialler extends InboundHandlerAdapter<ByteBuf> {
    * The frame that opens the handshake
    */
   public get hello(): Uint8Array {
-    return LinkHandshake.hello(this.dialled)
+    return LinkHandshake.hello(this.dialled, LinkFormat.own().code)
   }
 
   /**

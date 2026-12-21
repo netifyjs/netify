@@ -53,7 +53,17 @@ export class LinkHandshake {
   /**
    * Newest link protocol this build speaks
    */
-  public static readonly maxVersion: number = 5
+  public static readonly maxVersion: number = 6
+
+  /**
+   * Why a dialler on another runtime is turned away
+   */
+  public static readonly foreign: string = 'Link format does not match'
+
+  /**
+   * Low bits of the newest version in a hello, with the format above them
+   */
+  private static readonly versionMask: number = 0x0f
 
   /**
    * Why a dialler was turned away, by the byte that says so
@@ -62,6 +72,7 @@ export class LinkHandshake {
     'Link was refused',
     'Link version does not match',
     'Secret does not match',
+    LinkHandshake.foreign,
   ]
 
   /**
@@ -88,13 +99,14 @@ export class LinkHandshake {
   /**
    * The dialler's opening frame
    * @param dialled the dialler's nonce
+   * @param format how the dialler serialises values
    */
-  public static hello(dialled: Uint8Array): Uint8Array {
+  public static hello(dialled: Uint8Array, format: number): Uint8Array {
     return Buffer.concat([
       Uint8Array.of(
         LinkHandshake.helloTag,
         LinkHandshake.minVersion,
-        LinkHandshake.maxVersion,
+        (format << 4) | LinkHandshake.maxVersion,
       ),
       dialled,
     ])
@@ -108,10 +120,14 @@ export class LinkHandshake {
     if (frame.length !== 3 + LinkHandshake.nonceSize) return null
     if (frame[0] !== LinkHandshake.helloTag) return null
 
-    const version = LinkHandshake.agree(frame[1] ?? 0, frame[2] ?? 0)
+    const newest = frame[2] ?? 0
+    const version = LinkHandshake.agree(
+      frame[1] ?? 0,
+      newest & LinkHandshake.versionMask,
+    )
     if (version === null) return null
 
-    return { dialled: frame.slice(3), version }
+    return { dialled: frame.slice(3), version, format: newest >>> 4 }
   }
 
   /**

@@ -50,14 +50,19 @@ export type LinkPeer = {
   relayCapacity: number
 
   /**
-   * Finished frames waiting for the connection
+   * Messages and relayed records waiting for the connection, in order
    */
   parked: LinkFrame[]
 
   /**
-   * Bytes across the parked frames
+   * Bytes across the parked records
    */
   parkedBytes: number
+
+  /**
+   * How many messages are parked
+   */
+  parkedMessages: number
 
   /**
    * Seals frames to this shard, or null

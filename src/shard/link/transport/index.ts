@@ -3,7 +3,7 @@ import type { Channel } from '../../../channel/index.ts'
 import type { LengthFieldBasedFrameDecoder } from '../../../codec/length/index.ts'
 import { LengthFieldPrepender } from '../../../codec/prepender/index.ts'
 import type { Logger } from '../../../logger/index.ts'
-import type { LinkHandshake } from '../../handshake/index.ts'
+import { LinkHandshake } from '../../handshake/index.ts'
 import type { ShardPeer } from '../../member/index.ts'
 import type { LinkAgreement } from '../agreement/index.ts'
 import { LinkFramer } from '../framer/index.ts'
@@ -125,6 +125,11 @@ export class PeerTransport {
   private readonly retries: Map<number, Retry>
 
   /**
+   * Shards on another runtime, already logged
+   */
+  private readonly foreign: Set<number>
+
+  /**
    * Told about each lost connection
    */
   private readonly watchers: Set<ShardWatcher>
@@ -175,6 +180,7 @@ export class PeerTransport {
     this.dirty = new Set<LinkPeer>()
     this.flushing = new Set<LinkPeer>()
     this.retries = new Map<number, Retry>()
+    this.foreign = new Set<number>()
     this.watchers = new Set<ShardWatcher>()
     this.flusher = (): void => {
       const peers = this.dirty
@@ -258,7 +264,9 @@ export class PeerTransport {
   public isBacked(peer: LinkPeer, size: number): boolean {
     const channel = peer.channel
     if (channel !== null) return channel.pendingBytes > this.maxBacklog
-    if (peer.queue.length >= PeerTransport.dialLimit) return true
+
+    const waiting = peer.parkedMessages + peer.queue.length
+    if (waiting >= PeerTransport.dialLimit) return true
 
     const held = peer.parkedBytes + (peer.relayed?.readableBytes ?? 0)
     return held + size > this.maxBacklog
@@ -308,6 +316,7 @@ export class PeerTransport {
       relayCapacity: LinkFramer.relayStart,
       parked: [],
       parkedBytes: 0,
+      parkedMessages: 0,
       cipher: null,
       version: 0,
       timer: null,
@@ -425,6 +434,7 @@ export class PeerTransport {
         this.trust(shard, peer, channel, agreement)
       },
       (reason: string): void => {
+        if (reason === LinkHandshake.foreign) this.disown(shard)
         this.lose(shard, peer, reason)
         void channel.close()
       },
@@ -453,11 +463,23 @@ export class PeerTransport {
     peer.dialling = null
     this.gate.widen(channel.pipeline)
     this.retries.delete(shard)
+    this.foreign.delete(shard)
     this.tally.connects += 1
     peer.cipher = agreement.cipher
     peer.version = agreement.version
     peer.channel = channel
     this.transmit(peer)
+  }
+
+  /**
+   * Logs a shard that serialises another way, once
+   * @param shard the shard
+   */
+  private disown(shard: number): void {
+    if (this.foreign.has(shard)) return
+
+    this.foreign.add(shard)
+    this.logger.warn({ shard }, 'Shard runs on another runtime')
   }
 
   /**
@@ -496,6 +518,7 @@ export class PeerTransport {
     peer.queue = []
     peer.parked = []
     peer.parkedBytes = 0
+    peer.parkedMessages = 0
     peer.relayed = null
     peer.spareRelayed = null
     this.dirty.delete(peer)

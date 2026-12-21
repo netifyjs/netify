@@ -755,7 +755,8 @@ export class ShardLink {
       return
     }
 
-    const messages = this.rpc.batchOf(body)
+    const isFlat = kind === LinkFramer.flatKind
+    const messages = this.rpc.batchOf(body, isFlat)
     if (messages === null) return
 
     const from = messages[0]?.from
