@@ -75,6 +75,11 @@ export class RouteCourier {
     if (owner === null) return false
 
     if (owner === this.link.id) {
+      if (this.owners.isAway(key)) {
+        void this.redirect(topic, [key, data], owner)
+        return true
+      }
+
       this.listeners.get(topic)?.(data, this.link.id, String(key))
       return true
     }
@@ -114,6 +119,8 @@ export class RouteCourier {
     if (owner === null) return
 
     if (owner === this.link.id) {
+      if (this.owners.isAway(key)) return
+
       this.link.deliver({
         kind: 'send',
         from,

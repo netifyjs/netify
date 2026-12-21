@@ -104,7 +104,7 @@ export class ShardRouter {
   }
 
   /**
-   * Shard answering for a key right now, or null
+   * Shard holding a key, or null
    * @param key routing key
    */
   public ownerOf(key: string | number): number | null {
@@ -112,7 +112,7 @@ export class ShardRouter {
   }
 
   /**
-   * Whether this shard answers for a key right now
+   * Whether this shard holds a key
    * @param key routing key
    */
   public owns(key: string | number): boolean {

@@ -94,7 +94,7 @@ export class RouteExchange {
         if (this.owners.isAway(key)) {
           await this.owners.settled(key, null)
           const owner = this.owners.ownerOf(key)
-          if (owner !== this.link.id) return RouteWire.movedReply(owner)
+          if (this.owners.isAway(key)) return RouteWire.movedReply(owner)
         }
 
         const value = await typed(data, from, String(key))

@@ -47,16 +47,17 @@ describe('RouteCourier', (): void => {
     await Bun.sleep(50)
     const early = [...heard, ...passed]
     taker.settle(true)
-    await LocalShards.until((): boolean => passed.length === 1)
-    second.send(0, 'netify:route:send:note', [key, 'late'])
     await LocalShards.until((): boolean => passed.length === 2)
+    second.send(0, 'netify:route:send:note', [key, 'late'])
+    await LocalShards.until((): boolean => passed.length === 3)
     second.send(0, 'netify:route:send:note', [key, 'lost', 1])
     await Bun.sleep(50)
 
-    expect<boolean>(sent).toBe(false)
+    expect<boolean>(sent).toBe(true)
     expect<unknown[]>(early).toEqual([])
     expect<string[]>(heard).toEqual([])
     expect<unknown[]>(passed).toEqual([
+      [key, 'local', 0],
       [key, 'moving', 1],
       [key, 'late', 1],
     ])

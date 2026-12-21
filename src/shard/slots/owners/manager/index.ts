@@ -183,7 +183,7 @@ export class ShardSlots {
   }
 
   /**
-   * The shard serving a key, or null
+   * The shard holding a key, or null
    * @param key a zone, room or player
    */
   public ownerOf(key: string | number): number | null {
@@ -191,7 +191,7 @@ export class ShardSlots {
   }
 
   /**
-   * The shard serving a slot, or null
+   * The shard holding a slot, or null
    * @param slot the slot
    */
   public ownerOfSlot(slot: number): number | null {

@@ -49,7 +49,7 @@ describe('RouteExchange', (): void => {
     taker.settle(false)
     const answers = await Promise.all<unknown>(asked)
 
-    expect<number | null>(owner).toBeNull()
+    expect<number | null>(owner).toBe(0)
     expect<boolean>(slots.owns(key)).toBe(true)
     expect<string[]>(early).toEqual([])
     expect<unknown[]>(answers).toEqual([{ ok: true, value: 'sword' }, 'shield'])
@@ -58,12 +58,14 @@ describe('RouteExchange', (): void => {
     await LocalShards.until((): boolean =>
       taker.offered.has(ShardSlots.slotOf(key)),
     )
+    const waited = await ask('helm')
     const late = ask('bow')
     const stuck = caught(router.ask<string>(key, 'buy', 'axe', { timeout: 60 }))
     const timedOut = await stuck
     taker.settle(true)
 
     expect<string>(timedOut.message).toBe('Request timed out')
+    expect<unknown>(waited).toEqual({ ok: false, moved: true, owner: 0 })
     expect<unknown>(await late).toEqual({ ok: false, moved: true, owner: 1 })
     expect<string[]>(served.toSorted()).toEqual(['shield', 'sword'])
   })

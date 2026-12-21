@@ -135,12 +135,11 @@ export class SlotState {
   }
 
   /**
-   * The shard serving a slot, or null
+   * The shard holding a slot, or null
    * @param slot the slot
    */
   public ownerOfSlot(slot: number): number | null {
-    if (this.held[slot] === 1) return this.link.id
-    if (this.held[slot] === 2) return null
+    if (this.holds(slot)) return this.link.id
 
     const owner = this.table.owners[slot] ?? SlotTable.nobody
     if (owner === SlotTable.nobody || owner === this.link.id) return null
