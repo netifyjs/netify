@@ -14,6 +14,8 @@ import { ChannelPool } from '../../src/pool/index.ts'
 import { ProbeServer } from '../../src/probe/index.ts'
 import { ShardLink } from '../../src/shard/link/index.ts'
 import { Shutdown } from '../../src/shutdown/index.ts'
+import { Roster } from '../fixtures/roster/index.ts'
+import { LocalShards } from '../fixtures/shards/index.ts'
 
 /**
  * Empty handler keeping accepted sockets open
@@ -287,6 +289,24 @@ describe('ProbeServer', (): void => {
     expect<number>(afterLinkClose.status).toBe(503)
     const closedLinkBody = (await afterLinkClose.json()) as ProbeBody
     expect<boolean | undefined>(closedLinkBody.checks?.['links']).toBe(false)
+  })
+
+  test('is not ready once a link lost its place', async (): Promise<void> => {
+    const shards = new LocalShards(1)
+    cleanups.push((): Promise<void> => shards.close())
+    const roster = new Roster(shards.peers, [0], 150)
+    const link = await shards.join(0, roster)
+    const probe = await ProbeServer.start({ port: 0, links: [link] })
+    cleanups.push((): Promise<void> => probe.close())
+
+    const url = `http://127.0.0.1:${String(probe.port)}/readyz`
+    const before = await fetch(url)
+    roster.listed = []
+    await LocalShards.until((): boolean => link.isFenced)
+    const after = await fetch(url)
+
+    expect<boolean>(link.isFenced).toBe(true)
+    expect<number[]>([before.status, after.status]).toEqual([200, 503])
   })
 
   test('bounds throwing, rejecting and hung custom checks by checkTimeout', async (): Promise<void> => {
