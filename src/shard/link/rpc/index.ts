@@ -1,10 +1,11 @@
 import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
-import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
 import { NoHandlerError } from '../error/absent/index.ts'
 import { ShardDownError } from '../error/down/index.ts'
 import { ShardStoppedError } from '../error/stopped/index.ts'
+import type { Expiring } from '../expiring/index.ts'
+import { ExpiryLane } from '../lane/index.ts'
 import type { ShardListener } from '../listener/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
 import type { LinkTally } from '../tally/index.ts'
@@ -12,7 +13,7 @@ import type { LinkTally } from '../tally/index.ts'
 /**
  * A request waiting for its reply
  */
-type Waiting = {
+type Waiting = Expiring & {
   /**
    * Settles the request
    */
@@ -22,11 +23,6 @@ type Waiting = {
    * Shard it went to
    */
   readonly shard: number
-
-  /**
-   * Expiry clock time in milliseconds
-   */
-  readonly at: number
 }
 
 /**
@@ -85,14 +81,19 @@ export class LinkRpc {
   private readonly responders: Map<string, ShardResponder>
 
   /**
-   * Requests waiting for replies by id
+   * Requests with the usual timeout, by id
    */
-  private readonly waiting: Map<number, Waiting>
+  private readonly lane: ExpiryLane<number, Waiting>
 
   /**
-   * Fails requests that waited too long, or null
+   * Requests with a timeout of their own, by timeout
    */
-  private sweeper: RuntimeTimeout | null
+  private readonly lanes: Map<number, ExpiryLane<number, Waiting>>
+
+  /**
+   * Where each request with a timeout of its own waits, by id
+   */
+  private readonly detours: Map<number, ExpiryLane<number, Waiting>>
 
   /**
    * Last request id used
@@ -123,8 +124,14 @@ export class LinkRpc {
     this.post = post
     this.listeners = new Map<string, ShardListener>()
     this.responders = new Map<string, ShardResponder>()
-    this.waiting = new Map<number, Waiting>()
-    this.sweeper = null
+    this.lane = new ExpiryLane<number, Waiting>(
+      timeout,
+      (_id: number, waiting: Waiting): void => {
+        this.expire(waiting)
+      },
+    )
+    this.lanes = new Map<number, ExpiryLane<number, Waiting>>()
+    this.detours = new Map<number, ExpiryLane<number, Waiting>>()
     this.nextId = 0
   }
 
@@ -175,14 +182,19 @@ export class LinkRpc {
    * @param shard the target
    * @param topic the topic
    * @param data anything structured clone can copy
+   * @param timeout milliseconds to wait for the reply
    */
-  public request<T>(shard: number, topic: string, data: unknown): Promise<T> {
+  public request<T>(
+    shard: number,
+    topic: string,
+    data: unknown,
+    timeout: number = this.timeout,
+  ): Promise<T> {
     const id = ++this.nextId
     this.tally.requests += 1
     const resolvers = Promise.withResolvers<unknown>()
-    const at = performance.now() + this.timeout
-    this.waiting.set(id, { resolvers, shard, at })
-    if (this.sweeper === null) this.arm(this.timeout)
+    const lane = timeout === this.timeout ? this.lane : this.detour(id, timeout)
+    lane.add(id, { resolvers, shard, at: lane.expiry() })
 
     this.post({
       kind: 'request',
@@ -250,22 +262,27 @@ export class LinkRpc {
    * @param reason failure message
    */
   public failShard(shard: number, reason: string): void {
-    for (const [id, waiting] of this.waiting) {
-      if (waiting.shard !== shard) continue
-      this.settle(id, null, LinkRpc.failure(reason))
+    for (const lane of [this.lane, ...this.lanes.values()]) {
+      for (const [id, waiting] of lane.all()) {
+        if (waiting.shard !== shard) continue
+        this.settle(id, null, LinkRpc.failure(reason))
+      }
     }
   }
 
   /**
-   * Fails every waiting request and clears the timeout sweeper
+   * Fails every waiting request and stops the timers
    */
   public close(): void {
-    for (const id of [...this.waiting.keys()]) {
-      this.settle(id, null, new Error('Link is closed'))
+    for (const lane of [this.lane, ...this.lanes.values()]) {
+      for (const [id] of lane.all()) {
+        this.settle(id, null, new Error('Link is closed'))
+      }
+
+      lane.close()
     }
 
-    if (this.sweeper !== null) clearTimeout(this.sweeper)
-    this.sweeper = null
+    this.lanes.clear()
   }
 
   /**
@@ -318,34 +335,39 @@ export class LinkRpc {
   }
 
   /**
-   * Sets the timer that fails late requests
-   * @param delay milliseconds from now
+   * The lane for a request with a timeout of its own
+   * @param id the request id
+   * @param timeout milliseconds to wait for the reply
    */
-  private arm(delay: number): void {
-    this.sweeper = setTimeout(
-      (): void => {
-        this.sweeper = null
-        this.sweep()
+  private detour(id: number, timeout: number): ExpiryLane<number, Waiting> {
+    const known = this.lanes.get(timeout)
+    if (known !== undefined) {
+      this.detours.set(id, known)
+      return known
+    }
+
+    const lane = new ExpiryLane<number, Waiting>(
+      timeout,
+      (late: number, waiting: Waiting): void => {
+        this.detours.delete(late)
+        this.expire(waiting)
       },
-      Math.max(1, delay),
+      (): void => {
+        this.lanes.delete(timeout)
+      },
     )
-    this.sweeper.unref()
+    this.lanes.set(timeout, lane)
+    this.detours.set(id, lane)
+    return lane
   }
 
   /**
-   * Fails every request past its time and waits for the next one
+   * Fails a request that got no reply in time
+   * @param waiting the request
    */
-  private sweep(): void {
-    const now = performance.now()
-
-    for (const [id, waiting] of this.waiting) {
-      if (waiting.at > now) {
-        this.arm(waiting.at - now)
-        return
-      }
-
-      this.settle(id, null, new Error('Request timed out'))
-    }
+  private expire(waiting: Waiting): void {
+    this.tally.failures += 1
+    waiting.resolvers.reject(new Error('Request timed out'))
   }
 
   /**
@@ -402,10 +424,13 @@ export class LinkRpc {
    * @param error why it failed, or null
    */
   private settle(id: number, data: unknown, error: Error | null): void {
-    const waiting = this.waiting.get(id)
+    const lane =
+      this.detours.size === 0 ? this.lane : (this.detours.get(id) ?? this.lane)
+    const waiting = lane.get(id)
     if (waiting === undefined) return
 
-    this.waiting.delete(id)
+    lane.delete(id)
+    if (lane !== this.lane) this.detours.delete(id)
     if (error === null) {
       waiting.resolvers.resolve(data)
       return

@@ -178,15 +178,12 @@ export class RouteExchange {
           : await RouteWire.withTimeout<R>(pending, remaining)
       }
 
-      const pending: Promise<unknown> = this.link.request<unknown>(
+      const raw: unknown = await this.link.request<unknown>(
         owner,
         this.wire.askTopic(topic),
         [key, data],
+        RouteExchange.allowance(timeout, remaining),
       )
-      const raw: unknown =
-        remaining === null
-          ? await pending
-          : await RouteWire.withTimeout<unknown>(pending, remaining)
 
       const reply: RouteReply<R> | null = RouteWire.parseReply<R>(raw)
       if (reply === null) throw new Error('Route reply is invalid')
@@ -227,6 +224,20 @@ export class RouteExchange {
    */
   private ensureOpen(): void {
     if (this.closed) throw new Error('Router is closed')
+  }
+
+  /**
+   * Milliseconds one try gets, or undefined for the link's own timeout
+   * @param timeout what the caller allowed in all, or null
+   * @param remaining milliseconds left of it, or null
+   */
+  private static allowance(
+    timeout: number | null,
+    remaining: number | null,
+  ): number | undefined {
+    if (timeout === null || remaining === null) return undefined
+
+    return timeout - remaining < 1 ? timeout : Math.ceil(remaining)
   }
 
   /**

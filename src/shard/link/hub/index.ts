@@ -52,6 +52,11 @@ export class ShardLink {
   public static readonly maxShards: number = 1024
 
   /**
+   * Longest timeout a timer takes, in milliseconds
+   */
+  private static readonly maxTimeout: number = 2_147_483_647
+
+  /**
    * This shard
    */
   public readonly id: number
@@ -690,10 +695,20 @@ export class ShardLink {
    * @param shard the target
    * @param topic the topic
    * @param data anything structured clone can copy
+   * @param timeout milliseconds to wait, the link's own by default
    */
-  public request<T>(shard: number, topic: string, data: unknown): Promise<T> {
+  public request<T>(
+    shard: number,
+    topic: string,
+    data: unknown,
+    timeout: number = this.timeout,
+  ): Promise<T> {
     this.check(shard)
-    return this.rpc.request<T>(shard, topic, data)
+    if (!(timeout > 0 && timeout <= ShardLink.maxTimeout)) {
+      throw new RangeError('Timeout is invalid')
+    }
+
+    return this.rpc.request<T>(shard, topic, data, timeout)
   }
 
   /**

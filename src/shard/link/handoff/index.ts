@@ -1,12 +1,13 @@
 import { Runtime } from '../../../runtime/index.ts'
-import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { ShardDownError } from '../error/down/index.ts'
+import type { Expiring } from '../expiring/index.ts'
+import { ExpiryLane } from '../lane/index.ts'
 import type { LinkTally } from '../tally/index.ts'
 
 /**
  * A handed off player nobody has claimed yet
  */
-type Departure = {
+type Departure = Expiring & {
   /**
    * Their state as it was at the handoff
    */
@@ -21,11 +22,6 @@ type Departure = {
    * The process that took them, or null
    */
   taker: string | null
-
-  /**
-   * Drops them if nobody claims in time
-   */
-  readonly timer: RuntimeTimeout
 }
 
 /**
@@ -89,11 +85,6 @@ export class LinkHandoff {
   private readonly timeout: number
 
   /**
-   * Handoff timeout in milliseconds
-   */
-  private readonly handoffTimeout: number
-
-  /**
    * Biggest message in bytes
    */
   private readonly maxMessageSize: number
@@ -134,7 +125,7 @@ export class LinkHandoff {
   /**
    * Players sent away and not claimed yet, by token
    */
-  private readonly departures: Map<string, Departure>
+  private readonly departures: ExpiryLane<string, Departure>
 
   /**
    * Settles drain, or null
@@ -168,14 +159,19 @@ export class LinkHandoff {
     this.id = id
     this.instance = instance
     this.timeout = timeout
-    this.handoffTimeout = handoffTimeout
     this.maxMessageSize = maxMessageSize
     this.tally = tally
     this.hasShard = hasShard
     this.isClosed = isClosed
     this.request = request
     this.send = send
-    this.departures = new Map<string, Departure>()
+    this.departures = new ExpiryLane<string, Departure>(
+      handoffTimeout,
+      (): void => {
+        this.tally.expired += 1
+        this.rest()
+      },
+    )
     this.idle = null
   }
 
@@ -194,14 +190,10 @@ export class LinkHandoff {
   public handoff(shard: number, state: unknown): string {
     const bytes = this.pack(state)
     const token = `${String(this.id)}.${crypto.randomUUID()}`
-    const timer = setTimeout((): void => {
-      this.tally.expired += 1
-      this.forget(token)
-    }, this.handoffTimeout)
-    timer.unref()
+    const at = this.departures.expiry()
 
     this.tally.handoffs += 1
-    this.departures.set(token, { bytes, shard, taker: null, timer })
+    this.departures.add(token, { bytes, shard, taker: null, at })
     return token
   }
 
@@ -284,7 +276,8 @@ export class LinkHandoff {
    * Drops every pending departure and settles drain
    */
   public close(): void {
-    for (const token of [...this.departures.keys()]) this.forget(token)
+    this.departures.close()
+    this.rest()
   }
 
   /**
@@ -332,15 +325,17 @@ export class LinkHandoff {
   }
 
   /**
-   * Drops a departure and settles drain after the last one
+   * Drops a departure
    * @param token from handoff
    */
   private forget(token: string): void {
-    const departure = this.departures.get(token)
-    if (departure === undefined) return
+    if (this.departures.delete(token)) this.rest()
+  }
 
-    clearTimeout(departure.timer)
-    this.departures.delete(token)
+  /**
+   * Settles drain once nobody is left
+   */
+  private rest(): void {
     if (this.departures.size > 0) return
 
     this.idle?.resolve(undefined)

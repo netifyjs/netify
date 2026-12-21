@@ -133,15 +133,12 @@ export class ScatterFanout {
             ? await pending
             : await RouteWire.withTimeout<R>(pending, timeout)
       } else {
-        const pending = this.link.request<R>(
+        value = await this.link.request<R>(
           shard,
           this.wire.scatterTopic(topic),
           data,
+          timeout ?? undefined,
         )
-        value =
-          timeout === null
-            ? await pending
-            : await RouteWire.withTimeout<R>(pending, timeout)
       }
 
       return ScatterFanout.success<R>(shard, value)
