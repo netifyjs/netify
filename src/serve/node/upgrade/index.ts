@@ -12,7 +12,6 @@ import { HttpVersion } from '../../../codec/http/version/index.ts'
 import { WebSocketFrameDecoder } from '../../../codec/websocket/decoder/index.ts'
 import { WebSocketFrameEncoder } from '../../../codec/websocket/encoder/index.ts'
 import { WebSocketUpgrade } from '../../../codec/websocket/upgrade/index.ts'
-import type { NodeSocketAdapter } from '../../../runtime/node/socket/adapter/index.ts'
 import type {
   RuntimeHeadersInit,
   RuntimeWebSocketUpgradeOptions,
@@ -21,6 +20,7 @@ import { NodeWebSocketFrameHandler } from '../frames/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
 import { NodeWebSocketAdapter } from '../socket/index.ts'
+import type { NodeChannelTransport } from '../transport/index.ts'
 
 /**
  * Pipeline handler bridging decoded HTTP requests to fetch and WebSocket upgrade
@@ -54,9 +54,9 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
   private readonly outbound: Outbound
 
   /**
-   * Runtime side of the Node socket
+   * Transport adapter beneath the channel
    */
-  private readonly transport: NodeSocketAdapter<undefined>
+  private readonly transport: NodeChannelTransport
 
   /**
    * Underlying Node socket
@@ -87,7 +87,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
    * @param server owning WebSocket server
    * @param channel Netify channel
    * @param outbound outbound writer beneath the channel
-   * @param transport runtime side of the Node socket
+   * @param transport transport adapter beneath the channel
    * @param raw Node socket
    * @param secure true if TLS is active
    * @param onUpgraded registers the upgraded WebSocket adapter
@@ -96,7 +96,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
     server: NodeWebSocketServer<T>,
     channel: Channel,
     outbound: Outbound,
-    transport: NodeSocketAdapter<undefined>,
+    transport: NodeChannelTransport,
     raw: net.Socket,
     secure: boolean,
     onUpgraded: (socket: NodeWebSocketAdapter<T>) => void,

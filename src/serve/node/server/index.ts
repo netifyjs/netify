@@ -8,14 +8,12 @@ import type { OutboundEvents } from '../../../channel/outbound/events/index.ts'
 import type { OutboundLimits } from '../../../channel/outbound/limits/index.ts'
 import { StreamOutbound } from '../../../channel/outbound/stream/index.ts'
 import type { Transport } from '../../../channel/transport/contract/index.ts'
-import { SocketTransport } from '../../../channel/transport/socket/index.ts'
 import { HttpObjectAggregator } from '../../../codec/http/aggregator/index.ts'
 import { HttpHeaders } from '../../../codec/http/headers/index.ts'
 import type { FullHttpRequest } from '../../../codec/http/message/full/request/index.ts'
 import { HttpServerCodec } from '../../../codec/http/server/index.ts'
 import { WebSocketKey } from '../../../codec/websocket/key/index.ts'
 import { WebSocketRequest } from '../../../codec/websocket/request/index.ts'
-import { NodeSocketAdapter } from '../../../runtime/node/socket/adapter/index.ts'
 import type {
   RuntimeServeWebSocketOptions,
   RuntimeTimeout,
@@ -30,6 +28,7 @@ import { NodeWebSocketIdleMonitor } from '../idle/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
 import { NodeWebSocketTopics } from '../topics/index.ts'
+import { NodeChannelTransport } from '../transport/index.ts'
 import { NodeHttpUpgradeHandler } from '../upgrade/index.ts'
 
 /**
@@ -447,9 +446,9 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
       preUpgradeTimer = null
     }
 
-    const transport = new NodeSocketAdapter<undefined>(raw)
+    const transport = new NodeChannelTransport(raw)
     const holder: { outbound: Outbound | null } = { outbound: null }
-    const channel = new Channel(new SocketTransport(transport), {
+    const channel = new Channel(transport, {
       /**
        * Captures the stream outbound for synchronous cork flushes
        * @param target socket transport
