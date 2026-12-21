@@ -630,6 +630,40 @@ describe('NodeWebSocketServer security and correctness', (): void => {
     expect(sendResults).toEqual([100, 0])
   })
 
+  test('fires drain after sends that reported backpressure', async (): Promise<void> => {
+    const results: number[] = []
+    const opened =
+      Promise.withResolvers<RuntimeWebSocket<Record<string, unknown>>>()
+    let drained = Promise.withResolvers<undefined>()
+
+    const server = await startTestServer({
+      websocket: {
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          opened.resolve(socket)
+        },
+        message: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          results.push(socket.sendBinary(new Uint8Array(100_000)))
+        },
+        drain: (): void => {
+          drained.resolve(undefined)
+        },
+      },
+    })
+
+    const { socket: client } = await openRawWebSocket(server.port)
+    client.resume()
+    client.write(maskedFrame(0x1, new TextEncoder().encode('go')))
+    await drained.promise
+
+    drained = Promise.withResolvers<undefined>()
+    const socket = await opened.promise
+    results.push(socket.sendBinary(new Uint8Array(40_000)))
+    results.push(socket.sendBinary(new Uint8Array(40_000)))
+    await drained.promise
+
+    expect(results).toEqual([-1, 40_000, -1])
+  })
+
   test('publishes pre-encoded frames and returns -1 under subscriber backpressure', async (): Promise<void> => {
     const sockets: RuntimeWebSocket<Record<string, unknown>>[] = []
     const ready = Promise.withResolvers<undefined>()

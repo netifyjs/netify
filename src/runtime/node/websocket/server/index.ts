@@ -500,6 +500,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     raw.on('drain', (): void => {
       transport.markDrained()
       channel.drained()
+      upgradedSocket?.notifyDrain()
     })
 
     raw.on('error', (error: Error): void => {

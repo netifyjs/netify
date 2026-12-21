@@ -100,14 +100,6 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   }
 
   /**
-   * Forwards writability recovery to the WebSocket drain hook
-   * @param context handler context
-   */
-  public override channelWritabilityChanged(context: HandlerContext): void {
-    if (context.channel.isWritable) this.socket.notifyDrain()
-  }
-
-  /**
    * Receives a decoded frame directly from WebSocketFrameDecoder without wrapper allocations
    * @param opcode RFC 6455 four bit opcode
    * @param finalFragment whether the FIN bit is set
