@@ -1,4 +1,4 @@
-import type { PacketAddress } from '../../../datagram/packet/index.ts'
+import type { PacketAddress } from '../../../udp/packet/index.ts'
 import { PacketCipher } from '../../cipher/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
 import { ReliablePeer } from '../../peer/index.ts'

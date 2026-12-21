@@ -1,6 +1,6 @@
 import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
-import { RingQueue } from '../../../queue/index.ts'
-import type { HttpDecoderOptions } from '../decoder/object/index.ts'
+import { RingQueue } from '../../../buffer/queue/index.ts'
+import type { HttpDecoderOptions } from '../decoder/index.ts'
 import { HttpResponseDecoder } from '../decoder/response/index.ts'
 import { HttpRequestEncoder } from '../encoder/request/index.ts'
 import type { HttpMessage } from '../message/head/index.ts'

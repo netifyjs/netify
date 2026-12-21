@@ -7,7 +7,7 @@ import {
   Bootstrap,
   type ConnectCallOptions,
   type ConnectOptions,
-} from '../../src/bootstrap/index.ts'
+} from '../../src/tcp/index.ts'
 import type { Channel, ChannelSetup } from '../../src/channel/index.ts'
 import { Cluster } from '../../src/cluster/index.ts'
 import {

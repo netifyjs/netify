@@ -3,17 +3,75 @@ import { ByteBufPool } from '../../buffer/pool/index.ts'
 import { ConsoleLogger, type Logger } from '../../logger/index.ts'
 import { AttributeMap } from '../attribute/index.ts'
 import { FlushScheduler } from '../flush/index.ts'
-import type { ChannelOptions } from '../options/index.ts'
 import type { Outbound } from '../outbound/contract/index.ts'
-import type { OutboundDecorator } from '../outbound/decorator/index.ts'
 import type { OutboundEvents } from '../outbound/events/index.ts'
 import type { OutboundLimits } from '../outbound/limits/index.ts'
 import { StreamOutbound } from '../outbound/stream/index.ts'
 import { HeadHandler } from '../pipeline/head/index.ts'
 import { Pipeline } from '../pipeline/index.ts'
-import { RingQueue } from '../../queue/ring/index.ts'
+import { RingQueue } from '../../buffer/queue/index.ts'
 import type { ChannelSetup } from '../setup/index.ts'
 import type { Transport } from '../transport/contract/index.ts'
+import type { OutboundFactory } from '../outbound/factory/index.ts'
+
+/**
+ * Knobs for one connection
+ */
+export type ChannelOptions = {
+  /**
+   * Swap in pino or similar, the console is used otherwise
+   */
+  readonly logger?: Logger
+
+  /**
+   * Queued bytes at which the channel stops being writable, 64 KiB by default
+   */
+  readonly highWaterMark?: number
+
+  /**
+   * Has to drop below this to become writable again, 32 KiB by default
+   */
+  readonly lowWaterMark?: number
+
+  /**
+   * Queued outbound bytes that get a slow reader cut off, 4 MiB by default
+   */
+  readonly maxPendingBytes?: number
+
+  /**
+   * Milliseconds flushed writes wait to go out together, off by default
+   */
+  readonly flushDelay?: number
+
+  /**
+   * Inbound bytes held while reads are paused on a socket that can't stop, 1 MiB by default
+   */
+  readonly maxBacklogBytes?: number
+
+  /**
+   * Milliseconds a close waits for queued bytes to go out, 5 seconds by default
+   */
+  readonly closeTimeout?: number
+
+  /**
+   * Builds the outbound side, a stream buffer by default
+   */
+  readonly outbound?: OutboundFactory
+
+  /**
+   * Stops reading while writes are backed up, off by default
+   */
+  readonly pauseWhenUnwritable?: boolean
+}
+
+/**
+ * Wraps a channel's outbound side in another one
+ */
+export type OutboundDecorator<T extends Outbound = Outbound> = (
+  inner: Outbound,
+  limits: OutboundLimits,
+  events: OutboundEvents,
+) => T
 
 /**
  * A read held back while reads are paused

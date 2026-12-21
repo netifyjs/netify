@@ -1,5 +1,7 @@
 export { Cluster } from './manager/index.ts'
-export type { ClusterOptions } from './options/index.ts'
-export type { ReloadOrder } from './order/index.ts'
+export type {
+  ClusterOptions,
+  ReloadOrder,
+  ClusterStats,
+} from './manager/index.ts'
 export { RestartPolicy } from './restart/index.ts'
-export type { ClusterStats } from './stats/index.ts'

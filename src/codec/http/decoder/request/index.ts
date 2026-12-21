@@ -5,7 +5,7 @@ import { HttpRequest } from '../../message/request/index.ts'
 import { HttpResponseStatus } from '../../status/index.ts'
 import { HttpVersion } from '../../version/index.ts'
 import { HttpDecoderError } from '../error/index.ts'
-import { HttpObjectDecoder } from '../object/index.ts'
+import { HttpObjectDecoder } from '../index.ts'
 
 /**
  * Server side decoder that reads HTTP/1.x requests

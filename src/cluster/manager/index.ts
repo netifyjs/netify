@@ -1,9 +1,66 @@
 import { ConsoleLogger } from '../../logger/index.ts'
-import type { ClusterOptions } from '../options/index.ts'
-import type { ReloadOrder } from '../order/index.ts'
 import { RestartPolicy } from '../restart/index.ts'
 import { WorkerSlots } from '../slots/index.ts'
-import type { ClusterStats } from '../stats/index.ts'
+
+/**
+ * What to run and how many copies
+ */
+export type ClusterOptions = {
+  /**
+   * Path to the entry file
+   */
+  readonly script: string
+
+  /**
+   * Defaults to one per CPU core
+   */
+  readonly workers?: number
+
+  /**
+   * On by default, set false to leave crashed workers stopped
+   */
+  readonly restart?: boolean
+
+  /**
+   * Appended after the script path
+   */
+  readonly argv?: readonly string[]
+
+  /**
+   * Merged over the parent's environment
+   */
+  readonly env?: Readonly<Record<string, string>>
+
+  /**
+   * Milliseconds a stopping worker gets before kill, 10000 by default
+   */
+  readonly stopTimeout?: number
+
+  /**
+   * Milliseconds reload waits for a new worker to call ready, 10000 by default
+   */
+  readonly readyTimeout?: number
+}
+
+/**
+ * How reload replaces each worker
+ */
+export type ReloadOrder = 'start-first' | 'stop-first'
+
+/**
+ * Counts since the cluster started
+ */
+export type ClusterStats = {
+  /**
+   * Worker processes running right now
+   */
+  readonly alive: number
+
+  /**
+   * Workers restarted after a crash
+   */
+  readonly restarts: number
+}
 
 /**
  * Forks one script across a shared port

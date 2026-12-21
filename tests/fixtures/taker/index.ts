@@ -1,6 +1,6 @@
 import type { ShardLink } from '../../../src/shard/index.ts'
-import type { SlotOffer } from '../../../src/shard/slots/owners/offer/index.ts'
-import type { SlotParcel } from '../../../src/shard/slots/owners/parcel/index.ts'
+import type { SlotOffer } from '../../../src/shard/slots/transfer/index.ts'
+import type { SlotParcel } from '../../../src/shard/slots/parcel/index.ts'
 import { Zones } from '../zones/index.ts'
 
 /**

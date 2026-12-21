@@ -1,5 +1,5 @@
 import type { RingBinding } from '../binding/index.ts'
-import type { SharedRingOptions } from '../options/index.ts'
+import type { SharedRingOptions } from '../buffer/index.ts'
 
 /**
  * Shared memory header layout and validation for ring buffers

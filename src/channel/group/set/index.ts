@@ -1,8 +1,21 @@
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import type { Channel } from '../../connection/index.ts'
-import type { ChannelMatcher } from '../matcher/index.ts'
-import type { ChannelGroupOptions } from '../options/index.ts'
-import { SlowConsumerGuard } from '../slow/guard/index.ts'
+import { SlowConsumerGuard, type SlowConsumerOptions } from '../slow/index.ts'
+
+/**
+ * Picks which channels in a group something goes to
+ */
+export type ChannelMatcher = (channel: Channel) => boolean
+
+/**
+ * Settings for a channel group
+ */
+export type ChannelGroupOptions = {
+  /**
+   * Backpressure policy for unwritable members
+   */
+  readonly slowConsumer?: SlowConsumerOptions
+}
 
 /**
  * A set of channels you can write to, broadcast to or close together

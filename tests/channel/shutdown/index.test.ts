@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 
-import { ServerBootstrap } from '../../../src/bootstrap/index.ts'
+import { ServerBootstrap } from '../../../src/tcp/index.ts'
 import {
   InboundHandlerAdapter,
   ShutdownEvent,

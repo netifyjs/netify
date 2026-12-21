@@ -1,31 +1,177 @@
 import type { Channel } from '../../../channel/index.ts'
 import { Cluster } from '../../../cluster/index.ts'
-import { ConsoleLogger } from '../../../logger/index.ts'
+import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import { LinkCipher } from '../../cipher/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
 import { LinkHandshake } from '../../handshake/index.ts'
 import type { Discovery, ShardPeer } from '../../member/index.ts'
 import type { ShardBytesListener } from '../bytes/index.ts'
 import { LinkDiscovery } from '../cluster/index.ts'
-import type { ShardClosed } from '../closed/index.ts'
 import type { ShardFence } from '../fence/index.ts'
 import { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import { LinkGate } from '../gate/index.ts'
 import { LinkHandoff } from '../handoff/index.ts'
-import type { ShardListener } from '../listener/index.ts'
 import type { ShardMembership } from '../membership/index.ts'
-import type { ShardLinkOptions } from '../options/index.ts'
 import { ShardReceiver } from '../receiver/index.ts'
 import type { ShardRelay } from '../relay/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
 import { LinkRpc } from '../rpc/index.ts'
 import { LinkServer } from '../socket/index.ts'
-import type { ShardLinkStats } from '../stats/index.ts'
 import type { LinkTally } from '../tally/index.ts'
 import { PeerTransport } from '../transport/index.ts'
 import type { ShardWatcher } from '../watcher/index.ts'
 import { RelayWire } from '../wire/index.ts'
+
+/**
+ * Hears that the link on this shard closed
+ */
+export type ShardClosed = () => void
+
+/**
+ * Called with a message from another shard
+ */
+export type ShardListener = (data: unknown, from: number) => void
+
+/**
+ * Settings for ShardLink
+ */
+export type ShardLinkOptions = {
+  /**
+   * This shard, the cluster worker id by default
+   */
+  readonly id?: number
+
+  /**
+   * Every shard's address by id, Unix sockets for the local cluster by default
+   */
+  readonly peers?: readonly ShardPeer[]
+
+  /**
+   * Finds shards as they come and go, in place of peers
+   */
+  readonly discovery?: Discovery
+
+  /**
+   * Where other shards reach this one, needed with discovery
+   */
+  readonly address?: ShardPeer
+
+  /**
+   * Where this shard listens, the address by default
+   */
+  readonly bind?: ShardPeer
+
+  /**
+   * Milliseconds between discovery checks, 1000 by default
+   */
+  readonly refresh?: number
+
+  /**
+   * How long a request waits for its reply in milliseconds, 5000 by default
+   */
+  readonly timeout?: number
+
+  /**
+   * How long a handed off player waits to be claimed in milliseconds, 30000 by default
+   */
+  readonly handoffTimeout?: number
+
+  /**
+   * Biggest message in bytes, 16 MiB by default
+   */
+  readonly maxMessageSize?: number
+
+  /**
+   * Unsent bytes a shard may have waiting, 16 MiB by default
+   */
+  readonly maxBacklog?: number
+
+  /**
+   * Secret other shards must prove
+   */
+  readonly secret?: string | Uint8Array
+
+  /**
+   * Allows remote links without a secret
+   */
+  readonly insecure?: boolean
+
+  /**
+   * Where listener failures go, the console by default
+   */
+  readonly logger?: Logger
+}
+
+/**
+ * Counts since the link opened
+ */
+export type ShardLinkStats = {
+  /**
+   * Messages sent to other shards
+   */
+  readonly sent: number
+
+  /**
+   * Messages that came in from other shards
+   */
+  readonly received: number
+
+  /**
+   * Requests made
+   */
+  readonly requests: number
+
+  /**
+   * Requests that failed or timed out
+   */
+  readonly failures: number
+
+  /**
+   * Connections made to other shards
+   */
+  readonly connects: number
+
+  /**
+   * Connections to other shards that were lost
+   */
+  readonly drops: number
+
+  /**
+   * Sends dropped for a slow or unreachable shard
+   */
+  readonly shed: number
+
+  /**
+   * Incoming connections turned away
+   */
+  readonly refused: number
+
+  /**
+   * Players handed off
+   */
+  readonly handoffs: number
+
+  /**
+   * Handed off players who arrived
+   */
+  readonly claimed: number
+
+  /**
+   * Handed off players taken back
+   */
+  readonly recalled: number
+
+  /**
+   * Handed off players nobody claimed in time
+   */
+  readonly expired: number
+
+  /**
+   * Handed off players still here
+   */
+  readonly departing: number
+}
 
 /**
  * Sends messages, requests and players between shards over direct connections

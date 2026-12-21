@@ -2,7 +2,7 @@ import type { LookupAddress } from 'node:dns'
 import { lookup } from 'node:dns/promises'
 import { isIPv4, isIPv6 } from 'node:net'
 
-import { Admission } from '../../bootstrap/admission/index.ts'
+import { Admission } from '../../tcp/admission/index.ts'
 
 /**
  * A server's host, spelt the way sockets report it

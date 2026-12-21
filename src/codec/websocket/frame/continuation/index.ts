@@ -1,4 +1,4 @@
-import { WebSocketFrame, type FrameSource } from '../base/index.ts'
+import { WebSocketFrame, type FrameSource } from '../index.ts'
 import { WebSocketOpcode } from '../opcode/index.ts'
 
 /**

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import type { DrainOptions } from '../../src/bootstrap/listener/index.ts'
+import type { DrainOptions } from '../../src/tcp/listener/index.ts'
 import { Shutdown, type ShutdownTarget } from '../../src/shutdown/index.ts'
 
 describe('Shutdown', (): void => {

@@ -23,11 +23,10 @@ export type {
   OutboundHandler,
   Outcome,
 } from './handler/index.ts'
-export type { ChannelOptions } from './options/index.ts'
+export type { ChannelOptions, OutboundDecorator } from './connection/index.ts'
 export { QueueFullError, StreamOutbound } from './outbound/index.ts'
 export type {
   Outbound,
-  OutboundDecorator,
   OutboundEvents,
   OutboundFactory,
   OutboundLimits,
@@ -38,3 +37,10 @@ export { ShutdownEvent } from './shutdown/index.ts'
 export { SimpleInboundHandler } from './simple/index.ts'
 export { SocketTransport } from './transport/index.ts'
 export type { Transport } from './transport/index.ts'
+export {
+  EmbeddedCatcher,
+  EmbeddedChannel,
+  EmbeddedOutbound,
+  EmbeddedTransport,
+} from './embedded/index.ts'
+export type { EmbeddedOptions } from './embedded/index.ts'

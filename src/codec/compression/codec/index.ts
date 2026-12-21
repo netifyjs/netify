@@ -6,8 +6,37 @@ import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import { DecoderError, EncoderError } from '../../error/index.ts'
 import type { CompressionAlgorithm } from '../algorithm/index.ts'
-import type { CompressionOptions } from '../options/index.ts'
 import { ZstdFrameInspector } from '../zstd/index.ts'
+
+/**
+ * Settings for CompressionCodec
+ */
+export type CompressionOptions = {
+  /**
+   * Compression algorithm, zstd by default
+   */
+  readonly algorithm?: CompressionAlgorithm
+
+  /**
+   * Payloads smaller than this many bytes go raw, 256 by default
+   */
+  readonly minBytes?: number
+
+  /**
+   * Cap on decompressed frame size in bytes, 16 MiB by default
+   */
+  readonly maxDecompressedBytes?: number
+
+  /**
+   * Maximum allowed expansion ratio over compressed bytes, 100 by default
+   */
+  readonly maxCompressionRatio?: number
+
+  /**
+   * Optional algorithm compression level
+   */
+  readonly level?: number
+}
 
 /**
  * Compresses and decompresses framed ByteBuf messages with a 1-byte header flag

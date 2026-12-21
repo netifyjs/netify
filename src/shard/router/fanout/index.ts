@@ -1,9 +1,68 @@
 import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
-import type { ScatterHandler } from '../collector/index.ts'
-import type { ScatterResult } from '../result/index.ts'
-import type { ScatterOptions } from '../scatter/index.ts'
 import { RouteWire } from '../wire/index.ts'
+
+/**
+ * Handles a scatter request on one shard
+ * @param data request payload
+ * @param from shard that sent the scatter call
+ */
+export type ScatterHandler<T = unknown, R = unknown> = (
+  data: T,
+  from: number,
+) => R | Promise<R>
+
+/**
+ * Outcome from one shard in a scatter call
+ */
+export type ScatterResult<R> =
+  | {
+      /**
+       * Shard that answered
+       */
+      readonly shard: number
+
+      /**
+       * Marks a successful reply
+       */
+      readonly ok: true
+
+      /**
+       * Value returned by the handler
+       */
+      readonly value: R
+    }
+  | {
+      /**
+       * Shard that failed
+       */
+      readonly shard: number
+
+      /**
+       * Marks a failed reply
+       */
+      readonly ok: false
+
+      /**
+       * Failure returned for this shard
+       */
+      readonly error: Error
+    }
+
+/**
+ * Per-call settings for ShardRouter.scatter
+ */
+export type ScatterOptions = {
+  /**
+   * Per-shard timeout in milliseconds
+   */
+  readonly timeout?: number
+
+  /**
+   * Whether to invoke this shard's local handler, true by default
+   */
+  readonly includeSelf?: boolean
+}
 
 /**
  * Coordinates scatter-gather handlers and parallel fan-out across cluster shards

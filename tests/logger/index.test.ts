@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+
 import { ConsoleLogger } from '../../src/logger/index.ts'
 
 describe('ConsoleLogger', (): void => {

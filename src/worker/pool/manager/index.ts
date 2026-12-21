@@ -1,18 +1,110 @@
 import type { Transferable } from 'node:worker_threads'
 
 import { RestartPolicy } from '../../../cluster/restart/index.ts'
-import { RingQueue } from '../../../queue/index.ts'
+import { RingQueue } from '../../../buffer/queue/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeThread,
   RuntimeTimeout,
 } from '../../../runtime/types/index.ts'
 import { WorkerScript } from '../../script/index.ts'
-import type { ActiveJob } from '../job/index.ts'
-import type { WorkerPoolOptions } from '../options/index.ts'
-import type { QueuedJob } from '../queued/index.ts'
 import type { WorkerReply } from '../reply/index.ts'
-import type { WorkerPoolStats } from '../stats/index.ts'
+import type { WorkerRequest } from '../request/index.ts'
+
+/**
+ * A job waiting on a worker
+ */
+export type ActiveJob<O> = {
+  /**
+   * Settles the caller's promise
+   */
+  readonly result: PromiseWithResolvers<O>
+
+  /**
+   * Which worker has it
+   */
+  readonly worker: number
+
+  /**
+   * Gives up on the thread, or null
+   */
+  readonly timer: RuntimeTimeout | null
+}
+
+/**
+ * Settings for a pool of worker threads
+ */
+export type WorkerPoolOptions = {
+  /**
+   * Script each worker runs, it should start a WorkerService
+   */
+  readonly script: string | URL
+
+  /**
+   * How many threads to start, one per core by default
+   */
+  readonly workers?: number
+
+  /**
+   * Jobs the pool holds at once, running or waiting, extras fail straight away
+   */
+  readonly maxQueued?: number
+
+  /**
+   * Milliseconds a thread gets for each job it's handed before it's replaced, off by default
+   */
+  readonly jobTimeout?: number
+}
+
+/**
+ * A job that hasn't reached a thread yet
+ */
+export type QueuedJob<I, O> = {
+  /**
+   * What the thread will be sent
+   */
+  readonly request: WorkerRequest<I>
+
+  /**
+   * Buffers to move rather than copy
+   */
+  readonly transfer: readonly Transferable[]
+
+  /**
+   * Settles the caller's promise
+   */
+  readonly result: PromiseWithResolvers<O>
+}
+
+/**
+ * Counts since the pool started
+ */
+export type WorkerPoolStats = {
+  /**
+   * Jobs a thread is working on
+   */
+  readonly running: number
+
+  /**
+   * Jobs still waiting for a thread
+   */
+  readonly queued: number
+
+  /**
+   * Jobs that succeeded
+   */
+  readonly completed: number
+
+  /**
+   * Jobs that failed
+   */
+  readonly failed: number
+
+  /**
+   * Threads replaced after a crash
+   */
+  readonly restarts: number
+}
 
 /**
  * Spreads jobs over worker threads, first free thread first

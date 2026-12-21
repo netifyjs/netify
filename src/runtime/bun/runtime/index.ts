@@ -17,16 +17,45 @@ import type { RuntimeUdpSocket } from '../../types/udp/socket/index.ts'
 import type { RuntimeServeWebSocketOptions } from '../../types/websocket/options/index.ts'
 import type { RuntimeWebSocketServer } from '../../types/websocket/server/index.ts'
 import type { RuntimeXmlDocument } from '../../types/xml/document/index.ts'
-import { XmlSafety } from '../../xml/safety/index.ts'
+import { XmlSafety } from '../../xml/index.ts'
 import type { BunGlobal } from '../native/global/index.ts'
-import type { BunJscModule } from '../native/jsc/index.ts'
-import type { BunModule } from '../native/module/index.ts'
 import { BunProcessAdapter } from '../process/index.ts'
-import { BunSocketBridge } from '../socket/bridge/index.ts'
+import { BunSocketBridge } from '../socket/index.ts'
 import { BunThreadAdapter } from '../thread/index.ts'
-import { BunUdpSocketAdapter } from '../udp/socket/index.ts'
-import { BunWebSocketServerAdapter } from '../websocket/server/index.ts'
+import { BunUdpSocketAdapter } from '../udp/index.ts'
+import { BunWebSocketServerAdapter } from '../websocket/index.ts'
 import { BunWorkerChannel } from '../worker/index.ts'
+
+/**
+ * Shape of the lazily loaded bun:jsc module
+ */
+export type BunJscModule = {
+  /**
+   * Serializes a JavaScript value
+   */
+  readonly serialize: (value: unknown) => ArrayBuffer | SharedArrayBuffer
+
+  /**
+   * Deserializes a previously serialized payload
+   */
+  readonly deserialize: (bytes: Uint8Array) => unknown
+}
+
+/**
+ * Shape of the lazily loaded bun XML helper
+ */
+export type BunModule = {
+  /**
+   * Native XML parser namespace
+   */
+  readonly XML: {
+    /**
+     * Parses XML text into an object tree
+     * @param text raw XML string
+     */
+    parse(text: string): RuntimeXmlDocument
+  }
+}
 
 /**
  * RuntimeAdapter backed directly by Bun native APIs

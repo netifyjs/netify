@@ -2,10 +2,14 @@ import type {
   MetricsHandler,
   PrometheusOptions,
 } from '../../handler/metrics/index.ts'
-import type { EventLoopMonitor } from '../../overload/monitor/index.ts'
-import type { ChannelPool, ChannelPoolStats } from '../../pool/index.ts'
-import type { EscapedLabel } from '../label/index.ts'
+import type { EventLoopMonitor } from '../../handler/overload/index.ts'
+import type { ChannelPool, ChannelPoolStats } from '../../tcp/pool/index.ts'
 import { ProbeReply } from '../reply/index.ts'
+
+/**
+ * Pre-escaped Prometheus label entry
+ */
+export type EscapedLabel = readonly [name: string, formatted: string]
 
 /**
  * Renders Prometheus text exposition for metrics, monitors and pools

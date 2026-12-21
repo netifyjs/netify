@@ -4,7 +4,8 @@ export {
   ReconnectingClient,
   ServerBootstrap,
   ServerChannel,
-} from './bootstrap/index.ts'
+  ChannelPool,
+} from './tcp/index.ts'
 export type {
   BindOptions,
   ClientOptions,
@@ -23,15 +24,23 @@ export type {
   ServerChannelOptions,
   SocketData,
   SocketOptions,
-} from './bootstrap/index.ts'
+  ChannelPoolOptions,
+  ChannelPoolStats,
+  PoolAcquireOptions,
+} from './tcp/index.ts'
 export {
   BitReader,
   BitWriter,
   ByteBuf,
   ByteBufPool,
   Quantizer,
+  RingQueue,
 } from './buffer/index.ts'
-export type { Endian, QuantizerOptions } from './buffer/index.ts'
+export type {
+  Endian,
+  QuantizerOptions,
+  RingQueueOptions,
+} from './buffer/index.ts'
 export {
   AttributeKey,
   AttributeMap,
@@ -49,6 +58,10 @@ export {
   SlowConsumerGuard,
   SocketTransport,
   StreamOutbound,
+  EmbeddedCatcher,
+  EmbeddedChannel,
+  EmbeddedOutbound,
+  EmbeddedTransport,
 } from './channel/index.ts'
 export type {
   ChannelGroupOptions,
@@ -70,14 +83,8 @@ export type {
   SlowConsumerOptions,
   SlowConsumerPolicy,
   Transport,
+  EmbeddedOptions,
 } from './channel/index.ts'
-export {
-  EmbeddedCatcher,
-  EmbeddedChannel,
-  EmbeddedOutbound,
-  EmbeddedTransport,
-} from './embedded/index.ts'
-export type { EmbeddedOptions } from './embedded/index.ts'
 export { ConsoleLogger } from './logger/index.ts'
 export type {
   ConsoleLoggerOptions,
@@ -99,75 +106,6 @@ export {
   MessageToMessageEncoder,
   StringDecoder,
   StringEncoder,
-} from './codec/index.ts'
-export type {
-  DecoderOptions,
-  DelimiterOptions,
-  LengthFieldLength,
-  LengthFieldOptions,
-  LineOptions,
-  PrependerOptions,
-} from './codec/index.ts'
-export {
-  ChannelTrafficShapingHandler,
-  GlobalTrafficShapingHandler,
-  IdleStateEvent,
-  IdleStateHandler,
-  LoggingHandler,
-  MetricsHandler,
-  OffloadHandler,
-  ReadTimeoutError,
-  ReadTimeoutHandler,
-  WriteTimeoutError,
-  TrafficShapingHandler,
-  WriteTimeoutHandler,
-} from './handler/index.ts'
-export type {
-  IdleOptions,
-  IdleState,
-  MetricsOptions,
-  MetricsSnapshot,
-  OffloadOptions,
-  PrometheusOptions,
-  TrafficShapingOptions,
-} from './handler/index.ts'
-export {
-  DatagramBootstrap,
-  DatagramChannel,
-  DatagramPacket,
-} from './datagram/index.ts'
-export type {
-  DatagramBindOptions,
-  DatagramConnectOptions,
-  PacketAddress,
-} from './datagram/index.ts'
-export {
-  ReliableBootstrap,
-  PeerConnected,
-  PeerDisconnected,
-  ReliableHandler,
-  ReliableMessage,
-  ReliablePeer,
-  SendQueueFullError,
-} from './reliable/index.ts'
-export type {
-  EncryptionOptions,
-  KeyPair,
-  ReliableClient,
-  ReliableServer,
-  ReliableSettings,
-  Delivery,
-  DisconnectReason,
-  LaneOptions,
-  PeerState,
-  HandlerSnapshot,
-  PeerSnapshot,
-  PeerStats,
-  ReliableOptions,
-  ReliableRole,
-  SimulateOptions,
-} from './reliable/index.ts'
-export {
   BinaryWebSocketFrame,
   CloseWebSocketFrame,
   ContinuationWebSocketFrame,
@@ -209,8 +147,19 @@ export {
   WebSocketProtocolHandler,
   WebSocketServerProtocolHandler,
   WebSocketUpgrade,
+  BinaryCodec,
+  CompressionCodec,
+  MessagePackCodec,
+  ProtobufCodec,
+  ProxyProtocolHandler,
 } from './codec/index.ts'
 export type {
+  DecoderOptions,
+  DelimiterOptions,
+  LengthFieldLength,
+  LengthFieldOptions,
+  LineOptions,
+  PrependerOptions,
   ContentSource,
   FrameSource,
   FullHttpMessage,
@@ -226,7 +175,79 @@ export type {
   WebSocketOpcodeValue,
   WebSocketProtocolOptions,
   WebSocketServerOptions,
+  BinaryCodecOptions,
+  CompressionAlgorithm,
+  CompressionOptions,
+  MessagePacker,
+  ProtobufType,
+  ProxyAddress,
+  ProxyProtocolOptions,
 } from './codec/index.ts'
+export {
+  ChannelTrafficShapingHandler,
+  GlobalTrafficShapingHandler,
+  IdleStateEvent,
+  IdleStateHandler,
+  LoggingHandler,
+  MetricsHandler,
+  OffloadHandler,
+  ReadTimeoutError,
+  ReadTimeoutHandler,
+  WriteTimeoutError,
+  TrafficShapingHandler,
+  WriteTimeoutHandler,
+  EventLoopMonitor,
+  OverloadHandler,
+} from './handler/index.ts'
+export type {
+  IdleOptions,
+  IdleState,
+  MetricsOptions,
+  MetricsSnapshot,
+  OffloadOptions,
+  PrometheusOptions,
+  TrafficShapingOptions,
+  EventLoopMonitorOptions,
+  OverloadAction,
+  OverloadHandlerOptions,
+  OverloadSnapshot,
+} from './handler/index.ts'
+export {
+  DatagramBootstrap,
+  DatagramChannel,
+  DatagramPacket,
+} from './udp/index.ts'
+export type {
+  DatagramBindOptions,
+  DatagramConnectOptions,
+  PacketAddress,
+} from './udp/index.ts'
+export {
+  ReliableBootstrap,
+  PeerConnected,
+  PeerDisconnected,
+  ReliableHandler,
+  ReliableMessage,
+  ReliablePeer,
+  SendQueueFullError,
+} from './reliable/index.ts'
+export type {
+  EncryptionOptions,
+  KeyPair,
+  ReliableClient,
+  ReliableServer,
+  ReliableSettings,
+  Delivery,
+  DisconnectReason,
+  LaneOptions,
+  PeerState,
+  HandlerSnapshot,
+  PeerSnapshot,
+  PeerStats,
+  ReliableOptions,
+  ReliableRole,
+  SimulateOptions,
+} from './reliable/index.ts'
 export { Cluster, RestartPolicy } from './cluster/index.ts'
 export type {
   ClusterOptions,
@@ -298,51 +319,20 @@ export type {
   WorkerRequest,
   WorkerTask,
 } from './worker/index.ts'
-export { RingQueue } from './queue/index.ts'
-export type { RingQueueOptions } from './queue/index.ts'
-export {
-  BinaryCodec,
-  CompressionCodec,
-  MessagePackCodec,
-  ProtobufCodec,
-  ProxyProtocolHandler,
-} from './codec/index.ts'
-export type {
-  BinaryCodecOptions,
-  CompressionAlgorithm,
-  CompressionOptions,
-  MessagePacker,
-  ProtobufType,
-  ProxyAddress,
-  ProxyProtocolOptions,
-} from './codec/index.ts'
 export {
   WebSocketBootstrap,
   WebSocketChannel,
   WebSocketServer,
-} from './serve/index.ts'
+} from './websocket/index.ts'
 export type {
   UpgradeHandler,
   UpgradeVerdict,
   WebSocketBindOptions,
   WebSocketBootstrapOptions,
   WebSocketReloadOptions,
-} from './serve/index.ts'
+} from './websocket/index.ts'
 export { Shutdown } from './shutdown/index.ts'
 export type { ShutdownOptions, ShutdownTarget } from './shutdown/index.ts'
-export { EventLoopMonitor, OverloadHandler } from './overload/index.ts'
-export type {
-  EventLoopMonitorOptions,
-  OverloadAction,
-  OverloadHandlerOptions,
-  OverloadSnapshot,
-} from './overload/index.ts'
-export { ChannelPool } from './pool/index.ts'
-export type {
-  ChannelPoolOptions,
-  ChannelPoolStats,
-  PoolAcquireOptions,
-} from './pool/index.ts'
 export { ProbeServer } from './probe/index.ts'
 export type { ProbeCheck, ProbeServerOptions } from './probe/index.ts'
 export {

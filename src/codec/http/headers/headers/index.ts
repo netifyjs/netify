@@ -1,7 +1,15 @@
-import type { HeaderEntry } from '../entry/index.ts'
 import { HeaderSyntax } from '../syntax/index.ts'
-import type { HeaderValue } from '../value/index.ts'
 import { HeaderWire } from '../wire/index.ts'
+
+/**
+ * One header as a name and value pair
+ */
+export type HeaderEntry = readonly [name: string, value: string]
+
+/**
+ * Numbers are fine too, they get turned into strings
+ */
+export type HeaderValue = string | number
 
 /**
  * HTTP headers that keep their order, ignore case and allow repeats

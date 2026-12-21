@@ -1,6 +1,0 @@
-export { Bootstrap } from './bootstrap/index.ts'
-export type { ConnectCallOptions } from './call/index.ts'
-export type { ConnectOptions } from './connect/index.ts'
-export type { ClientOptions } from './options/index.ts'
-export type { TcpConnectOptions } from './tcp/index.ts'
-export type { UnixConnectOptions } from './unix/index.ts'

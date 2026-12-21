@@ -1,4 +1,4 @@
-import { ServerBootstrap } from '../../../src/bootstrap/index.ts'
+import { ServerBootstrap } from '../../../src/tcp/index.ts'
 
 const server = await new ServerBootstrap()
   .childHandler((): void => {

@@ -1,5 +1,4 @@
 import type { Socket, UnixSocketListener } from 'bun'
-
 import { deserialize, serialize } from 'bun:jsc'
 
 import type { ShardMessage } from '../../../src/shard/envelope/index.ts'

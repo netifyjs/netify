@@ -1,12 +1,11 @@
 import { Socket } from 'node:dgram'
-
 import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
 
 import {
   DatagramBootstrap,
   type DatagramChannel,
   DatagramPacket,
-} from '../../../../src/datagram/index.ts'
+} from '../../../../src/udp/index.ts'
 import { Runtime } from '../../../../src/runtime/index.ts'
 import { MemoryLogger } from '../../../fixtures/logger/index.ts'
 

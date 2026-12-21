@@ -1,5 +1,5 @@
-export { WebSocketFrame } from './base/index.ts'
-export type { FrameSource } from './base/index.ts'
+export { WebSocketFrame } from './frame/index.ts'
+export type { FrameSource } from './source/index.ts'
 export { BinaryWebSocketFrame } from './binary/index.ts'
 export { CloseWebSocketFrame } from './close/index.ts'
 export { ContinuationWebSocketFrame } from './continuation/index.ts'

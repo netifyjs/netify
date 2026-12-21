@@ -1,5 +1,7 @@
-import { TrafficShapingHandler } from '../handler/index.ts'
-import type { TrafficShapingOptions } from '../options/index.ts'
+import {
+  TrafficShapingHandler,
+  type TrafficShapingOptions,
+} from '../handler/index.ts'
 
 /**
  * Shapes every channel it's added to against one shared limit

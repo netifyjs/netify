@@ -1,6 +1,6 @@
 import { ByteBuf } from '../../../../buffer/index.ts'
 import { WebSocketCloseStatus } from '../../status/index.ts'
-import { WebSocketFrame } from '../base/index.ts'
+import { WebSocketFrame } from '../index.ts'
 import { WebSocketOpcode } from '../opcode/index.ts'
 
 /**

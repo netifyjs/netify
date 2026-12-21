@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
 import { SlotTable } from '../../../../src/index.ts'
-import type { SlotAnswer } from '../../../../src/shard/slots/owners/answer/index.ts'
+import type { SlotAnswer } from '../../../../src/shard/slots/answer/index.ts'
 import type { LogEntry } from '../../../fixtures/logger/index.ts'
 import { Roster } from '../../../fixtures/roster/index.ts'
 import { LocalShards } from '../../../fixtures/shards/index.ts'

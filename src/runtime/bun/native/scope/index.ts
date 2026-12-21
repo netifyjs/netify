@@ -1,5 +1,13 @@
-import type { NativeBunWorkerConstructor } from '../factory/index.ts'
 import type { BunWorkerMessageEvent } from '../message/index.ts'
+import type { NativeBunWorker } from '../worker/index.ts'
+
+/**
+ * Constructor for a native Bun Web Worker
+ */
+export type NativeBunWorkerConstructor = new (
+  script: string | URL,
+  options?: Readonly<Record<string, unknown>>,
+) => NativeBunWorker
 
 /**
  * Worker globals inside a Bun thread

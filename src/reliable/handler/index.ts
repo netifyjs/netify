@@ -1,6 +1,6 @@
 export type { EncryptionOptions } from './encryption/index.ts'
 export { ReliableHandler } from './handler/index.ts'
-export type { ReliableOptions } from './options/index.ts'
+export type { ReliableOptions } from './handler/index.ts'
 export type { ReliableRole } from './role/index.ts'
 export type { SimulateOptions } from './simulate/index.ts'
-export type { HandlerSnapshot } from './snapshot/index.ts'
+export type { HandlerSnapshot } from './counters/index.ts'

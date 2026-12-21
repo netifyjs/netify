@@ -1,3 +1,2 @@
-export type { HeaderEntry } from './entry/index.ts'
+export type { HeaderEntry, HeaderValue } from './headers/index.ts'
 export { HttpHeaders } from './headers/index.ts'
-export type { HeaderValue } from './value/index.ts'

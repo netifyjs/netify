@@ -1,15 +1,34 @@
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../../../channel/handler/duplex/index.ts'
 import type { RuntimeTimeout } from '../../../../runtime/types/index.ts'
-import { HeadDeadline } from '../../decoder/deadline/deadline/index.ts'
-import type { HttpDecoderOptions } from '../../decoder/object/options/index.ts'
+import { HeadDeadline } from '../../decoder/deadline/index.ts'
+import type { HttpDecoderOptions } from '../../decoder/options/index.ts'
 import type { HttpRequestDecoder } from '../../decoder/request/index.ts'
 import { HttpResponseEncoder } from '../../encoder/response/index.ts'
 import { FullHttpResponse } from '../../message/full/response/index.ts'
 import { LastHttpContent } from '../../message/last/index.ts'
 import { HttpResponse } from '../../message/response/index.ts'
 import { ServerRequestDecoder } from '../decoder/index.ts'
-import type { HttpServerCodecOptions } from '../options/index.ts'
+
+/**
+ * Server codec settings
+ */
+export type HttpServerCodecOptions = HttpDecoderOptions & {
+  /**
+   * Answer bad requests before closing, on by default
+   */
+  readonly answerBadRequests?: boolean
+
+  /**
+   * Milliseconds an idle keep-alive connection stays open between requests, 0 for off
+   */
+  readonly keepAliveTimeout?: number
+
+  /**
+   * Responses served on one connection before closing, 0 for unlimited
+   */
+  readonly maxRequestsPerConnection?: number
+}
 
 /**
  * Server side HTTP in one handler, requests in and responses out

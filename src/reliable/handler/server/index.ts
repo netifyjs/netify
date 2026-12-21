@@ -1,5 +1,5 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
-import type { PacketAddress } from '../../../datagram/packet/index.ts'
+import type { PacketAddress } from '../../../udp/packet/index.ts'
 import type { PacketCipher } from '../../cipher/index.ts'
 import { CookieJar } from '../../cookie/index.ts'
 import {

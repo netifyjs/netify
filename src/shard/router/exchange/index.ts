@@ -1,11 +1,24 @@
 import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
-import type { ShardRouteOptions } from '../call/index.ts'
-import type { RouteHandler } from '../handler/index.ts'
-import type { ShardRouterOptions } from '../options/index.ts'
+import type {
+  ShardRouteOptions,
+  ShardRouterOptions,
+} from '../dispatch/index.ts'
 import type { RouteOwners } from '../owners/index.ts'
 import type { RouteReply } from '../reply/index.ts'
 import { RouteWire } from '../wire/index.ts'
+
+/**
+ * Handles a key-routed request on the owning shard
+ * @param data request payload
+ * @param from shard that sent the request
+ * @param key string form of the routed key
+ */
+export type RouteHandler<T = unknown, R = unknown> = (
+  data: T,
+  from: number,
+  key: string,
+) => R | Promise<R>
 
 /**
  * Coordinates key-routed request handlers and retrying RPC dispatch across shards

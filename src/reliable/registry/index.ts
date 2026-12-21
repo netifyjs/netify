@@ -1,4 +1,4 @@
-import type { PacketAddress } from '../../datagram/packet/index.ts'
+import type { PacketAddress } from '../../udp/packet/index.ts'
 import type { ReliablePeer } from '../peer/index.ts'
 import { SubnetTally } from '../subnet/index.ts'
 

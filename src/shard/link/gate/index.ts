@@ -1,4 +1,4 @@
-import { Admission } from '../../../bootstrap/admission/index.ts'
+import { Admission } from '../../../tcp/admission/index.ts'
 import type { Pipeline } from '../../../channel/pipeline/index.ts'
 import { LengthFieldBasedFrameDecoder } from '../../../codec/length/index.ts'
 

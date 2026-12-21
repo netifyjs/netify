@@ -2,7 +2,7 @@ import { ByteBuf } from '../../../../buffer/index.ts'
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { ByteToMessageDecoder } from '../../../decoder/index.ts'
 import { CorruptedFrameError } from '../../error/index.ts'
-import type { WebSocketFrame } from '../../frame/base/index.ts'
+import type { WebSocketFrame } from '../../frame/index.ts'
 import { BinaryWebSocketFrame } from '../../frame/binary/index.ts'
 import type { CloseWebSocketFrame } from '../../frame/close/index.ts'
 import { ContinuationWebSocketFrame } from '../../frame/continuation/index.ts'
@@ -13,9 +13,55 @@ import { TextWebSocketFrame } from '../../frame/text/index.ts'
 import { WebSocketCloseStatus } from '../../status/index.ts'
 import { WebSocketFrameValidator } from '../frame/index.ts'
 import type { FrameHead } from '../head/index.ts'
-import type { WebSocketDecoderOptions } from '../options/index.ts'
-import type { WebSocketFrameReceiver } from '../receiver/index.ts'
 import { WebSocketMask } from '../unmask/index.ts'
+
+/**
+ * Settings for WebSocketFrameDecoder
+ */
+export type WebSocketDecoderOptions = {
+  /**
+   * True on servers, since clients have to mask every frame
+   */
+  readonly expectMaskedFrames: boolean
+
+  /**
+   * Payloads over this many bytes close with 1009, 64 KiB by default
+   */
+  readonly maxFramePayloadLength?: number
+
+  /**
+   * Cumulative bytes allowed across fragmented messages, 16x frame cap by default
+   */
+  readonly maxMessagePayloadLength?: number
+
+  /**
+   * Maximum fragments in one message, 1024 by default, 0 for unlimited
+   */
+  readonly maxFragments?: number
+
+  /**
+   * Unmask and slice frames in the read buffer, on by default
+   */
+  readonly inPlace?: boolean
+}
+
+/**
+ * Direct callback receiving decoded RFC 6455 frame slices
+ * @param opcode four bit frame opcode
+ * @param finalFragment whether the FIN bit is set
+ * @param bytes backing payload array
+ * @param start first payload byte offset
+ * @param length payload byte count
+ * @param ascii whether every byte is already proven to be 7-bit ASCII
+ */
+export type WebSocketFrameReceiver = (
+  opcode: number,
+  finalFragment: boolean,
+  bytes: Uint8Array,
+  start: number,
+  length: number,
+  ascii: boolean,
+) => void
 
 /**
  * Reads RFC 6455 frames off the wire and unmasks them

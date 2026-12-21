@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { ServerBootstrap } from '../../../src/bootstrap/index.ts'
+import { ServerBootstrap } from '../../../src/tcp/index.ts'
 import { Channel } from '../../../src/channel/index.ts'
 import { Gateway, ShardLink } from '../../../src/shard/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'

@@ -4,7 +4,7 @@ import type { Outcome } from '../../../channel/handler/index.ts'
 import {
   DatagramPacket,
   type PacketAddress,
-} from '../../../datagram/packet/index.ts'
+} from '../../../udp/packet/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { type KeyPair, KeyExchange } from '../../cipher/index.ts'
 import { readUint32 } from '../../handshake/index.ts'
@@ -15,17 +15,138 @@ import { Receipt, type ReliablePeer } from '../../peer/index.ts'
 import { PeerRegistry } from '../../registry/index.ts'
 import { Terms } from '../../terms/index.ts'
 import { ClientHandshake } from '../client/index.ts'
-import { HandlerCounters } from '../counters/index.ts'
+import { HandlerCounters, type HandlerSnapshot } from '../counters/index.ts'
 import { PeerFactory } from '../factory/index.ts'
 import type { Handshake } from '../handshake/index.ts'
 import { PeerLifecycle } from '../lifecycle/index.ts'
-import type { ReliableOptions } from '../options/index.ts'
 import { PeerScheduler } from '../scheduler/index.ts'
 import { ServerHandshake } from '../server/index.ts'
 import { HandlerSettings } from '../settings/index.ts'
-import type { HandlerSnapshot } from '../snapshot/index.ts'
 import { PacketTransport } from '../transport/index.ts'
 import { RestingWheel } from '../wheel/index.ts'
+import type { EncryptionOptions } from '../encryption/index.ts'
+import type { ReliableRole } from '../role/index.ts'
+import type { SimulateOptions } from '../simulate/index.ts'
+
+/**
+ * Settings for ReliableHandler
+ */
+export type ReliableOptions = {
+  /**
+   * Server waits for peers, client connects to one
+   */
+  readonly role: ReliableRole
+
+  /**
+   * Target server address for client connections
+   */
+  readonly server?: PacketAddress
+
+  /**
+   * Lane settings, the same on both ends, reliable ordered then unreliable by default
+   */
+  readonly lanes?: readonly LaneOptions[]
+
+  /**
+   * Biggest packet sent
+   */
+  readonly mtu?: number
+
+  /**
+   * Drop a peer after this many ms of silence, 10 seconds by default
+   */
+  readonly timeout?: number
+
+  /**
+   * Send an empty packet after this many ms without sending, 1 second by default
+   */
+  readonly keepalive?: number
+
+  /**
+   * How often resends, acks and timeouts are checked, 10 ms by default
+   */
+  readonly tick?: number
+
+  /**
+   * Longest a lone ack waits for company in ms, 1 by default
+   */
+  readonly ackDelay?: number
+
+  /**
+   * Peers allowed at once, 4096 by default
+   */
+  readonly maxPeers?: number
+
+  /**
+   * Peers allowed from one host, or one /64 for IPv6, 64 by default
+   */
+  readonly maxPeersPerAddress?: number
+
+  /**
+   * Biggest message after joining fragments, 256 KiB by default
+   */
+  readonly maxMessageSize?: number
+
+  /**
+   * Bytes queued per lane before send throws, each message counting 64 more, 4 MiB by default
+   */
+  readonly maxQueuedBytes?: number
+
+  /**
+   * Sends of one message before giving up on the peer, 64 by default
+   */
+  readonly maxResends?: number
+
+  /**
+   * Reliable messages in flight per lane, 1024 by default
+   */
+  readonly window?: number
+
+  /**
+   * Halve the window on loss and grow it back on acks, off by default
+   */
+  readonly congestion?: boolean
+
+  /**
+   * Bytes per second sent to each peer, no limit by default
+   */
+  readonly maxSendRate?: number
+
+  /**
+   * Paces new sends to the path's delivery rate
+   */
+  readonly pacing?: boolean
+
+  /**
+   * Encrypt data packets, both ends have to agree, off by default
+   */
+  readonly encryption?: boolean | EncryptionOptions
+
+  /**
+   * Fake loss and lag, off by default
+   */
+  readonly simulate?: SimulateOptions
+
+  /**
+   * Early admission filter checked on new remote addresses before issuing cookies
+   */
+  readonly admit?: (address: string) => boolean
+
+  /**
+   * Inbound data packets per second allowed per peer, 0 for unlimited
+   */
+  readonly maxPacketsPerSecond?: number
+
+  /**
+   * Forged packets before an encrypted peer is dropped, no limit by default
+   */
+  readonly maxAuthFailures?: number
+
+  /**
+   * Outbound stateless challenge packets per second across all peers, 0 for unlimited
+   */
+  readonly maxChallengesPerSecond?: number
+}
 
 /**
  * Reliable UDP on a DatagramChannel, turns packets into ReliableMessages and back

@@ -4,10 +4,31 @@ import type {
   RuntimeXmlDocument,
   RuntimeXmlValue,
 } from '../../../types/index.ts'
-import { XmlSafety } from '../../../xml/safety/index.ts'
-import type { EksmlParserModule } from '../module/index.ts'
+import { XmlSafety } from '../../../xml/index.ts'
 import type { EksmlNode } from '../node/index.ts'
-import type { XmlParseState } from '../state/index.ts'
+
+/**
+ * Shape of the @eksml/xml parser module
+ */
+export type EksmlParserModule = {
+  /**
+   * Parses XML into a tree of element and text nodes
+   */
+  readonly parse: (
+    text: string,
+    options?: Readonly<Record<string, unknown>>,
+  ) => readonly (EksmlNode | string)[]
+}
+
+/**
+ * Mutable element counter for one XML parse pass
+ */
+export type XmlParseState = {
+  /**
+   * Converted element nodes so far
+   */
+  nodes: number
+}
 
 /**
  * Parses XML documents on Node with @eksml/xml

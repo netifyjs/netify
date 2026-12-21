@@ -11,7 +11,7 @@ import {
   BinaryWebSocketFrame,
   TextWebSocketFrame,
 } from '../../../src/codec/index.ts'
-import { DatagramPacket } from '../../../src/datagram/index.ts'
+import { DatagramPacket } from '../../../src/udp/index.ts'
 import {
   ChannelTrafficShapingHandler,
   GlobalTrafficShapingHandler,

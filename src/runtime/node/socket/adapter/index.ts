@@ -1,5 +1,5 @@
-import { Buffer } from 'node:buffer'
 import type * as net from 'node:net'
+import { Buffer } from 'node:buffer'
 
 import { RuntimeBytesHelper } from '../../../bytes/index.ts'
 import type { RuntimeSocket } from '../../../types/index.ts'

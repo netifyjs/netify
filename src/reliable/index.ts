@@ -44,9 +44,8 @@ export {
   ReliableMessage,
 } from './message/index.ts'
 export type { DisconnectReason } from './message/index.ts'
-export { ReliablePeer } from './peer/index.ts'
+export { ReliablePeer, Receipt } from './peer/index.ts'
 export { PeerRegistry } from './registry/index.ts'
-export { Receipt } from './peer/index.ts'
 export type {
   PeerOptions,
   PeerSnapshot,

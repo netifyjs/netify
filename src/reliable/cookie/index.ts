@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 
-import type { PacketAddress } from '../../datagram/packet/index.ts'
+import type { PacketAddress } from '../../udp/packet/index.ts'
 import { Runtime } from '../../runtime/index.ts'
 import { cookieSize } from '../packet/index.ts'
 import { SubnetTally } from '../subnet/index.ts'

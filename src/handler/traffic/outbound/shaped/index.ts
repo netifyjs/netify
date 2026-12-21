@@ -4,12 +4,40 @@ import type {
   OutboundLimits,
 } from '../../../../channel/outbound/index.ts'
 import { QueueFullError } from '../../../../channel/outbound/error/index.ts'
-import { RingQueue } from '../../../../queue/index.ts'
+import { RingQueue } from '../../../../buffer/queue/index.ts'
 import type { RuntimeTimeout } from '../../../../runtime/types/index.ts'
 import { TokenBucket } from '../../bucket/index.ts'
-import type { ShapingFailure } from '../failure/index.ts'
-import type { HeldWrite } from '../held/index.ts'
 import { ShapedMessage } from '../message/index.ts'
+
+/**
+ * Hears about a held write that failed to go out
+ */
+export type ShapingFailure = (error: unknown) => void
+
+/**
+ * A write waiting for its turn
+ */
+export type HeldWrite = {
+  /**
+   * What to send
+   */
+  readonly message: unknown
+
+  /**
+   * Raw bytes taken from the rate bucket
+   */
+  readonly size: number
+
+  /**
+   * Pending bytes accounted toward heldBytes, at least 1
+   */
+  readonly accounted: number
+
+  /**
+   * Release time from performance.now()
+   */
+  readonly due: number
+}
 
 /**
  * Outbound side that holds writes back to a byte rate, counting them as queued

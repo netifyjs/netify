@@ -1,12 +1,73 @@
-import { ConsoleLogger } from '../../../logger/index.ts'
+import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Channel } from '../../../channel/index.ts'
-import { SlowConsumerGuard } from '../../../channel/group/slow/index.ts'
+import {
+  SlowConsumerGuard,
+  type SlowConsumerOptions,
+} from '../../../channel/group/slow/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import { LocalSubscriptions } from '../local/index.ts'
-import type { GatewayOptions } from '../options/index.ts'
 import { RemoteDirectory } from '../remote/index.ts'
-import type { GatewayStats } from '../stats/index.ts'
+
+/**
+ * Settings for a shard gateway
+ */
+export type GatewayOptions = {
+  /**
+   * Backpressure policy for unwritable local channels
+   */
+  readonly slowConsumer?: SlowConsumerOptions
+
+  /**
+   * Maximum distinct local topics allowed, 0 for unlimited
+   */
+  readonly maxTopics?: number
+
+  /**
+   * Maximum topics one local channel may join, 0 for unlimited
+   */
+  readonly maxTopicsPerChannel?: number
+
+  /**
+   * Topics tracked per remote shard before it gets every publish, 65536 by default and 0 for unlimited
+   */
+  readonly maxRemoteTopicsPerShard?: number
+
+  /**
+   * Hears about shards with too many topics, the console by default
+   */
+  readonly logger?: Logger
+}
+
+/**
+ * Counts since the gateway was made
+ */
+export type GatewayStats = {
+  /**
+   * Topics with local subscribers
+   */
+  readonly topics: number
+
+  /**
+   * Subscribed local channels
+   */
+  readonly channels: number
+
+  /**
+   * Publishes made on this shard
+   */
+  readonly published: number
+
+  /**
+   * Frames written to local channels
+   */
+  readonly delivered: number
+
+  /**
+   * Frames dropped for unwritable local channels
+   */
+  readonly dropped: number
+}
 
 /**
  * Topics whose subscribers can live on any shard

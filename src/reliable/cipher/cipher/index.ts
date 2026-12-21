@@ -7,7 +7,21 @@ import {
 
 import { dataHeaderSize } from '../../packet/index.ts'
 import { ReplayWindow } from '../../replay/index.ts'
-import type { SessionKeys } from '../session/index.ts'
+
+/**
+ * Keys for one end of a session
+ */
+export type SessionKeys = {
+  /**
+   * Encrypts outgoing packets
+   */
+  readonly send: Buffer
+
+  /**
+   * Decrypts incoming packets
+   */
+  readonly receive: Buffer
+}
 
 /**
  * Counter bytes plus the auth tag

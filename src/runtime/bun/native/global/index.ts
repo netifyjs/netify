@@ -1,9 +1,25 @@
-import type { NativeBunCryptoHasher } from '../hasher/index.ts'
 import type { NativeBunListener } from '../listener/index.ts'
 import type { NativeBunServer } from '../server/index.ts'
 import type { NativeBunSocket } from '../socket/index.ts'
 import type { NativeBunSubprocess } from '../subprocess/index.ts'
 import type { NativeBunUdpSocket } from '../udp/index.ts'
+
+/**
+ * Structural shape of Bun.CryptoHasher
+ */
+export type NativeBunCryptoHasher = {
+  /**
+   * Feeds bytes or text into the hash
+   * @param input string or bytes to hash
+   */
+  update(input: string | Uint8Array): NativeBunCryptoHasher
+
+  /**
+   * Produces a digest in the chosen encoding or target buffer
+   * @param encoding output encoding or destination buffer
+   */
+  digest(encoding?: 'base64' | 'hex' | Uint8Array): string | Uint8Array
+}
 
 /**
  * Structural shape of the global Bun namespace

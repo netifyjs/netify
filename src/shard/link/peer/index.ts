@@ -3,7 +3,23 @@ import type { Channel } from '../../../channel/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import type { LinkCipher } from '../../cipher/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
-import type { LinkFrame } from '../frame/index.ts'
+
+/**
+ * Something waiting for a connection before it becomes a frame
+ */
+export type LinkFrame =
+  | {
+      /**
+       * Messages that go out together
+       */
+      readonly messages: readonly ShardMessage[]
+    }
+  | {
+      /**
+       * Relayed records with their kind in front
+       */
+      readonly relayed: Uint8Array
+    }
 
 /**
  * A connection to another shard, or one being made

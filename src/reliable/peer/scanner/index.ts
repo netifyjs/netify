@@ -1,9 +1,13 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Deliver, Lane } from '../../lane/index.ts'
 import { fragmentFlag } from '../../packet/index.ts'
-import type { Arrival } from '../arrival/index.ts'
 import type { ReceiptKind } from '../kind/index.ts'
 import { Receipt } from '../receipt/index.ts'
+
+/**
+ * Gets each message with the lane it came in on
+ */
+export type Arrival = (lane: number, content: ByteBuf) => void
 
 /**
  * Inbound packet message header validator and lane dispatcher

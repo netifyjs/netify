@@ -1,9 +1,7 @@
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { type Flushable, FlushScheduler } from '../../flush/index.ts'
 import type { Transport } from '../../transport/contract/index.ts'
-import type { CorkTransport } from '../../transport/cork/index.ts'
 import type { OwnedTransport } from '../../transport/owned/index.ts'
-import type { RangeTransport } from '../../transport/range/index.ts'
 import type { StagingArena } from '../arena/index.ts'
 import type { Outbound } from '../contract/index.ts'
 import { QueueFullError } from '../error/index.ts'
@@ -11,6 +9,34 @@ import type { OutboundEvents } from '../events/index.ts'
 import type { OutboundLimits } from '../limits/index.ts'
 import type { FlushWaiter } from '../waiter/index.ts'
 import { FlushWaiters } from '../waiters/index.ts'
+
+/**
+ * Transport guaranteed to expose cork and uncork
+ */
+export type CorkTransport = Transport & {
+  /**
+   * Buffers subsequent writes into one syscall batch
+   */
+  cork(): void
+
+  /**
+   * Flushes a buffered batch of writes
+   */
+  uncork(): void
+}
+
+/**
+ * Transport guaranteed to expose writeRange
+ */
+export type RangeTransport = Transport & {
+  /**
+   * Sends part of an array without making a view of it
+   * @param bytes the array
+   * @param offset where to start
+   * @param length how many bytes
+   */
+  writeRange(bytes: Uint8Array, offset: number, length: number): number
+}
 
 /**
  * Bytes waiting for a stream socket, in order

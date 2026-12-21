@@ -1,6 +1,20 @@
 import { ConsoleLogger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
-import type { SharedMessage } from '../message/index.ts'
+
+/**
+ * Message carrying shared memory into a worker thread
+ */
+export type SharedMessage = {
+  /**
+   * Tags the message
+   */
+  readonly kind: 'netify:shared'
+
+  /**
+   * Shared memory buffer
+   */
+  readonly buffer: SharedArrayBuffer
+}
 
 /**
  * Control messages exchanged between WorkerGroup and its threads

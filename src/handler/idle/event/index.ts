@@ -1,4 +1,4 @@
-import type { IdleState } from '../state/index.ts'
+import type { IdleState } from '../tracker/index.ts'
 
 /**
  * What userEventTriggered gets for a passed timeout

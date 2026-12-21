@@ -1,13 +1,56 @@
 import { isNewer } from '../../packet/index.ts'
 import type { Deliver } from '../deliver/index.ts'
 import type { Delivery } from '../delivery/index.ts'
-import type { LaneLimits } from '../limits/index.ts'
-import type { LaneOptions } from '../options/index.ts'
 import { OrderedReceiver } from '../ordered/index.ts'
 import type { Outgoing } from '../outgoing/index.ts'
 import { messageOverhead } from '../overhead/index.ts'
 import { LaneSender } from '../sender/index.ts'
 import { UnorderedReceiver } from '../unordered/index.ts'
+
+/**
+ * Caps on what a lane holds
+ */
+export type LaneLimits = {
+  /**
+   * Ids that can be in flight or held at once
+   */
+  readonly window: number
+
+  /**
+   * Biggest message after joining fragments
+   */
+  readonly maxMessageSize: number
+
+  /**
+   * Most bytes of unfinished messages
+   */
+  readonly maxHeldBytes: number
+}
+
+/**
+ * Settings for one lane
+ */
+export type LaneOptions = {
+  /**
+   * Delivery guarantee for everything sent on this lane
+   */
+  readonly delivery: Delivery
+
+  /**
+   * Queue cap override in bytes for this lane
+   */
+  readonly maxQueuedBytes?: number
+
+  /**
+   * Resend cap override for this lane
+   */
+  readonly maxResends?: number
+
+  /**
+   * Outgoing packing priority, higher values pack first, 0 by default
+   */
+  readonly priority?: number
+}
 
 /**
  * One lane's send queue and receive state for one peer

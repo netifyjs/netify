@@ -1,4 +1,4 @@
-import type { ShardLinkStats } from '../stats/index.ts'
+import type { ShardLinkStats } from '../hub/index.ts'
 
 /**
  * Running totals behind the stats

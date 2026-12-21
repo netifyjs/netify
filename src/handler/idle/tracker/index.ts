@@ -1,4 +1,7 @@
-import type { IdleState } from '../state/index.ts'
+/**
+ * Reads only, writes only, or neither
+ */
+export type IdleState = 'reader' | 'writer' | 'all'
 
 /**
  * Tracks read and write activity timestamps and first-idle flags

@@ -1,8 +1,22 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import { BinaryWebSocketFrame } from '../../../codec/websocket/frame/binary/index.ts'
 import { TextWebSocketFrame } from '../../../codec/websocket/frame/text/index.ts'
-import { DatagramPacket } from '../../../datagram/packet/index.ts'
-import type { PreservedMessage } from '../preserved/index.ts'
+import { DatagramPacket } from '../../../udp/packet/index.ts'
+
+/**
+ * Message held across asynchronous deferral and whether it needs release
+ */
+export type PreservedMessage = {
+  /**
+   * Message to deliver or pass to the pool
+   */
+  readonly value: unknown
+
+  /**
+   * Whether value holds an extra pooled reference
+   */
+  readonly retained: boolean
+}
 
 /**
  * Retains, copies and releases pooled inbound messages across worker deferral

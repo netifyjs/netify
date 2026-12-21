@@ -1,7 +1,16 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { RingBinding } from '../binding/index.ts'
 import { RingLayout } from '../layout/index.ts'
-import type { SharedRingOptions } from '../options/index.ts'
+
+/**
+ * Settings for a shared memory ring buffer
+ */
+export type SharedRingOptions = {
+  /**
+   * Data region size in bytes, rounded up to a power of two
+   */
+  readonly capacity?: number
+}
 
 /**
  * Lock-free single-producer single-consumer byte-frame ring over shared memory

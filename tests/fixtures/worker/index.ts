@@ -1,4 +1,4 @@
-import { ServerBootstrap } from '../../../src/bootstrap/index.ts'
+import { ServerBootstrap } from '../../../src/tcp/index.ts'
 import { ByteBuf } from '../../../src/buffer/index.ts'
 import {
   InboundHandlerAdapter,

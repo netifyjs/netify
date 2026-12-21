@@ -2,11 +2,71 @@ import type { Transferable } from 'node:worker_threads'
 
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
-import { RingQueue } from '../../../queue/index.ts'
+import { RingQueue } from '../../../buffer/queue/index.ts'
 import type { WorkerPool } from '../../../worker/pool/manager/index.ts'
-import type { OffloadOptions } from '../options/index.ts'
 import { MessageRetainer } from '../retain/index.ts'
-import type { OffloadStep } from '../step/index.ts'
+
+/**
+ * What a queued step hands on
+ */
+export type StepKind = 'read' | 'complete' | 'inactive' | 'error'
+
+/**
+ * Settings for handing work to a pool
+ */
+export type OffloadOptions<I, O> = {
+  /**
+   * The worker threads that do the work
+   */
+  readonly pool: WorkerPool<I, O>
+
+  /**
+   * Picks the messages worth sending off, the rest pass straight through
+   * @param message whatever came in
+   */
+  readonly accepts: (message: unknown) => message is I
+
+  /**
+   * Jobs one connection can have running before reads pause, 16 by default
+   */
+  readonly maxInFlight?: number
+
+  /**
+   * Picks the buffers to move to the thread rather than copy
+   * @param message a job's input
+   */
+  readonly transfer?: (message: I) => readonly Transferable[]
+}
+
+/**
+ * One thing waiting its turn to go down the pipeline
+ */
+export type OffloadStep = {
+  /**
+   * What it hands on
+   */
+  kind: StepKind
+
+  /**
+   * The message or error, once known
+   */
+  value: unknown
+
+  /**
+   * Whether it can go now
+   */
+  ready: boolean
+
+  /**
+   * Whether it came from the pool
+   */
+  readonly job: boolean
+
+  /**
+   * Whether value is a pooled ByteBuf retained by this handler
+   */
+  readonly retained: boolean
+}
 
 /**
  * Runs heavy work on worker threads and passes results on in arrival order

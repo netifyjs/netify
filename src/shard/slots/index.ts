@@ -1,10 +1,7 @@
 export { SlotBalancer } from './balancer/index.ts'
-export type {
-  SlotBalancerOptions,
-  SlotLoad,
-  SlotShift,
-} from './balancer/index.ts'
+export type { SlotLoad } from './load/index.ts'
+export type { SlotBalancerOptions, SlotShift } from './balancer/index.ts'
 export type { SlotMover } from './mover/index.ts'
-export { ShardSlots } from './owners/index.ts'
-export type { ShardSlotsOptions, ShardSlotsStats } from './owners/index.ts'
+export { ShardSlots } from './manager/index.ts'
+export type { ShardSlotsOptions, ShardSlotsStats } from './manager/index.ts'
 export { SlotTable } from './table/index.ts'

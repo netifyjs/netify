@@ -1,9 +1,9 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
-import { DatagramChannel } from '../../../datagram/channel/index.ts'
+import { DatagramChannel } from '../../../udp/channel/index.ts'
 import {
   DatagramPacket,
   type PacketAddress,
-} from '../../../datagram/packet/index.ts'
+} from '../../../udp/packet/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { CookieJar } from '../../cookie/index.ts'
 import { disconnectPacket, writeUint32 } from '../../handshake/index.ts'

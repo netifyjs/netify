@@ -1,5 +1,5 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
-import type { PacketAddress } from '../../../datagram/packet/index.ts'
+import type { PacketAddress } from '../../../udp/packet/index.ts'
 import type { ReliablePeer } from '../../peer/index.ts'
 
 /**

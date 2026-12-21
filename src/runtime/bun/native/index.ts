@@ -1,13 +1,13 @@
 export type { BunWorkerErrorEvent } from './error/index.ts'
-export type { NativeBunWorkerConstructor } from './factory/index.ts'
-export type { BunGlobal } from './global/index.ts'
-export type { NativeBunSocketHandler } from './handler/index.ts'
-export type { NativeBunCryptoHasher } from './hasher/index.ts'
-export type { BunJscModule } from './jsc/index.ts'
+export type {
+  NativeBunWorkerConstructor,
+  BunWorkerGlobal,
+} from './scope/index.ts'
+export type { BunGlobal, NativeBunCryptoHasher } from './global/index.ts'
+export type { NativeBunSocketHandler } from '../socket/index.ts'
+export type { BunJscModule, BunModule } from '../runtime/index.ts'
 export type { NativeBunListener } from './listener/index.ts'
 export type { BunWorkerMessageEvent } from './message/index.ts'
-export type { BunModule } from './module/index.ts'
-export type { BunWorkerGlobal } from './scope/index.ts'
 export type { NativeBunServer } from './server/index.ts'
 export type { NativeBunSocket } from './socket/index.ts'
 export type { NativeBunSubprocess } from './subprocess/index.ts'

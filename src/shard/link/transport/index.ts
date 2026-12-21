@@ -1,4 +1,4 @@
-import { Bootstrap } from '../../../bootstrap/client/index.ts'
+import { Bootstrap } from '../../../tcp/client/index.ts'
 import type { Channel } from '../../../channel/index.ts'
 import type { LengthFieldBasedFrameDecoder } from '../../../codec/length/index.ts'
 import { LengthFieldPrepender } from '../../../codec/prepender/index.ts'

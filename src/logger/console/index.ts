@@ -1,7 +1,16 @@
 import type { Logger } from '../contract/index.ts'
 import type { LogFields } from '../fields/index.ts'
 import type { LogLevel } from '../level/index.ts'
-import type { ConsoleLoggerOptions } from '../options/index.ts'
+
+/**
+ * Settings for ConsoleLogger
+ */
+export type ConsoleLoggerOptions = {
+  /**
+   * Lowest level printed, info by default
+   */
+  readonly level?: LogLevel
+}
 
 /**
  * Fallback logger for setups without pino

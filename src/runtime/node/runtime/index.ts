@@ -1,7 +1,7 @@
-import { createHash, createHmac } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import * as v8 from 'node:v8'
 import * as zlib from 'node:zlib'
+import { createHash, createHmac } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 
 import { RuntimeBytesHelper } from '../../bytes/index.ts'
 import type {
@@ -121,7 +121,7 @@ export class NodeRuntime implements RuntimeAdapter {
     options: RuntimeServeWebSocketOptions<T>,
   ): Promise<RuntimeWebSocketServer<T>> {
     const { NodeWebSocketServer } =
-      await import('../../../serve/node/server/index.ts')
+      await import('../../../websocket/node/server/index.ts')
 
     return NodeWebSocketServer.start<T>(options)
   }

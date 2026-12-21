@@ -18,7 +18,7 @@ import {
 } from '../../src/index.ts'
 import { KeyExchange } from '../../src/reliable/cipher/index.ts'
 import { ReliableHandler } from '../../src/reliable/handler/index.ts'
-import { DatagramPacket } from '../../src/datagram/packet/index.ts'
+import { DatagramPacket } from '../../src/udp/packet/index.ts'
 
 /**
  * Deterministic generator for repeatable fuzz cases

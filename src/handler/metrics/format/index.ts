@@ -1,5 +1,19 @@
-import type { PrometheusOptions } from '../prometheus/index.ts'
 import type { MetricsReading } from '../reading/index.ts'
+
+/**
+ * Formatting options for Prometheus text output
+ */
+export type PrometheusOptions = {
+  /**
+   * Metric name prefix, netify by default
+   */
+  readonly prefix?: string
+
+  /**
+   * Static labels attached to every metric line
+   */
+  readonly labels?: Readonly<Record<string, string>>
+}
 
 /**
  * Formats metric readings into Prometheus text exposition output

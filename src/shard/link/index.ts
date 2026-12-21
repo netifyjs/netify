@@ -1,11 +1,13 @@
 export type { ShardBytesListener } from './bytes/index.ts'
-export type { ShardClosed } from './closed/index.ts'
+export type {
+  ShardClosed,
+  ShardListener,
+  ShardLinkOptions,
+  ShardLinkStats,
+} from './hub/index.ts'
 export type { ShardFence } from './fence/index.ts'
 export { ShardLink } from './hub/index.ts'
-export type { ShardListener } from './listener/index.ts'
 export type { ShardMembership } from './membership/index.ts'
-export type { ShardLinkOptions } from './options/index.ts'
 export type { ShardRelay } from './relay/index.ts'
 export type { ShardResponder } from './responder/index.ts'
-export type { ShardLinkStats } from './stats/index.ts'
 export type { ShardWatcher } from './watcher/index.ts'

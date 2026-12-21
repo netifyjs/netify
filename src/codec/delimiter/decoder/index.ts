@@ -3,8 +3,7 @@ import { BufferSearch } from '../../../buffer/search/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { ByteToMessageDecoder } from '../../decoder/base/index.ts'
 import { DecoderError } from '../../error/index.ts'
-import { DelimiterMatcher } from '../matcher/index.ts'
-import type { DelimiterOptions } from '../options/index.ts'
+import { DelimiterMatcher, type DelimiterOptions } from '../matcher/index.ts'
 
 /**
  * Cuts frames at whichever delimiter comes first

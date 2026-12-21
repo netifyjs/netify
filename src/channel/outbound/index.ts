@@ -1,6 +1,6 @@
 export { StagingArena } from './arena/index.ts'
 export type { Outbound } from './contract/index.ts'
-export type { OutboundDecorator } from './decorator/index.ts'
+export type { OutboundDecorator } from '../connection/index.ts'
 export { QueueFullError } from './error/index.ts'
 export type { OutboundEvents } from './events/index.ts'
 export type { OutboundFactory } from './factory/index.ts'

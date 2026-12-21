@@ -1,13 +1,27 @@
-import type { ServerChannel } from '../../bootstrap/listener/index.ts'
+import type { ServerChannel } from '../../tcp/listener/index.ts'
 import type { FullHttpRequest } from '../../codec/http/message/full/request/index.ts'
 import { HttpMethod } from '../../codec/http/method/index.ts'
-import type { EventLoopMonitor } from '../../overload/monitor/index.ts'
+import type { EventLoopMonitor } from '../../handler/overload/index.ts'
 import type { ShardLink } from '../../shard/link/index.ts'
 import type { ProbeCheck } from '../check/index.ts'
 import { ProbeMetrics } from '../metrics/index.ts'
-import type { ProbeServerOptions } from '../options/index.ts'
-import type { CheckOutcome } from '../outcome/index.ts'
+import type { ProbeServerOptions } from '../server/index.ts'
 import { ProbeReply } from '../reply/index.ts'
+
+/**
+ * Outcome of one custom readiness check
+ */
+export type CheckOutcome = {
+  /**
+   * Check name from options
+   */
+  readonly name: string
+
+  /**
+   * Whether the check succeeded within its deadline
+   */
+  readonly passed: boolean
+}
 
 /**
  * Evaluates probe routes, readiness checks and Prometheus metrics

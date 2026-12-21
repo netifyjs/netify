@@ -4,9 +4,67 @@ import { type Logger, ConsoleLogger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { RuntimeThread } from '../../../runtime/types/index.ts'
 import { WorkerScript } from '../../script/index.ts'
-import type { WorkerGroupOptions } from '../options/index.ts'
 import { WorkerProtocol } from '../protocol/index.ts'
-import type { WorkerGroupStats } from '../stats/index.ts'
+
+/**
+ * Settings for a group of server threads
+ */
+export type WorkerGroupOptions = {
+  /**
+   * Script each thread runs, usually a server binding with reusePort
+   */
+  readonly script: string | URL
+
+  /**
+   * How many threads, one per core by default
+   */
+  readonly workers?: number
+
+  /**
+   * Memory every thread can see, handed over as each one starts
+   */
+  readonly shared?: SharedArrayBuffer
+
+  /**
+   * Extra environment variables for each thread
+   */
+  readonly env?: Readonly<Record<string, string>>
+
+  /**
+   * Extra arguments passed into each thread
+   */
+  readonly argv?: readonly string[]
+
+  /**
+   * Restarts dead threads
+   */
+  readonly restart?: boolean
+
+  /**
+   * Milliseconds a stopping thread gets
+   */
+  readonly stopTimeout?: number
+
+  /**
+   * Told about dead threads
+   */
+  readonly logger?: Logger
+}
+
+/**
+ * Counts since the group started
+ */
+export type WorkerGroupStats = {
+  /**
+   * Threads running right now
+   */
+  readonly alive: number
+
+  /**
+   * Threads restarted after a crash
+   */
+  readonly restarts: number
+}
 
 /**
  * Runs server threads in one process, like Cluster but sharing memory

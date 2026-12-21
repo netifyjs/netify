@@ -1,7 +1,7 @@
 import type { ByteBuf } from '../../../../buffer/index.ts'
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { HttpDecoderError } from '../../decoder/error/index.ts'
-import type { HttpDecoderOptions } from '../../decoder/object/options/index.ts'
+import type { HttpDecoderOptions } from '../../decoder/options/index.ts'
 import { HttpRequestDecoder } from '../../decoder/request/index.ts'
 import type { HttpResponseEncoder } from '../../encoder/response/index.ts'
 import { FullHttpResponse } from '../../message/full/response/index.ts'

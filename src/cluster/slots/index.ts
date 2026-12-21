@@ -1,6 +1,6 @@
 import { Runtime } from '../../runtime/index.ts'
 import type { RuntimeProcess } from '../../runtime/types/index.ts'
-import type { ClusterOptions } from '../options/index.ts'
+import type { ClusterOptions } from '../manager/index.ts'
 import { RestartPolicy } from '../restart/index.ts'
 
 /**

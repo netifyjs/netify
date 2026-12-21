@@ -1,6 +1,25 @@
 import type { Deliver } from '../deliver/index.ts'
-import type { LanePiece } from '../piece/index.ts'
 import { LaneRing } from '../ring/index.ts'
+
+/**
+ * A fragment waiting on the rest
+ */
+export type LanePiece = {
+  /**
+   * Position in its message
+   */
+  readonly index: number
+
+  /**
+   * Fragments in the whole message
+   */
+  readonly count: number
+
+  /**
+   * The bytes
+   */
+  readonly payload: Uint8Array
+}
 
 /**
  * Reorder buffer and fragment assembler for reliable-ordered lanes

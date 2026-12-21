@@ -1,6 +1,6 @@
-import type { Buffer } from 'node:buffer'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
+import type { Buffer } from 'node:buffer'
 
 import type {
   RuntimeConnectOptions,

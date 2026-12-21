@@ -1,16 +1,71 @@
 import type { ShardLink } from '../../link/index.ts'
-import type { ShardRouteOptions } from '../call/index.ts'
-import type { ScatterHandler } from '../collector/index.ts'
-import { RouteCourier } from '../courier/index.ts'
-import { RouteExchange } from '../exchange/index.ts'
-import { ScatterFanout } from '../fanout/index.ts'
-import type { RouteHandler } from '../handler/index.ts'
-import type { RouteListener } from '../listener/index.ts'
-import type { ShardRouterOptions } from '../options/index.ts'
+import {
+  type ScatterHandler,
+  ScatterFanout,
+  type ScatterResult,
+  type ScatterOptions,
+} from '../fanout/index.ts'
+import { RouteCourier, type RouteListener } from '../courier/index.ts'
+import { RouteExchange, type RouteHandler } from '../exchange/index.ts'
 import { RouteOwners } from '../owners/index.ts'
-import type { ScatterResult } from '../result/index.ts'
-import type { ScatterOptions } from '../scatter/index.ts'
 import { RouteWire } from '../wire/index.ts'
+import type { ShardMap } from '../../map/index.ts'
+import type { ShardSlots } from '../../slots/index.ts'
+
+/**
+ * Per-call overrides for ShardRouter.ask
+ */
+export type ShardRouteOptions = {
+  /**
+   * Request timeout in milliseconds
+   */
+  readonly timeout?: number
+
+  /**
+   * Retry attempts after a moved reply
+   */
+  readonly retries?: number
+}
+
+/**
+ * Settings for ShardRouter
+ */
+export type ShardRouterOptions = {
+  /**
+   * Inter-shard transport link
+   */
+  readonly link: ShardLink
+
+  /**
+   * Dynamic slot ownership table, mutually exclusive with shards
+   */
+  readonly slots?: ShardSlots
+
+  /**
+   * Static shard hash map, mutually exclusive with slots
+   */
+  readonly shards?: ShardMap
+
+  /**
+   * Prefix prepended to internal link topics, netify:route: by default
+   */
+  readonly topicPrefix?: string
+
+  /**
+   * Default retry attempts after a moved reply, 1 by default
+   */
+  readonly retries?: number
+
+  /**
+   * Milliseconds waited before retrying without a known target, 25 by default
+   */
+  readonly retryDelay?: number
+
+  /**
+   * Default request timeout in milliseconds
+   */
+  readonly timeout?: number
+}
 
 /**
  * Routes key-addressed RPC, fire-and-forget messages and scatter-gather calls across shards

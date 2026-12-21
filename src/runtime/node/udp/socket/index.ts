@@ -1,5 +1,5 @@
-import { Buffer } from 'node:buffer'
 import * as dgram from 'node:dgram'
+import { Buffer } from 'node:buffer'
 import { isIP } from 'node:net'
 
 import type {
@@ -10,7 +10,26 @@ import type {
   RuntimeUdpSocket,
 } from '../../../types/index.ts'
 import { NodeUdpBinder } from '../binder/index.ts'
-import type { PendingNodeUdpDatagram } from '../pending/index.ts'
+
+/**
+ * Buffered datagram received before the UDP adapter finished setup
+ */
+export type PendingNodeUdpDatagram = {
+  /**
+   * Received datagram bytes
+   */
+  readonly bytes: Uint8Array
+
+  /**
+   * Sender port
+   */
+  readonly port: number
+
+  /**
+   * Sender address
+   */
+  readonly address: string
+}
 
 /**
  * RuntimeUdpSocket adapter backed by node:dgram

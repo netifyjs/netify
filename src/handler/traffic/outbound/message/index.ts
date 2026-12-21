@@ -1,11 +1,11 @@
 import { ByteBuf } from '../../../../buffer/index.ts'
-import { WebSocketFrame } from '../../../../codec/websocket/frame/base/index.ts'
+import { WebSocketFrame } from '../../../../codec/websocket/frame/index.ts'
 import { BinaryWebSocketFrame } from '../../../../codec/websocket/frame/binary/index.ts'
 import { ContinuationWebSocketFrame } from '../../../../codec/websocket/frame/continuation/index.ts'
 import { PingWebSocketFrame } from '../../../../codec/websocket/frame/ping/index.ts'
 import { PongWebSocketFrame } from '../../../../codec/websocket/frame/pong/index.ts'
 import { TextWebSocketFrame } from '../../../../codec/websocket/frame/text/index.ts'
-import { DatagramPacket } from '../../../../datagram/packet/index.ts'
+import { DatagramPacket } from '../../../../udp/packet/index.ts'
 
 /**
  * Measures and detaches outbound messages held by traffic shaping

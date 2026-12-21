@@ -5,11 +5,35 @@ import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { DecoderError } from '../../error/index.ts'
 import type { ProxyAddress } from '../address/index.ts'
-import type { ProxyProtocolOptions } from '../options/index.ts'
 import type { ParsedProxyHeader } from '../parsed/index.ts'
 import { ProxyTrustList } from '../trust/index.ts'
 import { ProxyV1Parser } from '../v1/index.ts'
 import { ProxyV2Parser } from '../v2/index.ts'
+
+/**
+ * Settings for ProxyProtocolHandler
+ */
+export type ProxyProtocolOptions = {
+  /**
+   * IPv4 or IPv6 addresses and CIDR ranges allowed to send PROXY headers
+   */
+  readonly trustedProxies: readonly string[]
+
+  /**
+   * Passes non-PROXY traffic through without failing, false by default
+   */
+  readonly optional?: boolean
+
+  /**
+   * Cap on header bytes including TLVs, 536 by default
+   */
+  readonly maxHeaderLength?: number
+
+  /**
+   * Milliseconds allowed for the PROXY header to finish, 5000 by default and 0 to disable
+   */
+  readonly headerTimeout?: number
+}
 
 /**
  * Result of inspecting the buffered prefix

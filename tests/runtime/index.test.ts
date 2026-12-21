@@ -1,12 +1,12 @@
+import * as net from 'node:net'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import * as net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync, zstdDecompressSync } from 'node:zlib'
 
-import { ServerBootstrap } from '../../src/bootstrap/server/bootstrap/index.ts'
-import type { ServerChannel } from '../../src/bootstrap/listener/channel/index.ts'
+import { ServerBootstrap } from '../../src/tcp/server/bootstrap/index.ts'
+import type { ServerChannel } from '../../src/tcp/listener/channel/index.ts'
 import { BunSocketBuffers } from '../../src/runtime/bun/buffers/index.ts'
 import {
   BunRuntime,

@@ -1,0 +1,5 @@
+export { EmbeddedCatcher } from './catcher/index.ts'
+export { EmbeddedChannel } from './channel/index.ts'
+export type { EmbeddedOptions } from './channel/index.ts'
+export { EmbeddedOutbound } from './outbound/index.ts'
+export { EmbeddedTransport } from './transport/index.ts'

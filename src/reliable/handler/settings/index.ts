@@ -1,15 +1,29 @@
 import { isIP } from 'node:net'
 
-import type { PacketAddress } from '../../../datagram/packet/index.ts'
+import type { PacketAddress } from '../../../udp/packet/index.ts'
 import { KeyExchange, PacketCipher } from '../../cipher/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
 import { ServerHost } from '../../host/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
 import type { EncryptionOptions } from '../encryption/index.ts'
-import type { ResolvedEncryption } from '../keys/index.ts'
-import type { ReliableOptions } from '../options/index.ts'
+import type { ReliableOptions } from '../handler/index.ts'
 import type { ReliableRole } from '../role/index.ts'
 import type { SimulateOptions } from '../simulate/index.ts'
+
+/**
+ * Encryption settings with keys filled in
+ */
+export type ResolvedEncryption = {
+  /**
+   * Local keys, ready for sessions
+   */
+  readonly exchange: KeyExchange
+
+  /**
+   * Expected server key, or null
+   */
+  readonly serverPublicKey: Uint8Array | null
+}
 
 /**
  * Validated ReliableHandler settings with defaults filled in

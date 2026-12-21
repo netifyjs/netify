@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test'
-
 import { deserialize } from 'bun:jsc'
 
 import { LinkCipher } from '../../../src/shard/cipher/index.ts'

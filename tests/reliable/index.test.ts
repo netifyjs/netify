@@ -10,7 +10,7 @@ import {
   DatagramBootstrap,
   DatagramPacket,
   type DatagramChannel,
-} from '../../src/datagram/index.ts'
+} from '../../src/udp/index.ts'
 import {
   PacketCipher,
   PacketKind,

@@ -1,6 +1,6 @@
 import type { ShardMap } from '../../map/index.ts'
-import { ShardSlots } from '../../slots/owners/index.ts'
-import type { ShardRouterOptions } from '../options/index.ts'
+import { ShardSlots } from '../../slots/index.ts'
+import type { ShardRouterOptions } from '../dispatch/index.ts'
 import { RouteWire } from '../wire/index.ts'
 
 /**

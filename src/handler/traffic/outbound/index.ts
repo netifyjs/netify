@@ -1,2 +1,2 @@
-export type { ShapingFailure } from './failure/index.ts'
+export type { ShapingFailure } from './shaped/index.ts'
 export { ShapedOutbound } from './shaped/index.ts'

@@ -1,6 +1,5 @@
 export type { Deliver } from './deliver/index.ts'
 export type { Delivery } from './delivery/index.ts'
 export { Lane } from './lane/index.ts'
-export type { LaneLimits } from './limits/index.ts'
-export type { LaneOptions } from './options/index.ts'
+export type { LaneLimits, LaneOptions } from './lane/index.ts'
 export type { Outgoing } from './outgoing/index.ts'

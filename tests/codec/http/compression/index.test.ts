@@ -24,7 +24,7 @@ import {
   WebSocketFrameEncoder,
   WebSocketUpgrade,
 } from '../../../../src/codec/websocket/index.ts'
-import { EmbeddedChannel } from '../../../../src/embedded/index.ts'
+import { EmbeddedChannel } from '../../../../src/channel/embedded/index.ts'
 
 /**
  * Repeatable compressible payload well above the default threshold

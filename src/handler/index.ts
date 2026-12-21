@@ -23,3 +23,10 @@ export {
   TrafficShapingHandler,
 } from './traffic/index.ts'
 export type { ShapingFailure, TrafficShapingOptions } from './traffic/index.ts'
+export { OverloadHandler, EventLoopMonitor } from './overload/index.ts'
+export type {
+  OverloadAction,
+  OverloadHandlerOptions,
+  EventLoopMonitorOptions,
+  OverloadSnapshot,
+} from './overload/index.ts'

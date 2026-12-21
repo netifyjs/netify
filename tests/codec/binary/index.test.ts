@@ -1,6 +1,6 @@
+import protobuf from 'protobufjs'
 import { describe, expect, test } from 'bun:test'
 import { Packr } from 'msgpackr'
-import protobuf from 'protobufjs'
 
 import { ByteBuf } from '../../../src/buffer/index.ts'
 import {

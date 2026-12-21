@@ -2,10 +2,19 @@ import { ByteBuf } from '../../../../buffer/index.ts'
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { MessageToByteEncoder } from '../../../encoder/index.ts'
 import { EncoderError } from '../../../error/index.ts'
-import { WebSocketFrame } from '../../frame/base/index.ts'
+import { WebSocketFrame } from '../../frame/index.ts'
 import { WebSocketFrameHeader } from '../../header/index.ts'
 import { WebSocketMasker } from '../mask/index.ts'
-import type { WebSocketEncoderOptions } from '../options/index.ts'
+
+/**
+ * Settings for WebSocketFrameEncoder
+ */
+export type WebSocketEncoderOptions = {
+  /**
+   * True on clients, which have to mask every frame
+   */
+  readonly maskPayload: boolean
+}
 
 /**
  * Writes WebSocket frames out in RFC 6455 format

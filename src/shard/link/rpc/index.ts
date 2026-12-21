@@ -7,7 +7,7 @@ import { ShardDownError } from '../error/down/index.ts'
 import { ShardStoppedError } from '../error/stopped/index.ts'
 import type { Expiring } from '../expiring/index.ts'
 import { ExpiryLane } from '../lane/index.ts'
-import type { ShardListener } from '../listener/index.ts'
+import type { ShardListener } from '../hub/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
 import type { LinkTally } from '../tally/index.ts'
 

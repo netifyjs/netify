@@ -1,7 +1,18 @@
 import type { ShardLink } from '../../link/index.ts'
-import type { RouteListener } from '../listener/index.ts'
 import type { RouteOwners } from '../owners/index.ts'
 import { RouteWire } from '../wire/index.ts'
+
+/**
+ * Receives a fire-and-forget key-routed message
+ * @param data message payload
+ * @param from shard that sent the message
+ * @param key string form of the routed key
+ */
+export type RouteListener<T = unknown> = (
+  data: T,
+  from: number,
+  key: string,
+) => void
 
 /**
  * Carries routed fire-and-forget messages to whoever owns their key

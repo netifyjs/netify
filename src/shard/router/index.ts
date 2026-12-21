@@ -1,7 +1,8 @@
-export type { ShardRouteOptions } from './call/index.ts'
-export type { ScatterHandler } from './collector/index.ts'
+export type { ShardRouteOptions, ShardRouterOptions } from './dispatch/index.ts'
+export type {
+  ScatterHandler,
+  ScatterResult,
+  ScatterOptions,
+} from './fanout/index.ts'
 export { ShardRouter } from './dispatch/index.ts'
-export type { RouteHandler } from './handler/index.ts'
-export type { ShardRouterOptions } from './options/index.ts'
-export type { ScatterResult } from './result/index.ts'
-export type { ScatterOptions } from './scatter/index.ts'
+export type { RouteHandler } from './exchange/index.ts'

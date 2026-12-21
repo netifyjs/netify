@@ -1,5 +1,5 @@
 export { DiscoveryAdapter } from './adapter/index.ts'
-export type { ListedShard } from './adapter/index.ts'
+export type { ListedShard } from './listed/index.ts'
 export { DnsDiscovery } from './dns/index.ts'
 export type { DnsDiscoveryOptions } from './dns/index.ts'
 export { FileDiscovery } from './file/index.ts'

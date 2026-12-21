@@ -3,9 +3,27 @@ import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
 import type { Outcome } from '../../../channel/handler/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { IdleStateEvent } from '../event/index.ts'
-import type { IdleOptions } from '../options/index.ts'
-import type { IdleState } from '../state/index.ts'
-import { IdleTracker } from '../tracker/index.ts'
+import { type IdleState, IdleTracker } from '../tracker/index.ts'
+
+/**
+ * Timeouts in ms, leave one out or set it to 0 to switch it off
+ */
+export type IdleOptions = {
+  /**
+   * Quiet time on the read side before it fires
+   */
+  readonly readerIdle?: number
+
+  /**
+   * Write idle time before firing
+   */
+  readonly writerIdle?: number
+
+  /**
+   * Fires after both sides are quiet this long
+   */
+  readonly allIdle?: number
+}
 
 /**
  * Watches for quiet periods, handy for heartbeats and dropping dead peers

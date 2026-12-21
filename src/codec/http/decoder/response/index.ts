@@ -3,7 +3,7 @@ import type { HttpMessage } from '../../message/head/index.ts'
 import { HttpResponse } from '../../message/response/index.ts'
 import { HttpResponseStatus } from '../../status/index.ts'
 import { HttpVersion } from '../../version/index.ts'
-import { HttpObjectDecoder } from '../object/index.ts'
+import { HttpObjectDecoder } from '../index.ts'
 
 /**
  * Client side decoder that reads HTTP/1.x responses

@@ -4,7 +4,7 @@ import type { InboundEvent } from '../../handler/events/inbound/index.ts'
 import type { OutboundEvent } from '../../handler/events/outbound/index.ts'
 import { InboundHandlerAdapter } from '../../handler/inbound/index.ts'
 import { OutboundHandlerAdapter } from '../../handler/outbound/index.ts'
-import { HeadHandler } from '../../pipeline/head/handler/index.ts'
+import { HeadHandler } from '../../pipeline/head/index.ts'
 import { TailHandler } from '../../pipeline/tail/index.ts'
 
 /**
