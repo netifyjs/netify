@@ -498,14 +498,15 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   }
 
   /**
-   * Enforces backpressureLimit and closeOnBackpressureLimit
+   * Whether the queue still has room under the caller's limits
    * @param incomingBytes byte count about to be queued
    */
   private checkBackpressure(incomingBytes: number): boolean {
     const limit = this.handler.backpressureLimit
     if (limit <= 0) return true
 
-    if (this.queuedBytes() + incomingBytes <= limit) return true
+    const queued = this.queuedBytes()
+    if (queued + incomingBytes <= limit) return true
 
     if (this.handler.closeOnBackpressureLimit) {
       this.closeCode = 1008
@@ -514,7 +515,10 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
       return false
     }
 
-    return true
+    if (queued < limit || incomingBytes === 0) return true
+
+    this.oweDrain()
+    return false
   }
 
   /**

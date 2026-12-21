@@ -664,6 +664,53 @@ describe('NodeWebSocketServer security and correctness', (): void => {
     expect(results).toEqual([-1, 40_000, -1])
   })
 
+  test('queues up to backpressureLimit and refuses sends beyond it', async (): Promise<void> => {
+    const size = 5 * 1024 * 1024
+    const opened =
+      Promise.withResolvers<RuntimeWebSocket<Record<string, unknown>>>()
+    const drained = Promise.withResolvers<undefined>()
+
+    const server = await startTestServer({
+      websocket: {
+        backpressureLimit: 2 * size,
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          socket.subscribe('room')
+          opened.resolve(socket)
+        },
+        drain: (): void => {
+          drained.resolve(undefined)
+        },
+      },
+    })
+
+    const client = await openRawWebSocket(server.port)
+    client.socket.pause()
+    const socket = await opened.promise
+    expect(server.publish('room', new Uint8Array(size))).toBe(-1)
+
+    let accepted = 1
+    while (accepted < 20 && socket.sendBinary(new Uint8Array(size)) !== 0) {
+      accepted += 1
+      await Bun.sleep(1)
+    }
+
+    expect(accepted).toBeLessThan(20)
+    expect(socket.readyState).toBe(1)
+
+    const received = readSocketBytes(
+      client.socket,
+      client.trailing,
+      accepted * (size + 10),
+    )
+    client.socket.resume()
+    const frames = decodeServerFrames(await received)
+    await drained.promise
+
+    expect(frames.map((frame): number => frame.payload.byteLength)).toEqual(
+      new Array<number>(accepted).fill(size),
+    )
+  })
+
   test('publishes pre-encoded frames and returns -1 under subscriber backpressure', async (): Promise<void> => {
     const sockets: RuntimeWebSocket<Record<string, unknown>>[] = []
     const ready = Promise.withResolvers<undefined>()

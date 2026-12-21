@@ -456,6 +456,10 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
         holder.outbound = created
         return created
       },
+      /**
+       * Left to the socket's own backpressure limit
+       */
+      maxPendingBytes: Number.MAX_SAFE_INTEGER,
     })
     const activeOutbound = holder.outbound
     if (activeOutbound === null) {
