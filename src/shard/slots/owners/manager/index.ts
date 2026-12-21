@@ -78,6 +78,11 @@ export class ShardSlots {
   private readonly fenced: () => void
 
   /**
+   * Called once the link closes
+   */
+  private readonly closed: () => void
+
+  /**
    * Runs upkeep
    */
   private timer: RuntimeTimeout | null
@@ -141,6 +146,9 @@ export class ShardSlots {
       this.rebalance.dropShard(shard)
       this.survey.noteLeave(shard, this.link.grace)
       this.changed()
+    }
+    this.closed = (): void => {
+      this.close()
     }
     this.fenced = (): void => {
       this.fence()
@@ -266,13 +274,12 @@ export class ShardSlots {
   }
 
   /**
-   * Stops upkeep and stops answering other shards
+   * Stops serving slots and stops answering other shards
    */
   public close(): void {
     if (this.timer !== null) clearInterval(this.timer)
     this.timer = null
-    this.state.stopped = true
-    this.state.release()
+    this.state.close()
     this.link
       .unhandle(this.state.topic('claims'))
       .unhandle(this.state.topic('adopt'))
@@ -285,6 +292,7 @@ export class ShardSlots {
       .offJoin(this.joined)
       .offLeave(this.left)
       .offFence(this.fenced)
+      .offClose(this.closed)
       .unwatch(this.lost)
     this.emptied?.resolve(undefined)
     this.emptied = null
@@ -362,6 +370,7 @@ export class ShardSlots {
       .onJoin(this.joined)
       .onLeave(this.left)
       .onFence(this.fenced)
+      .onClose(this.closed)
       .watch(this.lost)
   }
 

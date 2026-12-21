@@ -13,6 +13,8 @@ import {
 } from '../../../src/shard/index.ts'
 import { type LogEntry, MemoryLogger } from '../../fixtures/logger/index.ts'
 import { KeyMover } from '../../fixtures/mover/index.ts'
+import { LocalShards } from '../../fixtures/shards/index.ts'
+import { Zones } from '../../fixtures/zones/index.ts'
 
 /**
  * One shard with its link, slots and mover
@@ -436,6 +438,34 @@ describe('ShardSlots balancing', (): void => {
       (busy?.mover.slots.size ?? 0) + (quiet?.mover.slots.size ?? 0),
     ).toBe(total)
   }, 15000)
+
+  test('stops serving once its link closes', async (): Promise<void> => {
+    const shards = new LocalShards(2)
+    const [first, second] = await shards.openAll()
+    if (!first || !second) throw new Error('Shards are missing')
+
+    const kept = new Zones(first)
+    const closed = new Zones(second)
+    await LocalShards.until(
+      (): boolean => Zones.held(kept, closed) === SlotTable.size,
+    )
+    const slot = [...Array(SlotTable.size).keys()].find((id: number): boolean =>
+      closed.slots.serves(id),
+    )
+    if (slot === undefined) throw new Error('Slot is missing')
+
+    closed.mover.slots.set(slot, ['ana'])
+    await second.close()
+    const { held } = closed.slots.stats
+    const isServed = closed.slots.serves(slot)
+    closed.slots.close()
+    kept.slots.close()
+    await shards.close()
+
+    expect<number>(held).toBe(0)
+    expect<boolean>(isServed).toBe(false)
+    expect<string[] | undefined>(closed.mover.slots.get(slot)).toEqual(['ana'])
+  })
 })
 
 describe('SlotBalancer', (): void => {

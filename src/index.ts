@@ -261,6 +261,7 @@ export type {
   ScatterOptions,
   ScatterResult,
   ShardBytesListener,
+  ShardClosed,
   ShardFence,
   ShardLinkOptions,
   ShardLinkStats,

@@ -7,6 +7,7 @@ import { LinkHandshake } from '../../handshake/index.ts'
 import type { Discovery, ShardPeer } from '../../member/index.ts'
 import type { ShardBytesListener } from '../bytes/index.ts'
 import { LinkDiscovery } from '../cluster/index.ts'
+import type { ShardClosed } from '../closed/index.ts'
 import type { ShardFence } from '../fence/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import { LinkGate } from '../gate/index.ts'
@@ -136,6 +137,11 @@ export class ShardLink {
   private readonly handoffs: LinkHandoff
 
   /**
+   * Hears about the link closing
+   */
+  private readonly closers: Set<ShardClosed>
+
+  /**
    * Set by close
    */
   private closed: boolean
@@ -201,6 +207,7 @@ export class ShardLink {
     this.gate = gate
     this.insecure = options.insecure ?? false
     this.tally = tally
+    this.closers = new Set<ShardClosed>()
     this.closed = false
 
     const isClosed = (): boolean => this.closed
@@ -431,6 +438,24 @@ export class ShardLink {
    */
   public offFence(listener: ShardFence): this {
     this.cluster.offFence(listener)
+    return this
+  }
+
+  /**
+   * Calls back once as the link closes
+   * @param listener called before connections drop
+   */
+  public onClose(listener: ShardClosed): this {
+    this.closers.add(listener)
+    return this
+  }
+
+  /**
+   * Stops telling a listener about the link closing
+   * @param listener one given to onClose
+   */
+  public offClose(listener: ShardClosed): this {
+    this.closers.delete(listener)
     return this
   }
 
@@ -740,6 +765,8 @@ export class ShardLink {
 
     this.transport.flushNow()
     this.closed = true
+    for (const listener of [...this.closers]) listener()
+    this.closers.clear()
     this.cluster.stop()
     this.rpc.close()
     this.handoffs.close()

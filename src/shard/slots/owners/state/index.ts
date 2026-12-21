@@ -153,7 +153,7 @@ export class SlotState {
    * @param slot the slot
    */
   public holds(slot: number): boolean {
-    return this.held[slot] !== 0
+    return !this.stopped && this.held[slot] !== 0
   }
 
   /**
@@ -180,9 +180,17 @@ export class SlotState {
   }
 
   /**
-   * Lets go of everyone waiting for slots on the move
+   * Stops serving every slot and leaves what's in them alone
    */
-  public release(): void {
+  public close(): void {
+    this.stopped = true
+    for (let slot = 0; slot < SlotTable.size; slot++) {
+      if (this.held[slot] !== 1) continue
+
+      this.held[slot] = 0
+      this.count -= 1
+    }
+
     for (const slot of [...this.thaws.keys()]) this.thaw(slot)
   }
 
@@ -227,7 +235,8 @@ export class SlotState {
    */
   public restore(slot: number): void {
     this.tally.refused += 1
-    this.held[slot] = 1
+    this.held[slot] = this.stopped ? 0 : 1
+    if (this.stopped) this.count -= 1
     this.mover.restore(slot)
     this.thaw(slot)
   }
@@ -428,16 +437,14 @@ export class SlotState {
    * Throws everything away after this shard lost its place
    */
   public fence(): void {
-    for (let slot = 0; slot < SlotTable.size; slot++) {
-      if (this.held[slot] === 0) continue
-
-      this.held[slot] = 0
-      this.tally.dropped += 1
-      this.mover.drop(slot)
-    }
-
+    const lost = [...this.held.keys()].filter(
+      (slot: number): boolean => this.held[slot] !== 0,
+    )
+    this.close()
+    this.held.fill(0)
     this.count = 0
-    this.release()
+    this.tally.dropped += lost.length
+    for (const slot of lost) this.mover.drop(slot)
   }
 
   /**

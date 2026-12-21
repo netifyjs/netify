@@ -12,6 +12,7 @@ export type {
   ShardLinkStats,
   ShardBytesListener,
   ShardListener,
+  ShardClosed,
   ShardFence,
   ShardMembership,
   ShardResponder,

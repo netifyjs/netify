@@ -5,6 +5,7 @@ import type { SlotAnswer } from '../../../../src/shard/slots/owners/answer/index
 import type { LogEntry } from '../../../fixtures/logger/index.ts'
 import { Roster } from '../../../fixtures/roster/index.ts'
 import { LocalShards } from '../../../fixtures/shards/index.ts'
+import { SlowTaker } from '../../../fixtures/taker/index.ts'
 import { Zones } from '../../../fixtures/zones/index.ts'
 
 let shards: LocalShards | null = null
@@ -135,5 +136,26 @@ describe('SlotTransfer', (): void => {
       process: first.process,
       sure: true,
     })
+  })
+
+  test('still hears how a move went after closing', async (): Promise<void> => {
+    shards = new LocalShards(2)
+    const [first, second] = await shards.openAll()
+    if (!first || !second) throw new Error('Shards are missing')
+
+    const taker = new SlowTaker(second)
+    const { slots, mover } = new Zones(first)
+    await LocalShards.until((): boolean => slots.stats.held > 1500)
+    void slots.drain()
+    await LocalShards.until((): boolean => taker.offered.size === 256)
+    slots.close()
+    const [moving] = taker.offered
+    const isOwned = moving === undefined || slots.holds(moving)
+    taker.settle(true)
+    await LocalShards.until((): boolean => mover.frozen.size === 0, 500)
+
+    expect<boolean>(isOwned).toBe(false)
+    expect<number>(mover.frozen.size).toBe(0)
+    expect<number>(slots.stats.held).toBe(0)
   })
 })
