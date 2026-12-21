@@ -8,6 +8,7 @@ import {
   type ShardPeer,
 } from '../../../src/shard/index.ts'
 import { MemoryLogger } from '../logger/index.ts'
+import type { Roster } from '../roster/index.ts'
 
 /**
  * A few shards in one process, talking over sockets in a temporary folder
@@ -55,6 +56,33 @@ export class LocalShards {
     const link = await ShardLink.open({
       id,
       peers: this.peers,
+      logger: new MemoryLogger(),
+      ...options,
+    })
+    this.links.add(link)
+    return link
+  }
+
+  /**
+   * Opens one shard that finds the others through a list
+   * @param id which one
+   * @param roster the members it sees
+   * @param options anything besides the discovery
+   */
+  public async join(
+    id: number,
+    roster: Roster,
+    options: ShardLinkOptions = {},
+  ): Promise<ShardLink> {
+    const address = this.peers[id]
+    if (address === undefined) throw new Error('Shard is missing')
+
+    const link = await ShardLink.open({
+      id,
+      discovery: roster,
+      address,
+      secret: 'forest',
+      refresh: 20,
       logger: new MemoryLogger(),
       ...options,
     })

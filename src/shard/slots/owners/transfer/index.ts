@@ -1,6 +1,6 @@
 import { Runtime } from '../../../../runtime/index.ts'
+import { NoHandlerError } from '../../../link/error/absent/index.ts'
 import { ShardStoppedError } from '../../../link/error/stopped/index.ts'
-import { ShardLink } from '../../../link/index.ts'
 import { SlotTable } from '../../table/index.ts'
 import type { SlotAnswer } from '../answer/index.ts'
 import { SlotBackoff } from '../backoff/index.ts'
@@ -72,6 +72,11 @@ export class SlotTransfer {
    * Most tracked move receipts or declined keys
    */
   private static readonly maxTracked: number = 16_384
+
+  /**
+   * Move key that only asks who's there
+   */
+  private static readonly greeting: string = ''
 
   /**
    * Shared slot ownership ledger
@@ -243,7 +248,7 @@ export class SlotTransfer {
    */
   public answer(key: string): SlotAnswer {
     const receipt = this.taken.get(key)
-    if (receipt === undefined) {
+    if (receipt === undefined && key !== SlotTransfer.greeting) {
       this.remember<number>(this.declined, key, performance.now())
     }
 
@@ -331,17 +336,8 @@ export class SlotTransfer {
     slots: readonly number[],
     to: number,
   ): Promise<Ending | null> {
-    let process: string
-    try {
-      process = await this.state.link.request<string>(
-        to,
-        ShardLink.instanceTopic,
-        null,
-      )
-    } catch (err) {
-      this.state.logger.debug({ err, to }, 'Slot move is waiting')
-      return null
-    }
+    const process = await this.greet(to)
+    if (process === null) return null
 
     const parcels = this.wrap(slots, to)
     if (parcels.length === 0) return null
@@ -359,9 +355,30 @@ export class SlotTransfer {
       }
     } catch (err) {
       this.state.logger.debug({ err, to }, 'Slot move went unanswered')
+      if (err instanceof NoHandlerError) {
+        return { parcels, verdict: parcels.map((): boolean => false) }
+      }
     }
 
     return { parcels, verdict: await this.chase(key, to, process, parcels) }
+  }
+
+  /**
+   * Which process has slots open on a shard, or null
+   * @param to the shard
+   */
+  private async greet(to: number): Promise<string | null> {
+    try {
+      const answer = await this.state.link.request<SlotAnswer>(
+        to,
+        this.state.topic('holds'),
+        SlotTransfer.greeting,
+      )
+      return answer.process
+    } catch (err) {
+      this.state.logger.debug({ err, to }, 'Slot move is waiting')
+      return null
+    }
   }
 
   /**

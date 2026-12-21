@@ -31,6 +31,11 @@ export class KeyMover implements SlotMover {
   public stuckBelow: number
 
   /**
+   * Slots too busy to be packed yet
+   */
+  public readonly busy: Set<number>
+
+  /**
    * Times each slot was packed
    */
   public readonly packs: Map<number, number>
@@ -44,14 +49,16 @@ export class KeyMover implements SlotMover {
     this.dropped = []
     this.refusing = false
     this.stuckBelow = 0
+    this.busy = new Set<number>()
     this.packs = new Map<number, number>()
   }
 
   /**
-   * Freezes a slot and packs its keys
+   * Freezes a slot and packs its keys, or null
    * @param slot the slot
    */
-  public pack(slot: number): Uint8Array {
+  public pack(slot: number): Uint8Array | null {
+    if (this.busy.has(slot)) return null
     if (slot < this.stuckBelow) throw new Error('Slot is stuck')
 
     this.frozen.add(slot)
