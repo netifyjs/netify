@@ -65,7 +65,7 @@ describe('NodeUdpSocketAdapter', (): void => {
     ).toEqual([1, 2, 3, 4, 5, 5, 5])
   })
 
-  test('holds packets back while the socket is stuck', async (): Promise<void> => {
+  test('holds packets back while the socket is stuck and closes after the last one', async (): Promise<void> => {
     const channel = await bind()
     const done: ((error: Error | null) => void)[] = []
     let stuck = 10 * 1024 * 1024
@@ -93,6 +93,12 @@ describe('NodeUdpSocketAdapter', (): void => {
     stuck = 0
     done[0]?.(null)
 
+    const closed = spyOn(Socket.prototype, 'close')
+    void channel.close()
+    const early = closed.mock.calls.length
+    done[1]?.(null)
+
+    expect<number[]>([early, closed.mock.calls.length]).toEqual([0, 1])
     expect<number>(held).toBe(100)
     expect<number>(done.length).toBe(2)
     expect<number>(channel.pendingBytes).toBe(0)

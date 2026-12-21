@@ -74,6 +74,11 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   private handed: number
 
   /**
+   * Sends dgram hasn't settled yet
+   */
+  private unsettled: number
+
+  /**
    * @param raw bound Node dgram socket
    * @param hostname bound local interface
    * @param port bound local port
@@ -98,8 +103,13 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     this.isClosed = false
     this.stuck = false
     this.handed = 0
+    this.unsettled = 0
     this.onSendResult = (error: Error | null): void => {
-      if (this.isClosed) return
+      this.unsettled -= 1
+      if (this.isClosed) {
+        if (this.unsettled === 0) this.raw.close()
+        return
+      }
 
       this.handed = 0
       if (error !== null) this.sendFailed(error)
@@ -312,8 +322,8 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
       ? bytes
       : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     if (this.connected !== null) {
-      this.handed += payload.length
       this.raw.send(payload, this.onSendResult)
+      this.note(payload.length)
       return true
     }
 
@@ -321,8 +331,8 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
       throw new Error('Recipient is missing')
     }
 
-    this.handed += payload.length
     this.raw.send(payload, port, hostname, this.onSendResult)
+    this.note(payload.length)
     return true
   }
 
@@ -373,13 +383,13 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   }
 
   /**
-   * Closes the UDP socket
+   * Closes the UDP socket after the sends already made
    */
   public close(): void {
     if (this.isClosed) return
 
     this.isClosed = true
-    this.raw.close()
+    if (this.unsettled === 0) this.raw.close()
   }
 
   /**
@@ -449,6 +459,15 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
    */
   private markClosed(): void {
     this.isClosed = true
+  }
+
+  /**
+   * Counts a datagram on its way to dgram
+   * @param length its size in bytes
+   */
+  private note(length: number): void {
+    this.handed += length
+    this.unsettled += 1
   }
 
   /**
