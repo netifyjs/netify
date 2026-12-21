@@ -1,7 +1,7 @@
 import { isIP } from 'node:net'
 
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
-import { PacketCipher } from '../../cipher/index.ts'
+import { KeyExchange, PacketCipher } from '../../cipher/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
 import { ServerHost } from '../../host/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
@@ -221,13 +221,13 @@ export class HandlerSettings {
     encryption: boolean | EncryptionOptions | undefined,
   ): ResolvedEncryption | null {
     if (encryption === undefined || encryption === false) return null
-    if (encryption === true) {
-      return { keyPair: PacketCipher.generateKeyPair(), serverPublicKey: null }
-    }
 
+    const custom = encryption === true ? {} : encryption
     return {
-      keyPair: encryption.keyPair ?? PacketCipher.generateKeyPair(),
-      serverPublicKey: encryption.serverPublicKey ?? null,
+      exchange: new KeyExchange(
+        custom.keyPair ?? KeyExchange.generateKeyPair(),
+      ),
+      serverPublicKey: custom.serverPublicKey ?? null,
     }
   }
 

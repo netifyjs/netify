@@ -1,4 +1,5 @@
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
+import type { PacketCipher } from '../../cipher/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
 
 /**
@@ -19,6 +20,11 @@ export type PeerOptions = {
    * Random number the client picked for the handshake
    */
   readonly salt: number
+
+  /**
+   * Seals and opens its packets, or null
+   */
+  readonly cipher: PacketCipher | null
 
   /**
    * Lane settings, the same on both ends

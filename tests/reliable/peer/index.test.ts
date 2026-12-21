@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  KeyExchange,
   Lane,
-  PacketCipher,
   Receipt,
   ReliablePeer,
   SendQueueFullError,
@@ -25,6 +25,7 @@ const peerOf = (options: Partial<PeerOptions> = {}): ReliablePeer => {
       address: { hostname: '127.0.0.1', port: 1 },
       session: 1,
       salt: 1,
+      cipher: null,
       lanes: [{ delivery: 'reliable-ordered' }],
       mtu: 1200,
       window: 1024,
@@ -340,12 +341,14 @@ describe('ReliablePeer', (): void => {
   })
 
   test('says what it made of each packet and keeps count', (): void => {
-    const keys = PacketCipher.generateKeyPair()
+    const exchange = new KeyExchange(KeyExchange.generateKeyPair())
     const salt = new Uint8Array(8)
-    const sender = peerOf()
-    const receiver = peerOf()
-    sender.cipher = PacketCipher.derive(keys, keys.publicKey, salt, true)
-    receiver.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    const sender = peerOf({
+      cipher: exchange.derive(exchange.publicKey, salt, true),
+    })
+    const receiver = peerOf({
+      cipher: exchange.derive(exchange.publicKey, salt, false),
+    })
     const packets: Uint8Array[] = []
     sender.send(0, 'hello')
     sender.send(0, 'again')
@@ -454,12 +457,16 @@ describe('ReliablePeer', (): void => {
       Receipt.refused,
     ])
 
-    const keys = PacketCipher.generateKeyPair()
+    const exchange = new KeyExchange(KeyExchange.generateKeyPair())
     const salt = new Uint8Array(8)
-    const authSender = peerOf({ pacing: false })
-    const authReceiver = peerOf({ maxPacketsPerSecond: 2 })
-    authSender.cipher = PacketCipher.derive(keys, keys.publicKey, salt, true)
-    authReceiver.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    const authSender = peerOf({
+      pacing: false,
+      cipher: exchange.derive(exchange.publicKey, salt, true),
+    })
+    const authReceiver = peerOf({
+      maxPacketsPerSecond: 2,
+      cipher: exchange.derive(exchange.publicKey, salt, false),
+    })
     const sealed: Uint8Array[] = []
     authSender.send(0, 'legit-1')
     authSender.pack(1000, sealed, false)
@@ -484,14 +491,18 @@ describe('ReliablePeer', (): void => {
   })
 
   test('shrugs off forged packets and drops the peer only past a cap', (): void => {
-    const keys = PacketCipher.generateKeyPair()
+    const exchange = new KeyExchange(KeyExchange.generateKeyPair())
     const salt = new Uint8Array(8)
-    const sender = peerOf()
-    const receiver = peerOf()
-    const strict = peerOf({ maxAuthFailures: 5 })
-    sender.cipher = PacketCipher.derive(keys, keys.publicKey, salt, true)
-    receiver.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
-    strict.cipher = PacketCipher.derive(keys, keys.publicKey, salt, false)
+    const sender = peerOf({
+      cipher: exchange.derive(exchange.publicKey, salt, true),
+    })
+    const receiver = peerOf({
+      cipher: exchange.derive(exchange.publicKey, salt, false),
+    })
+    const strict = peerOf({
+      maxAuthFailures: 5,
+      cipher: exchange.derive(exchange.publicKey, salt, false),
+    })
     const packets: Uint8Array[] = []
     sender.send(0, 'hello')
     sender.pack(1000, packets, false)

@@ -5,7 +5,7 @@ import {
   DatagramPacket,
   type PacketAddress,
 } from '../../../datagram/packet/index.ts'
-import { type KeyPair, PacketCipher } from '../../cipher/index.ts'
+import { type KeyPair, KeyExchange } from '../../cipher/index.ts'
 import { readUint32 } from '../../handshake/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
 import { PeerDisconnected, ReliableMessage } from '../../message/index.ts'
@@ -151,7 +151,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * Makes keys for a server with a fixed identity
    */
   public static generateKeyPair(): KeyPair {
-    return PacketCipher.generateKeyPair()
+    return KeyExchange.generateKeyPair()
   }
 
   /**
@@ -172,7 +172,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * Public key, or null
    */
   public get publicKey(): Uint8Array | null {
-    return this.settings.encryption?.keyPair.publicKey ?? null
+    return this.settings.encryption?.exchange.publicKey ?? null
   }
 
   /**

@@ -1,7 +1,7 @@
 import type { ByteBuf } from '../../../buffer/index.ts'
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
 import type { PacketCipher } from '../../cipher/index.ts'
-import type { DisconnectReason, ReliableMessage } from '../../message/index.ts'
+import { type DisconnectReason, ReliableMessage } from '../../message/index.ts'
 import { ackFlag, dataHeaderSize } from '../../packet/index.ts'
 import { PeerGuard } from '../guard/index.ts'
 import type { ReceiptKind } from '../kind/index.ts'
@@ -41,7 +41,7 @@ export class ReliablePeer {
   /**
    * Session id, every data packet has to carry it
    */
-  public session: number
+  public readonly session: number
 
   /**
    * Where it is in its life
@@ -81,12 +81,17 @@ export class ReliablePeer {
   /**
    * Seals and opens data packets, or null
    */
-  public cipher: PacketCipher | null
+  public readonly cipher: PacketCipher | null
 
   /**
    * Latest moment to hang up in ms, or null
    */
   private deadline: number | null
+
+  /**
+   * Where the packet being read puts its messages
+   */
+  private arrivals: ReliableMessage[]
 
   /**
    * Keepalive interval in ms
@@ -161,10 +166,11 @@ export class ReliablePeer {
     this.createdAt = now
     this.lastReceivedAt = now
     this.deadline = null
+    this.arrivals = []
     this.dirty = false
     this.restingIn = -1
     this.data = null
-    this.cipher = null
+    this.cipher = options.cipher
     this.keepalive = options.keepalive
     this.wake = wake
     this.lanes = lanes
@@ -174,13 +180,14 @@ export class ReliablePeer {
     this.pacing = new PeerPacing(options, this.rttEstimator)
     this.tracker = new PacketTracker(lanes.maxInFlight)
     this.scanner = new PacketScanner(
-      this,
       lanes.all,
       options.maxMessageSize,
       lanes.maxFragments,
+      (lane: number, content: ByteBuf): void => {
+        this.arrivals.push(new ReliableMessage(this, lane, content))
+      },
     )
     this.wire = new PacketWire(
-      this,
       options,
       lanes.all,
       lanes.sendOrder,
@@ -387,7 +394,8 @@ export class ReliablePeer {
       )
     }
 
-    const receipt = this.scanner.read(body, messageCount, out)
+    this.arrivals = out
+    const receipt = this.scanner.read(body, messageCount)
     if (receipt !== Receipt.taken) return receipt
 
     this.tracker.track(sequence)

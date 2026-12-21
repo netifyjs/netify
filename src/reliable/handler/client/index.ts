@@ -1,5 +1,5 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
-import { PacketCipher } from '../../cipher/index.ts'
+import type { PacketCipher } from '../../cipher/index.ts'
 import {
   connectPacket,
   isOurs,
@@ -163,6 +163,7 @@ export class ClientHandshake {
       0,
       PeerFactory.random(),
       this.terms,
+      null,
     )
     this.server = peer
     this.registry.add(peer)
@@ -235,12 +236,8 @@ export class ClientHandshake {
       return
     }
 
-    const peer = this.factory.create(
-      old.address,
-      readUint32(bytes, 9),
-      old.salt,
-      this.terms.meet(theirs),
-    )
+    const session = readUint32(bytes, 9)
+    let cipher: PacketCipher | null = null
     if (encryption !== null) {
       const key = bytes.subarray(acceptSize, acceptSize + keySize)
       const pinned = encryption.serverPublicKey
@@ -250,10 +247,9 @@ export class ClientHandshake {
       }
 
       try {
-        peer.cipher = PacketCipher.derive(
-          encryption.keyPair,
+        cipher = encryption.exchange.derive(
           key,
-          keySalt(peer.salt, peer.session),
+          keySalt(old.salt, session),
           true,
         )
       } catch (cause) {
@@ -262,6 +258,13 @@ export class ClientHandshake {
       }
     }
 
+    const peer = this.factory.create(
+      old.address,
+      session,
+      old.salt,
+      this.terms.meet(theirs),
+      cipher,
+    )
     old.state = 'closed'
     this.scheduler.detach(old)
     peer.state = 'connected'
@@ -325,7 +328,7 @@ export class ClientHandshake {
     peer: ReliablePeer,
     now: number,
   ): void {
-    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+    const publicKey = this.settings.encryption?.exchange.publicKey ?? null
 
     this.lastConnectAt = now
     this.transport.emit(

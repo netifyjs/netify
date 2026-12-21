@@ -1,6 +1,6 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import type { PacketAddress } from '../../../datagram/packet/index.ts'
-import { PacketCipher } from '../../cipher/index.ts'
+import type { PacketCipher } from '../../cipher/index.ts'
 import { CookieJar } from '../../cookie/index.ts'
 import {
   acceptPacket,
@@ -29,7 +29,7 @@ import type { HandlerSettings } from '../settings/index.ts'
 import type { PacketTransport } from '../transport/index.ts'
 
 /**
- * Server-side stateless cookie challenges, admission and peer arming
+ * Server-side stateless cookie challenges and admission
  * @class
  */
 export class ServerHandshake {
@@ -227,17 +227,22 @@ export class ServerHandshake {
       return
     }
 
-    const peer = this.factory.create(
-      sender,
-      PeerFactory.random(),
-      salt,
-      this.terms.meet(theirs),
-    )
-    if (!this.arm(peer, bytes)) {
+    const session = PeerFactory.random()
+    let cipher: PacketCipher | null
+    try {
+      cipher = this.cipherFor(bytes, salt, session)
+    } catch {
       this.refuse(context, sender, salt, RefuseReason.key)
       return
     }
 
+    const peer = this.factory.create(
+      sender,
+      session,
+      salt,
+      this.terms.meet(theirs),
+      cipher,
+    )
     this.admit(context, peer, existing, now)
   }
 
@@ -290,27 +295,21 @@ export class ServerHandshake {
   }
 
   /**
-   * Gives a new peer its cipher, or false
-   * @param peer the new peer
+   * Cipher for a new session, or null without encryption
    * @param bytes the client's connect packet
+   * @param salt the client's handshake number
+   * @param session the new session id
    */
-  private arm(peer: ReliablePeer, bytes: Uint8Array): boolean {
+  private cipherFor(
+    bytes: Uint8Array,
+    salt: number,
+    session: number,
+  ): PacketCipher | null {
     const encryption = this.settings.encryption
-    if (encryption === null) return true
+    if (encryption === null) return null
 
     const key = bytes.subarray(ConnectField.key, ConnectField.key + keySize)
-    try {
-      peer.cipher = PacketCipher.derive(
-        encryption.keyPair,
-        key,
-        keySalt(peer.salt, peer.session),
-        false,
-      )
-    } catch {
-      return false
-    }
-
-    return true
+    return encryption.exchange.derive(key, keySalt(salt, session), false)
   }
 
   /**
@@ -359,7 +358,7 @@ export class ServerHandshake {
    * @param peer the new peer
    */
   private sendAccept(context: HandlerContext, peer: ReliablePeer): void {
-    const publicKey = this.settings.encryption?.keyPair.publicKey ?? null
+    const publicKey = this.settings.encryption?.exchange.publicKey ?? null
 
     this.transport.emit(
       context,

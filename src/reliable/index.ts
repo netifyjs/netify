@@ -4,8 +4,8 @@ export type {
   ReliableServer,
   ReliableSettings,
 } from './bootstrap/index.ts'
-export { PacketCipher } from './cipher/index.ts'
-export type { KeyPair } from './cipher/index.ts'
+export { KeyExchange, PacketCipher } from './cipher/index.ts'
+export type { KeyPair, SessionKeys } from './cipher/index.ts'
 export { CookieJar } from './cookie/index.ts'
 export { SendQueueFullError } from './full/index.ts'
 export { ReliableHandler } from './handler/index.ts'

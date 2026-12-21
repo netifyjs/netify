@@ -2,31 +2,12 @@ import {
   type KeyObject,
   createCipheriv,
   createDecipheriv,
-  createPrivateKey,
-  createPublicKey,
   createSecretKey,
-  diffieHellman,
-  generateKeyPairSync,
-  hkdfSync,
 } from 'node:crypto'
 
 import { dataHeaderSize } from '../../packet/index.ts'
-import type { KeyPair } from '../keys/index.ts'
-
-/**
- * Keys for one end of a session
- */
-type SessionKeys = {
-  /**
-   * Encrypts outgoing packets
-   */
-  readonly send: Buffer
-
-  /**
-   * Decrypts incoming packets
-   */
-  readonly receive: Buffer
-}
+import { ReplayWindow } from '../../replay/index.ts'
+import type { SessionKeys } from '../session/index.ts'
 
 /**
  * Counter bytes plus the auth tag
@@ -42,16 +23,6 @@ const counterSize = 8
  * How far behind the newest a counter can land
  */
 const replayWindow = 2048
-
-/**
- * Masks a counter into the replay bitset
- */
-const replayMask = replayWindow - 1
-
-/**
- * Number of 32-bit words in the replay bitset
- */
-const replayWords = replayWindow >>> 5
 
 /**
  * AES-256-GCM for data packets, the header stays readable but is authenticated
@@ -72,35 +43,6 @@ export class PacketCipher {
    * Shared empty payload for zero-body packets
    */
   private static readonly empty: Uint8Array = new Uint8Array(0)
-
-  /**
-   * Reusable SPKI DER buffer for importing 32 byte X25519 public keys
-   */
-  private static readonly spki: Buffer = Buffer.from([
-    0x30,
-    0x2a,
-    0x30,
-    0x05,
-    0x06,
-    0x03,
-    0x2b,
-    0x65,
-    0x6e,
-    0x03,
-    0x21,
-    0x00,
-    ...new Uint8Array(32),
-  ])
-
-  /**
-   * Key pair the last private key was imported from, or null
-   */
-  private static importedPair: KeyPair | null = null
-
-  /**
-   * That pair's private key, ready for another exchange
-   */
-  private static importedKey: KeyObject | null = null
 
   /**
    * Encrypts outgoing packets
@@ -138,17 +80,12 @@ export class PacketCipher {
   private refusals: number
 
   /**
-   * Highest counter opened, or -1
+   * Counters opened lately
    */
-  private newest: number
+  private readonly opened: ReplayWindow
 
   /**
-   * Bitset of counters opened behind the newest
-   */
-  private readonly opened: Uint32Array
-
-  /**
-   * Usually built by PacketCipher.derive
+   * Usually built by KeyExchange.derive
    * @param keys send and receive keys
    */
   public constructor(keys: SessionKeys) {
@@ -158,9 +95,8 @@ export class PacketCipher {
     this.nonce = Buffer.alloc(12)
     this.aad = Buffer.alloc(dataHeaderSize)
     this.tag = Buffer.alloc(tagSize)
-    this.newest = -1
     this.refusals = 0
-    this.opened = new Uint32Array(replayWords)
+    this.opened = new ReplayWindow(replayWindow)
   }
 
   /**
@@ -168,100 +104,6 @@ export class PacketCipher {
    */
   public get replays(): number {
     return this.refusals
-  }
-
-  /**
-   * A fresh key pair, for a server with a fixed identity
-   */
-  public static generateKeyPair(): KeyPair {
-    const { privateKey } = generateKeyPairSync('x25519')
-    const jwk = privateKey.export({ format: 'jwk' })
-
-    return {
-      publicKey: Buffer.from(jwk.x ?? '', 'base64url'),
-      privateKey: Buffer.from(jwk.d ?? '', 'base64url'),
-    }
-  }
-
-  /**
-   * Derives session keys
-   * @param own local key pair
-   * @param theirs their 32 byte public key
-   * @param salt binds the keys to this session
-   * @param client whether this is the client end
-   */
-  public static derive(
-    own: KeyPair,
-    theirs: Uint8Array,
-    salt: Uint8Array,
-    client: boolean,
-  ): PacketCipher {
-    let shared: Buffer
-    try {
-      shared = diffieHellman({
-        privateKey: PacketCipher.privateKeyOf(own),
-        publicKey: PacketCipher.publicKeyOf(theirs),
-      })
-    } catch (cause) {
-      throw new Error('Key exchange failed', { cause })
-    }
-
-    const material = Buffer.from(
-      hkdfSync('sha256', shared, salt, 'netify reliable', 64),
-    )
-    const toServer = material.subarray(0, 32)
-    const toClient = material.subarray(32, 64)
-    return new PacketCipher(
-      client
-        ? { send: toServer, receive: toClient }
-        : { send: toClient, receive: toServer },
-    )
-  }
-
-  /**
-   * Imports a raw public key
-   * @param raw 32 bytes
-   */
-  private static publicKeyOf(raw: Uint8Array): KeyObject {
-    if (raw.length !== 32) throw new RangeError('Key length is invalid')
-
-    PacketCipher.spki.set(raw, 12)
-    return createPublicKey({
-      /**
-       * X25519 SPKI DER bytes
-       */
-      key: PacketCipher.spki,
-      /**
-       * Binary DER encoding
-       */
-      format: 'der',
-      /**
-       * SubjectPublicKeyInfo layout
-       */
-      type: 'spki',
-    })
-  }
-
-  /**
-   * Imports a raw key pair as a private key
-   * @param pair the raw keys
-   */
-  private static privateKeyOf(pair: KeyPair): KeyObject {
-    const known = PacketCipher.importedKey
-    if (known !== null && PacketCipher.importedPair === pair) return known
-
-    const key = createPrivateKey({
-      key: {
-        kty: 'OKP',
-        crv: 'X25519',
-        x: Buffer.from(pair.publicKey).toString('base64url'),
-        d: Buffer.from(pair.privateKey).toString('base64url'),
-      },
-      format: 'jwk',
-    })
-    PacketCipher.importedPair = pair
-    PacketCipher.importedKey = key
-    return key
   }
 
   /**
@@ -356,7 +198,7 @@ export class PacketCipher {
     }
 
     const counter = low
-    if (!this.canAdmit(counter)) {
+    if (this.opened.refuses(counter)) {
       this.refusals += 1
       return null
     }
@@ -397,58 +239,7 @@ export class PacketCipher {
       return null
     }
 
-    this.admit(counter)
+    this.opened.add(counter)
     return body
-  }
-
-  /**
-   * Whether a counter falls inside the open replay window without changing state
-   * @param counter the sender's packet counter
-   */
-  private canAdmit(counter: number): boolean {
-    const newest = this.newest
-    if (counter > newest) return true
-    if (newest - counter >= replayWindow) return false
-
-    const slot = counter & replayMask
-    return ((this.opened[slot >>> 5] ?? 0) & (1 << (slot & 31))) === 0
-  }
-
-  /**
-   * Marks a counter used, false for a repeat
-   * @param counter the sender's packet counter
-   */
-  private admit(counter: number): boolean {
-    const opened = this.opened
-    const newest = this.newest
-    const slot = counter & replayMask
-    const word = slot >>> 5
-    const bit = 1 << (slot & 31)
-    if (counter <= newest) {
-      if (
-        newest - counter >= replayWindow ||
-        ((opened[word] ?? 0) & bit) !== 0
-      ) {
-        return false
-      }
-
-      opened[word] = (opened[word] ?? 0) | bit
-      return true
-    }
-
-    if (counter - newest >= replayWindow) {
-      opened.fill(0)
-    } else {
-      for (let skipped = newest + 1; skipped < counter; skipped++) {
-        const skippedSlot = skipped & replayMask
-        const skippedWord = skippedSlot >>> 5
-        opened[skippedWord] =
-          (opened[skippedWord] ?? 0) & ~(1 << (skippedSlot & 31))
-      }
-    }
-
-    opened[word] = (opened[word] ?? 0) | bit
-    this.newest = counter
-    return true
   }
 }
