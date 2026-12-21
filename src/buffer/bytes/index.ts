@@ -1228,20 +1228,7 @@ export class ByteBuf {
     to: number,
     size: number,
   ): void {
-    if (size >= 24) {
-      if (from === 0 && size === source.length) {
-        target.set(source, to)
-        return
-      }
-
-      ByteBuf.bytes.copyRange(source, target, to, from, from + size)
-      return
-    }
-
-    let read = from
-    let write = to
-    const end = from + size
-    while (read < end) target[write++] = source[read++] ?? 0
+    RuntimeBytesHelper.copyBytes(source, from, target, to, size)
   }
 
   /**

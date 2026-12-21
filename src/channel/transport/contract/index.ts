@@ -53,6 +53,11 @@ export type Transport = {
   end(): void
 
   /**
+   * Cuts the socket off after a fault
+   */
+  abort?(): void
+
+  /**
    * Stops reads and says whether the socket can hold them back
    */
   pause(): boolean

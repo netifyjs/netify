@@ -7,6 +7,7 @@ import {
   HttpResponse,
   HttpResponseStatus,
   HttpServerCodec,
+  LastHttpContent,
 } from '../../../../src/codec/http/index.ts'
 import { Harness } from '../../../fixtures/harness/index.ts'
 
@@ -341,5 +342,47 @@ describe('HttpServerCodec', (): void => {
       expect<boolean>(harness.transport.ended).toBe(true)
       expect<string[]>(harness.errors()).toEqual(['Header timed out'])
     }
+  })
+
+  test('keeps a steady upload going past headerTimeout and cuts a slow drip', async (): Promise<void> => {
+    const limited = (minBodyRate?: number): HttpServerCodec =>
+      new HttpServerCodec({
+        /**
+         * Far shorter than the upload
+         */
+        headerTimeout: 60,
+        ...(minBodyRate === undefined ? {} : { minBodyRate }),
+      })
+    const head = 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 400\r\n\r\n'
+    const steady = new Harness(limited())
+    const drip = new Harness(limited())
+    const lenient = new Harness(limited(0))
+
+    for (const harness of [steady, drip, lenient]) {
+      await harness.feed(head)
+    }
+
+    for (let round = 0; round < 20; round++) {
+      await Bun.sleep(10)
+      await steady.feed('x'.repeat(20))
+      await drip.feed('x')
+      await lenient.feed('x')
+    }
+
+    expect<string>(steady.transport.text()).toBe('')
+    expect<unknown>(steady.recorder.messages.at(-1)).toBeInstanceOf(
+      LastHttpContent,
+    )
+    expect<string>(drip.transport.text()).toBe(refusal('408 Request Timeout'))
+    expect<string>(lenient.transport.text()).toBe('')
+
+    await Bun.sleep(150)
+    expect<string>(lenient.transport.text()).toBe(
+      refusal('408 Request Timeout'),
+    )
+    expect<string[]>(steady.errors()).toEqual([])
+    expect<() => HttpServerCodec>((): HttpServerCodec => limited(-1)).toThrow(
+      'Limit is invalid',
+    )
   })
 })

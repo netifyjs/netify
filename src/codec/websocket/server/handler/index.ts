@@ -1,14 +1,13 @@
 import type { HandlerContext } from '../../../../channel/context/index.ts'
-import { HttpHeaders } from '../../../http/headers/headers/index.ts'
 import { FullHttpRequest } from '../../../http/message/full/request/index.ts'
 import { FullHttpResponse } from '../../../http/message/full/response/index.ts'
-import { HttpMethod } from '../../../http/method/index.ts'
 import { HttpResponseStatus } from '../../../http/status/index.ts'
 import { WebSocketFrameDecoder } from '../../decoder/decoder/index.ts'
 import { WebSocketFrameEncoder } from '../../encoder/encoder/index.ts'
 import { WebSocketHandshakeComplete } from '../../handshake/index.ts'
 import { WebSocketKey } from '../../key/index.ts'
 import { WebSocketProtocolHandler } from '../../protocol/handler/index.ts'
+import { WebSocketRequest } from '../../request/index.ts'
 import { WebSocketUpgrade } from '../../upgrade/index.ts'
 import type { WebSocketServerOptions } from '../options/index.ts'
 
@@ -155,7 +154,7 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
     const rawKey = request.headers.getOnly('sec-websocket-key')
     const key =
       typeof rawKey === 'string' ? new WebSocketKey(rawKey.trim()) : null
-    const reason = this.refusal(request, key)
+    const reason = WebSocketRequest.shared.refusal(request, key)
     if (reason !== null || key === null) {
       this.reject(
         context,
@@ -220,33 +219,6 @@ export class WebSocketServerProtocolHandler extends WebSocketProtocolHandler {
       new WebSocketHandshakeComplete(request.uri, request.headers, subprotocol),
     )
     upgrade.release()
-  }
-
-  /**
-   * Has to be an HTTP/1.1 GET with Host, Connection upgrade and a proper key
-   * @param request upgrade to check
-   * @param key parsed Sec-WebSocket-Key header, or null
-   */
-  private refusal(
-    request: FullHttpRequest,
-    key: WebSocketKey | null,
-  ): string | null {
-    const host = request.headers.getOnly('host')
-
-    if (request.method !== HttpMethod.GET) return 'Method is not allowed'
-    if (!request.version.keepAliveDefault) return 'Version is unsupported'
-    if (typeof host !== 'string' || HttpHeaders.trim(host) === '') {
-      return 'Host header is invalid'
-    }
-
-    if (request.content.readableBytes > 0) return 'Upgrade body is not allowed'
-    if (!request.headers.hasToken('connection', 'upgrade')) {
-      return 'Connection header is invalid'
-    }
-
-    if (key?.isValid !== true) return 'Key is invalid'
-
-    return null
   }
 
   /**

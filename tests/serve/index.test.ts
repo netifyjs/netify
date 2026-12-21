@@ -25,7 +25,11 @@ import {
   type WebSocketBootstrapOptions,
   type WebSocketState,
 } from '../../src/serve/index.ts'
-import type { RuntimeWebSocketServer } from '../../src/runtime/index.ts'
+import {
+  Runtime,
+  type RuntimeTlsOptions,
+  type RuntimeWebSocketServer,
+} from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
@@ -441,6 +445,9 @@ describe('WebSocketBootstrap', (): void => {
         upgrade: async (request: Request): Promise<UpgradeVerdict> => {
           await Bun.sleep(20)
           if (request.url.includes('id=2')) throw new Error('Hook broke')
+          if (request.url.includes('id=3')) {
+            return { accept: true, headers: { 'bad name': 'x' } }
+          }
 
           return { accept: true }
         },
@@ -450,6 +457,14 @@ describe('WebSocketBootstrap', (): void => {
     const address = `127.0.0.1:${String(slow.port)}/game`
 
     const broken = await fetch(`http://${address}?id=2`)
+    const unusable = await fetch(`http://${address}?id=3`, {
+      headers: {
+        upgrade: 'websocket',
+        connection: 'upgrade',
+        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'sec-websocket-version': '13',
+      },
+    })
     const outcomes = await Promise.all(
       range(4).map(
         (): Promise<string> =>
@@ -467,9 +482,10 @@ describe('WebSocketBootstrap', (): void => {
     await until((): boolean => limited.protocols.length === 1)
 
     expect<number>(broken.status).toBe(500)
+    expect<number>(unusable.status).toBe(500)
     expect<string[]>(
       logger.entries.map((entry: LogEntry): string => entry.message),
-    ).toContain('Upgrade hook failed')
+    ).toEqual(['Upgrade hook failed', 'Upgrade failed'])
     expect<string[]>(outcomes.toSorted()).toEqual([
       'open',
       'refused',
@@ -493,6 +509,20 @@ describe('WebSocketBootstrap', (): void => {
     again.socket.close()
 
     expect<number>(turnedAway.status).toBe(429)
+  })
+
+  test('warns that compression is off on Node', async (): Promise<void> => {
+    const logger = new MemoryLogger()
+    Runtime.use(Runtime.node())
+    try {
+      await start(new RoomHandler(), { perMessageDeflate: true }, logger)
+    } finally {
+      Runtime.reset()
+    }
+
+    expect<string[]>(
+      logger.entries.map((entry: LogEntry): string => entry.message),
+    ).toEqual(['Compression is not supported on Node'])
   })
 
   test('reuses binary frames nobody kept', async (): Promise<void> => {
@@ -678,6 +708,40 @@ describe('WebSocketBootstrap', (): void => {
     expect<number>(stalledBytes).toBeGreaterThan(0)
     expect<number>(took).toBeGreaterThan(150)
     expect<number>(took).toBeLessThan(2000)
+  })
+
+  test('closes with 1011 once a queue overflows', async (): Promise<void> => {
+    const handler = new RoomHandler()
+    const server = await start(handler, {}, new MemoryLogger(), {
+      maxPendingBytes: 1000,
+      maxBacklogBytes: 1000,
+    })
+    const codes: number[] = []
+    const opened = async (): Promise<WebSocket> => {
+      const { socket } = await connect(server.port)
+      socket.onclose = (event: CloseEvent): void => {
+        codes.push(event.code)
+      }
+
+      return socket
+    }
+
+    await opened()
+    await until((): boolean => server.connections === 1)
+    server.channels[0]?.writeAndFlush(new Uint8Array(2000))
+    await until((): boolean => codes.length === 1)
+
+    const reader = await opened()
+    await until((): boolean => server.connections === 1)
+    server.channels[0]?.pauseReads()
+    reader.send(new Uint8Array(2000))
+    await until((): boolean => codes.length === 2)
+
+    expect<number[]>(codes).toEqual([1011, 1011])
+    expect<string[]>(handler.errors.map(String)).toEqual([
+      'QueueFullError: Write queue is full',
+      'Error: Read backlog is full',
+    ])
   })
 
   test('tells channels about a graceful shutdown and closes the rest at the deadline', async (): Promise<void> => {
@@ -972,5 +1036,75 @@ describe('WebSocketBootstrap', (): void => {
     } finally {
       process.off('unhandledRejection', onUnhandled)
     }
+  })
+
+  test('rolls back a failed reload and stops it on a closed server', async (): Promise<void> => {
+    const stopped: string[] = []
+    const running = (name: string): RuntimeWebSocketServer<WebSocketState> =>
+      ({
+        /**
+         * Notes who stopped
+         */
+        stop: (): void => {
+          stopped.push(name)
+        },
+      }) as unknown as RuntimeWebSocketServer<WebSocketState>
+    const before = {
+      /**
+       * Certificate in use
+       */
+      cert: 'before',
+      /**
+       * Key in use
+       */
+      key: 'before',
+    }
+    const restarts: unknown[] = []
+    let closing = false
+    const server: WebSocketServer = new WebSocketServer(
+      running('first'),
+      new Set<WebSocketChannel>(),
+      new WebSocketTopics(1024, (): void => undefined),
+      {
+        /**
+         * Fails on any certificate except the first
+         * @param tls certificates to serve
+         */
+        restart: async (
+          tls: RuntimeTlsOptions,
+        ): Promise<RuntimeWebSocketServer<WebSocketState>> => {
+          restarts.push(tls)
+          if (tls !== before) throw new Error('Server is closed')
+          if (!closing) return running('rollback')
+
+          await server.close()
+          return running('late')
+        },
+        /**
+         * Certificates in use
+         */
+        tls: before,
+      },
+    )
+    const next = {
+      /**
+       * Replacement certificate
+       */
+      cert: 'after',
+      /**
+       * Replacement key
+       */
+      key: 'after',
+    }
+
+    const failed = await caught(server.reloadTls(next))
+    expect<string>(failed.message).toBe('TLS reload failed')
+    expect<unknown[]>(restarts).toEqual([next, before])
+    expect<string[]>(stopped).toEqual(['first'])
+
+    closing = true
+    const late = await caught(server.reloadTls(next))
+    expect<string>(late.message).toBe('Server is closed')
+    expect<string | undefined>(stopped.at(-1)).toBe('late')
   })
 })

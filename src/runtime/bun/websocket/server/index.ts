@@ -78,6 +78,18 @@ export class BunWebSocketServerAdapter<T> implements RuntimeWebSocketServer<T> {
 
         return options.fetch(request, serverAdapter)
       },
+      ...(options.onError === undefined
+        ? {}
+        : {
+            /**
+             * Reports a fault and answers for it
+             * @param error what went wrong
+             */
+            error: (error: unknown): Response => {
+              options.onError?.(error)
+              return new Response(null, { status: 500 })
+            },
+          }),
       /**
        * WebSocket lifecycle handlers
        */

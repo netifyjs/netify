@@ -7,6 +7,8 @@ import type {
   OutboundFactory,
   OutboundLimits,
 } from '../../../channel/outbound/index.ts'
+import type { FlushWaiter } from '../../../channel/outbound/waiter/index.ts'
+import { FlushWaiters } from '../../../channel/outbound/waiters/index.ts'
 import type { Transport } from '../../../channel/transport/index.ts'
 import { BinaryWebSocketFrame } from '../../../codec/websocket/frame/binary/index.ts'
 import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
@@ -18,22 +20,16 @@ import { WebSocketTransport } from '../../transport/index.ts'
 import { MessageBacklog } from '../backlog/index.ts'
 import { ControlMessage } from '../control/message/index.ts'
 import { sendMessage } from '../delivery/index.ts'
+import { DueTopics } from '../due/index.ts'
 import type { QueuedMessage } from '../queued/index.ts'
 import type { WebSocketSink } from '../sink/index.ts'
 import { OutboundSubscriptions } from '../subscriptions/index.ts'
-import { FlushWaiters } from '../waiters/index.ts'
 
 /**
  * Messages waiting for a native WebSocket, one write is one message
  * @class
  */
 export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
-  /**
-   * Due outbounds grouped by joined topic
-   */
-  private static readonly dueByTopic: Map<string, Set<WebSocketOutbound>> =
-    new Map<string, Set<WebSocketOutbound>>()
-
   /**
    * Outbound currently inside a read callback, or null
    */
@@ -92,19 +88,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       active.send()
     }
 
-    if (WebSocketOutbound.dueByTopic.size === 0) return
-
-    if (topic !== undefined) {
-      const group = WebSocketOutbound.dueByTopic.get(topic)
-      if (group === undefined) return
-
-      for (const outbound of group) outbound.send()
-      return
-    }
-
-    for (const group of WebSocketOutbound.dueByTopic.values()) {
-      for (const outbound of group) outbound.send()
-    }
+    DueTopics.shared.send(topic)
   }
 
   /**
@@ -135,7 +119,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   /**
    * People waiting on flushed(), or null
    */
-  private waiters: FlushWaiters | null
+  private waiters: FlushWaiter[] | null
 
   /**
    * Messages waiting beyond the single pending slot, or null
@@ -432,8 +416,8 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (this.failure !== null) return Promise.reject(this.failure)
     if (this.size === 0) return Promise.resolve()
 
-    this.waiters ??= new FlushWaiters()
-    return this.waiters.wait(this.accounted + this.size)
+    this.waiters ??= []
+    return FlushWaiters.shared.enqueue(this.waiters, this.accounted + this.size)
   }
 
   /**
@@ -455,8 +439,10 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.pendingSize = 0
     this.pendingLent = false
     this.size = 0
-    this.waiters?.fail(error)
-    this.waiters = null
+    if (this.waiters !== null) {
+      FlushWaiters.shared.rejectAll(this.waiters, error)
+      this.waiters = null
+    }
   }
 
   /**
@@ -498,7 +484,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
         WebSocketOutbound.active !== this)
     ) {
       if (this.inDue) {
-        WebSocketOutbound.addDueTopic(topic, this)
+        DueTopics.shared.add(topic, this)
       } else {
         this.trackDue()
       }
@@ -514,7 +500,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   public unsubscribe(topic: string): boolean {
     const result = this.subscriptions.unsubscribe(topic)
     if (this.inDue) {
-      WebSocketOutbound.removeDueTopic(topic, this)
+      DueTopics.shared.remove(topic, this)
       if (!this.subscriptions.hasAny) this.inDue = false
     }
 
@@ -675,10 +661,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
         this.pending = null
         this.pendingSize = 0
         this.pendingLent = false
-        this.written += bytes
-        this.accounted += weight
-        this.size -= weight
-        if (this.waiters !== null) this.waiters.settle(this.accounted)
+        this.account(bytes, weight)
         if (this.subscriptions.isParked || !this.writable) this.caughtUp()
         return
       }
@@ -732,10 +715,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.pending = null
     this.pendingSize = 0
     this.pendingLent = false
-    this.written += bytes
-    this.accounted += weight
-    this.size -= weight
-    if (this.waiters !== null) this.waiters.settle(this.accounted)
+    this.account(bytes, weight)
   }
 
   /**
@@ -780,10 +760,21 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   private consume(backlog: MessageBacklog): void {
     const bytes = backlog.shift()
     const weight = bytes === 0 ? 1 : bytes
+    this.account(bytes, weight)
+  }
+
+  /**
+   * Moves a sent message from waiting to written
+   * @param bytes exact byte length sent
+   * @param weight accounted byte weight
+   */
+  private account(bytes: number, weight: number): void {
     this.written += bytes
     this.accounted += weight
     this.size -= weight
-    if (this.waiters !== null) this.waiters.settle(this.accounted)
+    if (this.waiters !== null) {
+      FlushWaiters.shared.settle(this.waiters, this.accounted)
+    }
   }
 
   /**
@@ -839,7 +830,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
 
     this.inDue = true
     for (const topic of joined) {
-      WebSocketOutbound.addDueTopic(topic, this)
+      DueTopics.shared.add(topic, this)
     }
   }
 
@@ -854,39 +845,8 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (joined === null) return
 
     for (const topic of joined) {
-      WebSocketOutbound.removeDueTopic(topic, this)
+      DueTopics.shared.remove(topic, this)
     }
-  }
-
-  /**
-   * Adds an outbound to a topic's due set
-   * @param topic topic name
-   * @param outbound due outbound
-   */
-  private static addDueTopic(topic: string, outbound: WebSocketOutbound): void {
-    let group = WebSocketOutbound.dueByTopic.get(topic)
-    if (group === undefined) {
-      group = new Set<WebSocketOutbound>()
-      WebSocketOutbound.dueByTopic.set(topic, group)
-    }
-
-    group.add(outbound)
-  }
-
-  /**
-   * Removes an outbound from a topic's due set
-   * @param topic topic name
-   * @param outbound due outbound
-   */
-  private static removeDueTopic(
-    topic: string,
-    outbound: WebSocketOutbound,
-  ): void {
-    const group = WebSocketOutbound.dueByTopic.get(topic)
-    if (group === undefined) return
-
-    group.delete(outbound)
-    if (group.size === 0) WebSocketOutbound.dueByTopic.delete(topic)
   }
 
   /**

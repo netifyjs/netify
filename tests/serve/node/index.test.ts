@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
 import * as net from 'node:net'
 
-import { NodeWebSocketServer } from '../../../src/runtime/node/websocket/index.ts'
+import { NodeWebSocketServer } from '../../../src/serve/node/index.ts'
 import type {
   RuntimeHeadersInit,
   RuntimeWebSocket,
@@ -266,6 +266,7 @@ async function startTestServer(
     readonly websocket?: Partial<
       RuntimeWebSocketHandler<Record<string, unknown>>
     >
+    readonly onError?: (error: unknown) => void
   } = {},
 ): Promise<RuntimeWebSocketServer<Record<string, unknown>>> {
   const defaultHandler: RuntimeWebSocketHandler<Record<string, unknown>> = {
@@ -333,6 +334,7 @@ async function startTestServer(
      * WebSocket callbacks
      */
     websocket: defaultHandler,
+    ...(overrides.onError === undefined ? {} : { onError: overrides.onError }),
   })
   servers.push(server)
   return server
@@ -628,6 +630,168 @@ describe('NodeWebSocketServer security and correctness', (): void => {
 
     expect(await closed.promise).toBe(1008)
     expect(sendResults).toEqual([100, 0])
+  })
+
+  test('reports callback faults, closing with 1011, and a lost peer with 1006', async (): Promise<void> => {
+    const errors: string[] = []
+    const codes: number[] = []
+    let closed = Promise.withResolvers<undefined>()
+    const server = await startTestServer({
+      fetch: (
+        request: Request,
+        owner: RuntimeWebSocketServer<Record<string, unknown>>,
+      ): Response | undefined => {
+        if (request.url.endsWith('/broken')) throw new Error('Gate broke')
+        if (owner.upgrade(request, { data: {} })) return undefined
+
+        return new Response(null, { status: 400 })
+      },
+      websocket: {
+        message: (): void => {
+          throw new Error('Handler broke')
+        },
+        close: (
+          _socket: RuntimeWebSocket<Record<string, unknown>>,
+          code: number,
+        ): void => {
+          codes.push(code)
+          closed.resolve(undefined)
+        },
+      },
+      onError: (error: unknown): void => {
+        errors.push(String(error))
+      },
+    })
+
+    const response = await sendRawHttp(
+      server.port,
+      'GET /broken HTTP/1.1\r\nHost: x\r\n\r\n',
+    )
+    const faulty = await openRawWebSocket(server.port)
+    faulty.socket.write(maskedFrame(0x1, new TextEncoder().encode('go')))
+    const frames = decodeServerFrames(
+      await readSocketBytes(faulty.socket, faulty.trailing, 4),
+    )
+    await closed.promise
+
+    closed = Promise.withResolvers<undefined>()
+    const lost = await openRawWebSocket(server.port)
+    lost.socket.resetAndDestroy()
+    await closed.promise
+
+    expect(response.startsWith('HTTP/1.1 500')).toBe(true)
+    expect(frames[0]?.payload).toEqual(new Uint8Array([0x03, 0xf3]))
+    expect(codes).toEqual([1011, 1006])
+    expect(errors).toEqual(['Error: Gate broke', 'Error: Handler broke'])
+  })
+
+  test('joins a message split into thousands of fragments', async (): Promise<void> => {
+    const count = 4000
+    const received = Promise.withResolvers<string | Uint8Array>()
+    const server = await startTestServer({
+      websocket: {
+        message: (
+          _socket: RuntimeWebSocket<Record<string, unknown>>,
+          message: string | Uint8Array,
+        ): void => {
+          received.resolve(message)
+        },
+        close: (): void => {
+          received.reject(new Error('Socket closed'))
+        },
+      },
+    })
+
+    const { socket } = await openRawWebSocket(server.port)
+    const fragments = Array.from({ length: count }, (_, index): Uint8Array => {
+      const frame = maskedFrame(index === 0 ? 0x2 : 0x0, new Uint8Array([7]))
+      if (index < count - 1) frame[0] = (frame[0] ?? 0) & 0x7f
+      return frame
+    })
+    socket.write(Buffer.concat(fragments))
+
+    expect(await received.promise).toEqual(new Uint8Array(count).fill(7))
+  })
+
+  test('fires drain after sends that reported backpressure', async (): Promise<void> => {
+    const results: number[] = []
+    const opened =
+      Promise.withResolvers<RuntimeWebSocket<Record<string, unknown>>>()
+    let drained = Promise.withResolvers<undefined>()
+
+    const server = await startTestServer({
+      websocket: {
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          opened.resolve(socket)
+        },
+        message: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          results.push(socket.sendBinary(new Uint8Array(100_000)))
+        },
+        drain: (): void => {
+          drained.resolve(undefined)
+        },
+      },
+    })
+
+    const { socket: client } = await openRawWebSocket(server.port)
+    client.resume()
+    client.write(maskedFrame(0x1, new TextEncoder().encode('go')))
+    await drained.promise
+
+    drained = Promise.withResolvers<undefined>()
+    const socket = await opened.promise
+    results.push(socket.sendBinary(new Uint8Array(40_000)))
+    results.push(socket.sendBinary(new Uint8Array(40_000)))
+    await drained.promise
+
+    expect(results).toEqual([-1, 40_000, -1])
+  })
+
+  test('queues up to backpressureLimit and refuses sends beyond it', async (): Promise<void> => {
+    const size = 5 * 1024 * 1024
+    const opened =
+      Promise.withResolvers<RuntimeWebSocket<Record<string, unknown>>>()
+    const drained = Promise.withResolvers<undefined>()
+
+    const server = await startTestServer({
+      websocket: {
+        backpressureLimit: 2 * size,
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          socket.subscribe('room')
+          opened.resolve(socket)
+        },
+        drain: (): void => {
+          drained.resolve(undefined)
+        },
+      },
+    })
+
+    const client = await openRawWebSocket(server.port)
+    client.socket.pause()
+    const socket = await opened.promise
+    expect(server.publish('room', new Uint8Array(size))).toBe(-1)
+
+    let accepted = 1
+    while (accepted < 20 && socket.sendBinary(new Uint8Array(size)) !== 0) {
+      accepted += 1
+      await Bun.sleep(1)
+    }
+
+    expect(accepted).toBeLessThan(20)
+    expect(socket.readyState).toBe(1)
+
+    const received = readSocketBytes(
+      client.socket,
+      client.trailing,
+      accepted * (size + 10),
+    )
+    client.socket.resume()
+    const frames = decodeServerFrames(await received)
+    await drained.promise
+
+    expect(frames.map((frame): number => frame.payload.byteLength)).toEqual(
+      new Array<number>(accepted).fill(size),
+    )
   })
 
   test('publishes pre-encoded frames and returns -1 under subscriber backpressure', async (): Promise<void> => {

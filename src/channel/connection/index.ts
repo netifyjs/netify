@@ -887,7 +887,7 @@ export class Channel {
    */
   protected overflow(): void {
     this.pipeline.fireExceptionCaught(new Error('Read backlog is full'))
-    this.hangUp()
+    this.cutOff()
   }
 
   /**
@@ -975,7 +975,7 @@ export class Channel {
       if (this.finished) return
 
       this.pipeline.fireExceptionCaught(error)
-      this.hangUp()
+      this.cutOff()
     })
   }
 
@@ -1020,6 +1020,17 @@ export class Channel {
     if (this.finished) return
 
     this.transport.end()
+    this.finish()
+  }
+
+  /**
+   * Cuts the socket off after a fault and closes the channel
+   */
+  private cutOff(): void {
+    if (this.finished) return
+
+    if (this.transport.abort === undefined) this.transport.end()
+    else this.transport.abort()
     this.finish()
   }
 

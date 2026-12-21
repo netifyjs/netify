@@ -226,7 +226,10 @@ export class NodeStreamTransport {
         let settled = false
 
         server.on('error', (error: Error): void => {
-          if (settled) return
+          if (settled) {
+            options.onError?.(error)
+            return
+          }
 
           settled = true
           reject(error)

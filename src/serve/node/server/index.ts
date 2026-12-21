@@ -1,20 +1,19 @@
 import type { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 
-import { Channel } from '../../../../channel/connection/index.ts'
-import type { Outbound } from '../../../../channel/outbound/contract/index.ts'
-import type { OutboundEvents } from '../../../../channel/outbound/events/index.ts'
-import type { OutboundLimits } from '../../../../channel/outbound/limits/index.ts'
-import { StreamOutbound } from '../../../../channel/outbound/stream/index.ts'
-import type { Transport } from '../../../../channel/transport/contract/index.ts'
-import { HttpObjectAggregator } from '../../../../codec/http/aggregator/index.ts'
-import { HttpHeaders } from '../../../../codec/http/headers/index.ts'
-import type { FullHttpRequest } from '../../../../codec/http/message/full/request/index.ts'
-import { HttpMethod } from '../../../../codec/http/method/index.ts'
-import { HttpServerCodec } from '../../../../codec/http/server/index.ts'
-import { WebSocketKey } from '../../../../codec/websocket/key/index.ts'
+import { Channel } from '../../../channel/connection/index.ts'
+import type { Outbound } from '../../../channel/outbound/contract/index.ts'
+import type { OutboundEvents } from '../../../channel/outbound/events/index.ts'
+import type { OutboundLimits } from '../../../channel/outbound/limits/index.ts'
+import { StreamOutbound } from '../../../channel/outbound/stream/index.ts'
+import type { Transport } from '../../../channel/transport/contract/index.ts'
+import { HttpObjectAggregator } from '../../../codec/http/aggregator/index.ts'
+import { HttpHeaders } from '../../../codec/http/headers/index.ts'
+import type { FullHttpRequest } from '../../../codec/http/message/full/request/index.ts'
+import { HttpServerCodec } from '../../../codec/http/server/index.ts'
+import { WebSocketKey } from '../../../codec/websocket/key/index.ts'
+import { WebSocketRequest } from '../../../codec/websocket/request/index.ts'
 import type {
   RuntimeServeWebSocketOptions,
   RuntimeTimeout,
@@ -22,8 +21,8 @@ import type {
   RuntimeWebSocketHandler,
   RuntimeWebSocketServer,
   RuntimeWebSocketUpgradeOptions,
-} from '../../../types/index.ts'
-import { NodeTlsConverter } from '../../tls/index.ts'
+} from '../../../runtime/types/index.ts'
+import { NodeTlsConverter } from '../../../runtime/node/tls/index.ts'
 import type { BoundAddress } from '../address/index.ts'
 import { NodeWebSocketIdleMonitor } from '../idle/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
@@ -73,6 +72,11 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   private readonly fetchHandler: RuntimeServeWebSocketOptions<T>['fetch']
 
   /**
+   * Caller fault callback, or undefined
+   */
+  private readonly onError: RuntimeServeWebSocketOptions<T>['onError']
+
+  /**
    * Pending requests inside fetch
    */
   private readonly pending: Map<Request, PendingUpgrade<T>>
@@ -114,6 +118,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     this.server = server
     this.bound = bound
     this.fetchHandler = options.fetch
+    this.onError = options.onError
     this.webSocketHandler = options.websocket
     this.pending = new Map<Request, PendingUpgrade<T>>()
     this.topics = new NodeWebSocketTopics<T>()
@@ -301,21 +306,16 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
 
     const incoming = entry.request
     const rawKey = incoming.headers.getOnly('sec-websocket-key')
-    const key =
-      typeof rawKey === 'string'
-        ? new WebSocketKey(HttpHeaders.trim(rawKey))
-        : null
-    if (NodeWebSocketServer.refusal(incoming, key) !== null || key === null) {
-      return false
-    }
+    if (typeof rawKey !== 'string') return false
+
+    const key = new WebSocketKey(HttpHeaders.trim(rawKey))
+    if (NodeWebSocketServer.refusal(incoming, key) !== null) return false
 
     if (options.headers !== undefined) {
       NodeHttpUpgradeHandler.validateHeaders(options.headers)
     }
 
-    entry.accept = createHash('sha1')
-      .update(`${key.value}${WebSocketKey.GUID}`)
-      .digest('base64')
+    entry.accept = key.accept()
     entry.upgraded = true
     entry.options = options
     return true
@@ -346,6 +346,14 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     request: Request,
   ): Response | undefined | Promise<Response | undefined> {
     return this.fetchHandler(request, this)
+  }
+
+  /**
+   * Passes a fault on to the caller
+   * @param error what went wrong
+   */
+  public reportError(error: unknown): void {
+    this.onError?.(error)
   }
 
   /**
@@ -456,6 +464,10 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
         holder.outbound = created
         return created
       },
+      /**
+       * Left to the socket's own backpressure limit
+       */
+      maxPendingBytes: Number.MAX_SAFE_INTEGER,
     })
     const activeOutbound = holder.outbound
     if (activeOutbound === null) {
@@ -500,10 +512,11 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     raw.on('drain', (): void => {
       transport.markDrained()
       channel.drained()
+      upgradedSocket?.notifyDrain()
     })
 
-    raw.on('error', (error: Error): void => {
-      channel.failed(error)
+    raw.on('error', (): void => {
+      channel.ended()
     })
 
     raw.once('close', (): void => {
@@ -514,31 +527,16 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   }
 
   /**
-   * Validates RFC 6455 upgrade requirements and returns a refusal reason, or null
+   * Why an upgrade can't go ahead, or null
    * @param incoming decoded HTTP request
-   * @param key parsed Sec-WebSocket-Key, or null
+   * @param key parsed Sec-WebSocket-Key
    */
   private static refusal(
     incoming: FullHttpRequest,
-    key: WebSocketKey | null,
+    key: WebSocketKey,
   ): string | null {
-    if (incoming.method !== HttpMethod.GET) return 'Method is not allowed'
-    if (!incoming.version.keepAliveDefault) return 'Version is unsupported'
-    if (incoming.content.readableBytes !== 0) {
-      return 'Upgrade body is not allowed'
-    }
-
-    const host = incoming.headers.getOnly('host')
-    if (typeof host !== 'string' || HttpHeaders.trim(host) === '') {
-      return 'Host header is invalid'
-    }
-
     if (!incoming.headers.hasToken('upgrade', 'websocket')) {
       return 'Upgrade header is invalid'
-    }
-
-    if (!incoming.headers.hasToken('connection', 'upgrade')) {
-      return 'Connection header is invalid'
     }
 
     const version = incoming.headers.getOnly('sec-websocket-version')
@@ -546,9 +544,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
       return 'Version header is invalid'
     }
 
-    if (key?.isValid !== true) return 'Key is invalid'
-
-    return null
+    return WebSocketRequest.shared.refusal(incoming, key)
   }
 
   /**
@@ -584,7 +580,9 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
 
         server.listen(listenOptions, (): void => {
           server.removeListener('error', onListenError)
-          server.on('error', (): void => undefined)
+          server.on('error', (error: Error): void => {
+            options.onError?.(error)
+          })
 
           const address = server.address()
           bound.hostname =

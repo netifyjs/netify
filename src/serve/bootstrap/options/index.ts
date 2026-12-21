@@ -56,7 +56,7 @@ export type WebSocketBootstrapOptions = {
   readonly closeOnBackpressureLimit?: boolean
 
   /**
-   * Compress messages with permessage-deflate, off by default
+   * Compress messages with permessage-deflate on Bun, off by default
    */
   readonly perMessageDeflate?: boolean
 

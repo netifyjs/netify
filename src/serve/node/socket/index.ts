@@ -1,15 +1,15 @@
 import { Buffer } from 'node:buffer'
 import type * as net from 'node:net'
 
-import type { Channel } from '../../../../channel/connection/index.ts'
-import type { Outbound } from '../../../../channel/outbound/contract/index.ts'
-import { CloseWebSocketFrame } from '../../../../codec/websocket/frame/close/index.ts'
-import { PingWebSocketFrame } from '../../../../codec/websocket/frame/ping/index.ts'
-import { PongWebSocketFrame } from '../../../../codec/websocket/frame/pong/index.ts'
+import type { Channel } from '../../../channel/connection/index.ts'
+import type { Outbound } from '../../../channel/outbound/contract/index.ts'
+import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
+import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
+import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
 import type {
   RuntimeWebSocket,
   RuntimeWebSocketHandler,
-} from '../../../types/index.ts'
+} from '../../../runtime/types/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
 import type { NodeChannelTransport } from '../transport/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'
@@ -45,7 +45,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   private readonly outbound: Outbound
 
   /**
-   * Transport adapter tracking socket backpressure and closure
+   * Transport adapter beneath the channel
    */
   private readonly transport: NodeChannelTransport
 
@@ -100,6 +100,16 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   private closeReason: string
 
   /**
+   * Whether the caller was told to wait for a drain
+   */
+  private owesDrain: boolean
+
+  /**
+   * Whether a check follows the next flush
+   */
+  private awaitingFlush: boolean
+
+  /**
    * @param data caller state
    * @param remoteAddress peer IP
    * @param channel Netify channel with frame codecs installed
@@ -134,6 +144,8 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     this.closeNotified = false
     this.closeCode = 1006
     this.closeReason = ''
+    this.owesDrain = false
+    this.awaitingFlush = false
   }
 
   /**
@@ -446,10 +458,13 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   }
 
   /**
-   * Notifies the drain callback after write pressure clears
+   * Fires the drain callback a backpressured send is still owed
    */
   public notifyDrain(): void {
-    if (this.state === 1) this.handler.drain?.(this)
+    if (!this.owesDrain || !this.isWritable) return
+
+    this.owesDrain = false
+    this.handler.drain?.(this)
   }
 
   /**
@@ -483,14 +498,15 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   }
 
   /**
-   * Enforces backpressureLimit and closeOnBackpressureLimit
+   * Whether the queue still has room under the caller's limits
    * @param incomingBytes byte count about to be queued
    */
   private checkBackpressure(incomingBytes: number): boolean {
     const limit = this.handler.backpressureLimit
     if (limit <= 0) return true
 
-    if (this.queuedBytes() + incomingBytes <= limit) return true
+    const queued = this.queuedBytes()
+    if (queued + incomingBytes <= limit) return true
 
     if (this.handler.closeOnBackpressureLimit) {
       this.closeCode = 1008
@@ -499,7 +515,10 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
       return false
     }
 
-    return true
+    if (queued < limit || incomingBytes === 0) return true
+
+    this.oweDrain()
+    return false
   }
 
   /**
@@ -507,8 +526,31 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * @param payloadBytes payload length
    */
   private deliveryStatus(payloadBytes: number): number {
-    if (!this.channel.isWritable || this.transport.isBackpressured) return -1
+    if (!this.channel.isWritable || this.transport.isBackpressured) {
+      this.oweDrain()
+      return -1
+    }
 
     return payloadBytes > 0 ? payloadBytes : 1
+  }
+
+  /**
+   * Remembers to fire drain once there's room again
+   */
+  private oweDrain(): void {
+    this.owesDrain = true
+    if (this.awaitingFlush || this.transport.isBackpressured) return
+
+    this.awaitingFlush = true
+    void this.channel.flushed().then(
+      (): void => {
+        this.awaitingFlush = false
+        this.notifyDrain()
+        if (this.owesDrain && this.state === 1) this.oweDrain()
+      },
+      (): void => {
+        this.awaitingFlush = false
+      },
+    )
   }
 }

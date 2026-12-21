@@ -27,7 +27,6 @@ import { NodeProcessAdapter } from '../process/child/index.ts'
 import { NodeThreadAdapter } from '../process/thread/index.ts'
 import { NodeStreamTransport } from '../socket/transport/index.ts'
 import { NodeUdpSocketAdapter } from '../udp/socket/index.ts'
-import { NodeWebSocketServer } from '../websocket/server/index.ts'
 import { NodeXmlParser } from '../xml/parser/index.ts'
 import type { ZlibWithZstd } from '../zstd/bindings/index.ts'
 import type { ZstdCompressSync } from '../zstd/compress/index.ts'
@@ -118,9 +117,12 @@ export class NodeRuntime implements RuntimeAdapter {
    * Starts a WebSocket-capable HTTP server
    * @param options bind settings, fetch gate and callbacks
    */
-  public serveWebSocket<T = unknown>(
+  public async serveWebSocket<T = unknown>(
     options: RuntimeServeWebSocketOptions<T>,
   ): Promise<RuntimeWebSocketServer<T>> {
+    const { NodeWebSocketServer } =
+      await import('../../../serve/node/server/index.ts')
+
     return NodeWebSocketServer.start<T>(options)
   }
 

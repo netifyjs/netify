@@ -71,6 +71,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   public static readonly defaultMaxTrailerCount: number = 32
 
   /**
+   * 240 bytes a second
+   */
+  public static readonly defaultMinBodyRate: number = 240
+
+  /**
    * Runtime byte helpers cached for HTTP line and header decoding
    */
   protected static readonly bytes: RuntimeBytes = RuntimeBytesHelper.shared
@@ -91,7 +96,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
   private readonly chunk: HttpChunkDecoder
 
   /**
-   * Clock on a head that's still arriving, or null
+   * Clock on a message that's still arriving, or null
    */
   private readonly deadline: HeadDeadline | null
 
@@ -168,6 +173,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
             (context: HandlerContext): void => {
               this.expire(context)
             },
+            options.minBodyRate ?? HttpObjectDecoder.defaultMinBodyRate,
           )
     this.head = new HttpHeadBytes(
       maxInitialLineLength,
@@ -383,7 +389,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
           this.state === 'chunkEnd' ||
           this.state === 'trailers')
       ) {
-        this.deadline?.start(context)
+        this.deadline?.startBody(context)
       }
     } catch (error) {
       this.deadline?.cancel()
@@ -445,6 +451,9 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
     ) {
       return 'Limit is invalid'
     }
+
+    const rate = options.minBodyRate ?? 0
+    if (!Number.isFinite(rate) || rate < 0) return 'Limit is invalid'
 
     const timeout = options.headerTimeout ?? 0
     if (!(timeout >= 0 && timeout <= HeadDeadline.longest)) {
@@ -524,13 +533,13 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
         if (this.chunk.readFixed(input, out)) this.endMessage()
         return
       case 'chunkSize':
-        this.readChunkSize(context, input)
+        this.readChunkSize(input)
         return
       case 'chunkData':
         if (this.chunk.readChunkData(input, out)) this.state = 'chunkEnd'
         return
       case 'chunkEnd':
-        this.readChunkEnd(context, input)
+        this.readChunkEnd(input)
         return
       case 'untilClose':
         this.chunk.readUntilClose(input, out)
@@ -594,7 +603,7 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
       this.state === 'trailers',
     )
     if (!complete) {
-      this.deadline?.start(context)
+      if (this.state === 'headers') this.deadline?.start(context)
       return
     }
 
@@ -639,8 +648,10 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
     out.push(message)
     if (mode === 'fixed') {
+      this.deadline?.stop()
       this.state = 'fixed'
     } else if (mode === 'chunked') {
+      this.deadline?.stop()
       this.state = 'chunkSize'
     } else if (mode === 'close') {
       this.deadline?.stop()
@@ -680,15 +691,11 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Reads the hex size, dropping extensions, and moves on to trailers at zero
-   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    */
-  private readChunkSize(context: HandlerContext, input: ByteBuf): void {
+  private readChunkSize(input: ByteBuf): void {
     const next = this.chunk.readChunkSize(input, this.block)
-    if (next === 'pending') {
-      this.deadline?.start(context)
-      return
-    }
+    if (next === 'pending') return
 
     if (next === 'trailers') {
       this.begin(new HttpHeaders(), 'trailers')
@@ -700,16 +707,10 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
 
   /**
    * Expects an empty line straight after the chunk data
-   * @param context slot the head clock closes through
    * @param input bytes gathered so far
    */
-  private readChunkEnd(context: HandlerContext, input: ByteBuf): void {
-    if (!this.chunk.readChunkEnd(input, this.block)) {
-      this.deadline?.start(context)
-      return
-    }
-
-    this.state = 'chunkSize'
+  private readChunkEnd(input: ByteBuf): void {
+    if (this.chunk.readChunkEnd(input, this.block)) this.state = 'chunkSize'
   }
 
   /**

@@ -177,6 +177,37 @@ export class RuntimeBytesHelper implements RuntimeBytes {
   }
 
   /**
+   * Copies bytes between arrays, natively unless the run is tiny
+   * @param source where to copy from
+   * @param from start in source
+   * @param target where to copy to
+   * @param to start in target
+   * @param size how many bytes
+   */
+  public static copyBytes(
+    source: Uint8Array,
+    from: number,
+    target: Uint8Array,
+    to: number,
+    size: number,
+  ): void {
+    if (size >= 24) {
+      if (from === 0 && size === source.length) {
+        target.set(source, to)
+        return
+      }
+
+      RuntimeBytesHelper.shared.copyRange(source, target, to, from, from + size)
+      return
+    }
+
+    let read = from
+    let write = to
+    const end = from + size
+    while (read < end) target[write++] = source[read++] ?? 0
+  }
+
+  /**
    * Encodes bytes as standard base64
    * @param bytes raw bytes
    */

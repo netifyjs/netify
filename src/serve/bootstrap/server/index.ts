@@ -21,6 +21,11 @@ type StoppableServer = {
 }
 
 /**
+ * Starts a server on the bound address with the given certificates
+ */
+type Restart = NonNullable<WebSocketReloadOptions['restart']>
+
+/**
  * A running WebSocket server
  * @class
  */
@@ -48,13 +53,7 @@ export class WebSocketServer extends ServerChannel {
   /**
    * Starts a replacement server with new TLS settings, or null
    */
-  private readonly restart:
-    | ((
-        tls: RuntimeTlsOptions,
-      ) =>
-        | RuntimeWebSocketServer<WebSocketState>
-        | Promise<RuntimeWebSocketServer<WebSocketState>>)
-    | null
+  private readonly restart: Restart | null
 
   /**
    * Active TLS settings used for rollback on failure, or null
@@ -155,15 +154,9 @@ export class WebSocketServer extends ServerChannel {
         throw new Error('TLS reload failed', { cause })
       }
 
-      if (!this.isOpen) {
-        next.stop(false)
-        throw new Error('Server is closed')
-      }
-
       const previous = this.server
-      this.server = next
+      this.adopt(next)
       this.currentTls = tls
-      this.topics.addServer(next)
       this.retire(previous)
       return
     }
@@ -172,35 +165,52 @@ export class WebSocketServer extends ServerChannel {
     const previousTls = this.currentTls
     this.retire(previous)
 
+    let next: RuntimeWebSocketServer<WebSocketState>
     try {
-      const next = await restart(tls)
-      if (!this.isOpen) {
-        next.stop(false)
-        throw new Error('Server is closed')
-      }
-
-      this.server = next
-      this.currentTls = tls
-      this.topics.addServer(next)
+      next = await restart(tls)
     } catch (cause) {
-      if (cause instanceof Error && cause.message === 'Server is closed') {
-        throw cause
-      }
-
       if (this.isOpen && previousTls !== null) {
-        try {
-          const rollback = await restart(previousTls)
-          this.server = rollback
-          this.topics.addServer(rollback)
-        } catch (rollbackCause) {
-          throw new Error('TLS reload rollback failed', {
-            cause: rollbackCause,
-          })
-        }
+        await this.rollBack(restart, previousTls)
       }
 
       throw new Error('TLS reload failed', { cause })
     }
+
+    this.adopt(next)
+    this.currentTls = tls
+  }
+
+  /**
+   * Brings the server back up on the certificates it had
+   * @param restart starts a server on the bound address
+   * @param tls certificates in use before the reload
+   */
+  private async rollBack(
+    restart: Restart,
+    tls: RuntimeTlsOptions,
+  ): Promise<void> {
+    let previous: RuntimeWebSocketServer<WebSocketState>
+    try {
+      previous = await restart(tls)
+    } catch (cause) {
+      throw new Error('TLS reload rollback failed', { cause })
+    }
+
+    this.adopt(previous)
+  }
+
+  /**
+   * Switches to a freshly started server, or stops it if closed meanwhile
+   * @param next server that came up
+   */
+  private adopt(next: RuntimeWebSocketServer<WebSocketState>): void {
+    if (!this.isOpen) {
+      next.stop(false)
+      throw new Error('Server is closed')
+    }
+
+    this.server = next
+    this.topics.addServer(next)
   }
 
   /**

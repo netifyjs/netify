@@ -1,30 +1,14 @@
-import type { ByteBuf } from '../../../../buffer/index.ts'
-import type { HandlerContext } from '../../../../channel/context/index.ts'
-import { InboundHandlerAdapter } from '../../../../channel/handler/inbound/index.ts'
-import { CorruptedFrameError } from '../../../../codec/websocket/error/index.ts'
-import { BinaryWebSocketFrame } from '../../../../codec/websocket/frame/binary/index.ts'
-import { CloseWebSocketFrame } from '../../../../codec/websocket/frame/close/index.ts'
-import { ContinuationWebSocketFrame } from '../../../../codec/websocket/frame/continuation/index.ts'
-import { WebSocketOpcode } from '../../../../codec/websocket/frame/opcode/index.ts'
-import { PingWebSocketFrame } from '../../../../codec/websocket/frame/ping/index.ts'
-import { PongWebSocketFrame } from '../../../../codec/websocket/frame/pong/index.ts'
-import { TextWebSocketFrame } from '../../../../codec/websocket/frame/text/index.ts'
-import { RuntimeBytesHelper } from '../../../bytes/index.ts'
+import type { HandlerContext } from '../../../channel/context/index.ts'
+import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
+import { CorruptedFrameError } from '../../../codec/websocket/error/index.ts'
+import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
+import { WebSocketOpcode } from '../../../codec/websocket/frame/opcode/index.ts'
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type {
   RuntimeBytes,
-  RuntimeWebSocket,
   RuntimeWebSocketHandler,
-} from '../../../types/index.ts'
+} from '../../../runtime/types/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
-
-/**
- * Message callback optionally accepting the precomputed UTF-8 byte length
- */
-type SizedMessageCallback<T> = (
-  socket: RuntimeWebSocket<T>,
-  message: string | Uint8Array,
-  byteLength?: number,
-) => void
 
 /**
  * Pipeline handler delivering decoded WebSocket frames to a NodeWebSocketAdapter
@@ -62,9 +46,9 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   private readonly handler: RuntimeWebSocketHandler<T>
 
   /**
-   * Message callback forwarding optional UTF-8 byte length
+   * Hears about faults in the callbacks
    */
-  private readonly sizedMessage: SizedMessageCallback<T>
+  private readonly report: (error: unknown) => void
 
   /**
    * Fragmented message kind currently being reassembled, or null
@@ -84,27 +68,21 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   /**
    * @param socket WebSocket adapter receiving events
    * @param handler caller lifecycle callbacks and limits
+   * @param report hears about faults in the callbacks
    */
   public constructor(
     socket: NodeWebSocketAdapter<T>,
     handler: RuntimeWebSocketHandler<T>,
+    report: (error: unknown) => void,
   ) {
     super()
 
     this.socket = socket
     this.handler = handler
-    this.sizedMessage = handler.message
+    this.report = report
     this.fragmentKind = null
     this.fragmentChunks = []
     this.fragmentBytes = 0
-  }
-
-  /**
-   * Forwards writability recovery to the WebSocket drain hook
-   * @param context handler context
-   */
-  public override channelWritabilityChanged(context: HandlerContext): void {
-    if (context.channel.isWritable) this.socket.notifyDrain()
   }
 
   /**
@@ -142,7 +120,7 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
                   start,
                   start + length,
                 )
-        this.sizedMessage(this.socket, text, length)
+        this.handler.message(this.socket, text, length)
         return
       }
 
@@ -203,7 +181,7 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   }
 
   /**
-   * Dispatches decoded WebSocket frames
+   * Handles the close frame, every other kind comes through receiveFrame
    * @param _context handler context
    * @param message decoded frame
    */
@@ -213,71 +191,13 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   ): void {
     this.socket.resetIdle()
 
-    if (message instanceof TextWebSocketFrame) {
-      if (message.finalFragment) {
-        const rawText = message.rawText
-        const byteLength =
-          rawText !== null
-            ? message.textByteLength >= 0
-              ? message.textByteLength
-              : undefined
-            : message.content.readableBytes
-        this.sizedMessage(this.socket, message.text(), byteLength)
-        return
-      }
-
-      this.beginFragment(
-        'text',
-        NodeWebSocketFrameHandler.bytesOf(message.content),
-      )
-      return
-    }
-
-    if (message instanceof BinaryWebSocketFrame) {
-      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
-      if (message.finalFragment) {
-        this.handler.message(this.socket, payload)
-        return
-      }
-
-      this.beginFragment('binary', payload)
-      return
-    }
-
-    if (message instanceof ContinuationWebSocketFrame) {
-      this.appendFragment(
-        NodeWebSocketFrameHandler.bytesOf(message.content),
-        message.finalFragment,
-      )
-      return
-    }
-
     if (message instanceof CloseWebSocketFrame) {
       this.socket.handleRemoteClose(message.statusCode, message.reasonText)
-      return
-    }
-
-    if (message instanceof PingWebSocketFrame) {
-      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
-      if (this.socket.readyState === 1) {
-        this.socket.replyPong(payload)
-      }
-
-      if (this.socket.readyState === 1) {
-        this.handler.ping?.(this.socket, payload)
-      }
-
-      return
-    }
-
-    if (message instanceof PongWebSocketFrame) {
-      const payload = NodeWebSocketFrameHandler.bytesOf(message.content)
-      this.handler.pong?.(this.socket, payload)
     }
   }
 
   /**
-   * Closes the WebSocket with the protocol close status on decoder errors
+   * Closes with the status of a bad frame, or 1011 for any other fault
    * @param _context handler context
    * @param error decoder or pipeline error
    */
@@ -285,8 +205,13 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
     _context: HandlerContext,
     error: unknown,
   ): void {
-    const status = error instanceof CorruptedFrameError ? error.status : 1002
-    this.socket.close(status, '')
+    if (error instanceof CorruptedFrameError) {
+      this.socket.close(error.status, '')
+      return
+    }
+
+    this.report(error)
+    this.socket.close(1011, '')
   }
 
   /**
@@ -361,20 +286,6 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
       return
     }
 
-    this.sizedMessage(this.socket, decoded, total)
-  }
-
-  /**
-   * Extracts a Uint8Array view or copy from a frame ByteBuf
-   * @param content frame payload buffer
-   */
-  private static bytesOf(content: ByteBuf): Uint8Array {
-    const start = content.arrayOffset + content.readerIndex
-    const end = content.arrayOffset + content.writerIndex
-    if (start === end) return NodeWebSocketFrameHandler.emptyBytes
-
-    return content.sharesBacking
-      ? content.array.slice(start, end)
-      : content.array.subarray(start, end)
+    this.handler.message(this.socket, decoded, total)
   }
 }

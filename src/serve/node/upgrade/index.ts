@@ -1,21 +1,21 @@
 import type * as net from 'node:net'
 
-import type { HandlerContext } from '../../../../channel/context/index.ts'
-import { InboundHandlerAdapter } from '../../../../channel/handler/inbound/index.ts'
-import type { Channel } from '../../../../channel/connection/index.ts'
-import type { Outbound } from '../../../../channel/outbound/contract/index.ts'
-import { HttpHeaders } from '../../../../codec/http/headers/index.ts'
-import { FullHttpRequest } from '../../../../codec/http/message/full/request/index.ts'
-import { FullHttpResponse } from '../../../../codec/http/message/full/response/index.ts'
-import { HttpResponseStatus } from '../../../../codec/http/status/index.ts'
-import { HttpVersion } from '../../../../codec/http/version/index.ts'
-import { WebSocketFrameDecoder } from '../../../../codec/websocket/decoder/index.ts'
-import { WebSocketFrameEncoder } from '../../../../codec/websocket/encoder/index.ts'
-import { WebSocketUpgrade } from '../../../../codec/websocket/upgrade/index.ts'
+import type { HandlerContext } from '../../../channel/context/index.ts'
+import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
+import type { Channel } from '../../../channel/connection/index.ts'
+import type { Outbound } from '../../../channel/outbound/contract/index.ts'
+import { HttpHeaders } from '../../../codec/http/headers/index.ts'
+import { FullHttpRequest } from '../../../codec/http/message/full/request/index.ts'
+import { FullHttpResponse } from '../../../codec/http/message/full/response/index.ts'
+import { HttpResponseStatus } from '../../../codec/http/status/index.ts'
+import { HttpVersion } from '../../../codec/http/version/index.ts'
+import { WebSocketFrameDecoder } from '../../../codec/websocket/decoder/index.ts'
+import { WebSocketFrameEncoder } from '../../../codec/websocket/encoder/index.ts'
+import { WebSocketUpgrade } from '../../../codec/websocket/upgrade/index.ts'
 import type {
   RuntimeHeadersInit,
   RuntimeWebSocketUpgradeOptions,
-} from '../../../types/index.ts'
+} from '../../../runtime/types/index.ts'
 import { NodeWebSocketFrameHandler } from '../frames/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
@@ -34,6 +34,11 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
     new Set<string>(['upgrade', 'connection', 'sec-websocket-accept'])
 
   /**
+   * Most fragments one message may come in
+   */
+  private static readonly maxFragments: number = 16_384
+
+  /**
    * Owning WebSocket server
    */
   private readonly server: NodeWebSocketServer<T>
@@ -49,7 +54,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
   private readonly outbound: Outbound
 
   /**
-   * Transport adapter backing the channel
+   * Transport adapter beneath the channel
    */
   private readonly transport: NodeChannelTransport
 
@@ -163,7 +168,8 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
       let fetchFailed = false
       try {
         response = await this.server.invokeFetch(request)
-      } catch {
+      } catch (error) {
+        this.server.reportError(error)
         fetchFailed = true
         response = new Response(null, {
           /**
@@ -218,7 +224,8 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
           }),
       )
       void this.channel.close()
-    } catch {
+    } catch (error) {
+      this.server.reportError(error)
       if (!this.responseStarted) {
         this.sendErrorStatus(context, HttpResponseStatus.INTERNAL_SERVER_ERROR)
         return
@@ -289,6 +296,10 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
          */
         maxMessagePayloadLength: webSocketHandler.maxPayloadLength,
         /**
+         * Maximum fragments per message
+         */
+        maxFragments: NodeHttpUpgradeHandler.maxFragments,
+        /**
          * Unmask frames inside the read buffer
          */
         inPlace: true,
@@ -328,6 +339,9 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
       const frameHandler = new NodeWebSocketFrameHandler<T>(
         adapter,
         webSocketHandler,
+        (error: unknown): void => {
+          this.server.reportError(error)
+        },
       )
       decoder.attachReceiver(
         (
