@@ -100,20 +100,6 @@ export class PoolIdleStore {
   }
 
   /**
-   * Underlying idle channel ring queue
-   */
-  public get queue(): RingQueue<Channel> {
-    return this.channels
-  }
-
-  /**
-   * Underlying idle timestamp ring queue
-   */
-  public get times(): RingQueue<number> {
-    return this.timestamps
-  }
-
-  /**
    * Stores a healthy idle channel and schedules expiry sweeping
    * @param channel healthy channel returning to the pool
    */

@@ -1,4 +1,5 @@
 import type { Channel } from '../../channel/index.ts'
+import type { RuntimeTimeout } from '../../runtime/types/index.ts'
 import type { PoolCloser } from '../closer/index.ts'
 import type { PoolDialer } from '../dialer/index.ts'
 import type { PoolIdleStore } from '../idle/index.ts'
@@ -11,6 +12,16 @@ import type { PoolTracker } from '../tracker/index.ts'
  * @class
  */
 export class PoolProvisioner {
+  /**
+   * Milliseconds before the first retry of a failed dial
+   */
+  private static readonly firstRetryDelay: number = 100
+
+  /**
+   * Longest wait between retries
+   */
+  private static readonly maxRetryDelay: number = 5000
+
   /**
    * Minimum connections to retain
    */
@@ -62,6 +73,16 @@ export class PoolProvisioner {
   private pendingWaiterDials: number
 
   /**
+   * Failed tries at getting back to min in a row
+   */
+  private failures: number
+
+  /**
+   * Waits out a failed dial, or null
+   */
+  private retry: RuntimeTimeout | null
+
+  /**
    * Builds a connection provisioner for a channel pool
    * @param min minimum connections to retain
    * @param max maximum concurrent connections allowed
@@ -94,6 +115,8 @@ export class PoolProvisioner {
     this.waiters = waiters
     this.onTimeout = onTimeout
     this.pendingWaiterDials = 0
+    this.failures = 0
+    this.retry = null
   }
 
   /**
@@ -208,11 +231,17 @@ export class PoolProvisioner {
    * Starts background dials to keep at least min connections alive
    */
   public replenish(): void {
-    if (this.closer.isClosed || this.min === 0) return
+    if (this.closer.isClosed || this.retry !== null) return
 
-    while (this.totalCount < this.min) {
-      void this.dialForIdle().catch((): undefined => undefined)
-    }
+    while (this.totalCount < this.min) void this.refill()
+  }
+
+  /**
+   * Drops a waiting retry
+   */
+  public stop(): void {
+    if (this.retry !== null) clearTimeout(this.retry)
+    this.retry = null
   }
 
   /**
@@ -222,6 +251,36 @@ export class PoolProvisioner {
   public destroy(channel: Channel): void {
     this.idle.delete(channel)
     this.tracker.destroy(channel)
+  }
+
+  /**
+   * Opens one connection towards min, trying again later if that fails
+   */
+  private async refill(): Promise<void> {
+    try {
+      await this.dialForIdle()
+      this.failures = 0
+    } catch {
+      this.retryLater()
+    }
+  }
+
+  /**
+   * Waits longer after each failed dial before the next try
+   */
+  private retryLater(): void {
+    if (this.closer.isClosed || this.retry !== null) return
+
+    const delay = Math.min(
+      PoolProvisioner.maxRetryDelay,
+      PoolProvisioner.firstRetryDelay * 2 ** this.failures,
+    )
+    this.failures += 1
+    this.retry = setTimeout((): void => {
+      this.retry = null
+      this.replenish()
+    }, delay)
+    this.retry.unref()
   }
 
   /**

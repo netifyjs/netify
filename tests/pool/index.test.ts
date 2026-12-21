@@ -789,8 +789,10 @@ describe('ChannelPool', (): void => {
 
     const queues = pool as unknown as {
       readonly waiters: { readonly length: number }
-      readonly idleChannels: { readonly length: number }
-      readonly idleAt: { readonly length: number }
+      readonly idle: {
+        readonly channels: { readonly length: number }
+        readonly timestamps: { readonly length: number }
+      }
     }
     expect<number>(queues.waiters.length).toBeLessThanOrEqual(16)
     expect<number>(pool.stats.waiting).toBe(0)
@@ -803,8 +805,10 @@ describe('ChannelPool', (): void => {
       await Bun.sleep(0)
     }
 
-    expect<number>(queues.idleChannels.length).toBeLessThanOrEqual(18)
-    expect<number>(queues.idleAt.length).toBe(queues.idleChannels.length)
+    expect<number>(queues.idle.channels.length).toBeLessThanOrEqual(18)
+    expect<number>(queues.idle.timestamps.length).toBe(
+      queues.idle.channels.length,
+    )
 
     const unhandled: unknown[] = []
     const onUnhandled = (reason: unknown): void => {
@@ -823,5 +827,44 @@ describe('ChannelPool', (): void => {
     }
 
     expect<unknown[]>(unhandled).toEqual([])
+  })
+
+  test('keeps trying to get back to min after dials fail', async (): Promise<void> => {
+    let dials = 0
+    let isUp = true
+    const pool = ChannelPool.of({
+      bootstrap: new ControlledBootstrap((): Promise<Channel> => {
+        dials += 1
+        return isUp
+          ? Promise.resolve<Channel>(fakeChannel())
+          : Promise.reject<Channel>(new Error('Connection refused'))
+      }),
+      address: { hostname, port: 1 },
+      min: 2,
+      max: 4,
+    })
+    pools.push(pool)
+    await pool.warm()
+
+    isUp = false
+    const channel = await pool.acquire()
+    pool.discard(channel)
+    await Bun.sleep(400)
+    const tried = dials - 2
+    isUp = true
+    await Bun.sleep(700)
+    const { idle } = pool.stats
+
+    isUp = false
+    pool.discard(await pool.acquire())
+    await Bun.sleep(20)
+    await pool.close()
+    const last = dials
+    await Bun.sleep(300)
+
+    expect<number>(tried).toBeGreaterThan(1)
+    expect<number>(tried).toBeLessThan(6)
+    expect<number>(idle).toBe(2)
+    expect<number>(dials).toBe(last)
   })
 })

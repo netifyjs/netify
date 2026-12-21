@@ -1,6 +1,5 @@
 import type { DrainOptions } from '../../bootstrap/listener/index.ts'
 import type { Channel } from '../../channel/index.ts'
-import type { RingQueue } from '../../queue/index.ts'
 import type { PoolAcquireOptions } from '../acquire/index.ts'
 import { PoolCloser } from '../closer/index.ts'
 import { PoolConfig } from '../config/index.ts'
@@ -318,20 +317,6 @@ export class ChannelPool {
   }
 
   /**
-   * Underlying idle channel ring queue
-   */
-  private get idleChannels(): RingQueue<Channel> {
-    return this.idle.queue
-  }
-
-  /**
-   * Underlying idle timestamp ring queue
-   */
-  private get idleAt(): RingQueue<number> {
-    return this.idle.times
-  }
-
-  /**
    * Handles pool recovery after a managed channel closes externally
    * @param channel closed channel
    * @param wasLeased whether the channel was checked out
@@ -366,6 +351,7 @@ export class ChannelPool {
     this.dialer.abort(error)
     this.waiters.stop()
     this.idle.stop()
+    this.provisioner.stop()
     this.waiters.rejectAll(error)
   }
 
