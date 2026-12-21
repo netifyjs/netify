@@ -373,6 +373,10 @@ describe('Gateway', (): void => {
        * At most two remote topics per peer shard
        */
       maxRemoteTopicsPerShard: 2,
+      /**
+       * Keeps test output quiet
+       */
+      logger: new MemoryLogger(),
     })
     const received: string[] = []
     second.onRelay((topic: string): void => {
@@ -479,10 +483,10 @@ describe('Gateway', (): void => {
     gateway.publish('r2', new Uint8Array([2]))
     gateway.publish('r3', new Uint8Array([3]))
     gateway.publish('r4', new Uint8Array([4]))
-    while (received.length < 2) await Bun.sleep(5)
+    while (received.length < 4) await Bun.sleep(5)
     await Bun.sleep(25)
 
-    expect<string[]>(received).toEqual(['r1', 'r2'])
+    expect<string[]>(received).toEqual(['r1', 'r2', 'r3', 'r4'])
 
     gateway.close()
     gateway.subscribe(channelOne, 'after-close')

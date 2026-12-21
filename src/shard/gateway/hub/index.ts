@@ -1,3 +1,4 @@
+import { ConsoleLogger } from '../../../logger/index.ts'
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Channel } from '../../../channel/index.ts'
 import { SlowConsumerGuard } from '../../../channel/group/slow/index.ts'
@@ -109,6 +110,7 @@ export class Gateway {
       Gateway.changeTopic,
       Gateway.syncTopic,
       options.maxRemoteTopicsPerShard ?? Gateway.defaultMaxRemoteTopicsPerShard,
+      options.logger ?? new ConsoleLogger(),
       (): string[] => this.local.topicNames(),
       (topic: string, bytes: Uint8Array): void => {
         this.deliver(topic, bytes)
