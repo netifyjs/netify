@@ -111,6 +111,11 @@ export class NativeBytes {
   public readonly copy: ByteCopyMethod | null
 
   /**
+   * Longest array the native copy is slow on, or 0
+   */
+  public readonly slowCopyLength: number
+
+  /**
    * Resolves native Buffer helpers once
    */
   private constructor() {
@@ -120,5 +125,17 @@ export class NativeBytes {
     this.latin1Slice = methods.latin1Slice ?? null
     this.latin1Write = methods.latin1Write ?? null
     this.copy = methods.copy ?? null
+    this.slowCopyLength = NativeBytes.slowLength()
+  }
+
+  /**
+   * Longest array V8 keeps on its own heap, or 0 where copying it is quick
+   */
+  private static slowLength(): number {
+    const versions: Readonly<Record<string, string | undefined>> =
+      process.versions
+    if (versions['bun'] !== undefined) return 0
+
+    return Number.parseInt(versions['node'] ?? '', 10) >= 24 ? 64 : 0
   }
 }

@@ -177,7 +177,7 @@ export class RuntimeBytesHelper implements RuntimeBytes {
   }
 
   /**
-   * Copies bytes between arrays, natively unless the run is tiny
+   * Copies bytes between arrays, natively past a few bytes
    * @param source where to copy from
    * @param from start in source
    * @param target where to copy to
@@ -197,8 +197,14 @@ export class RuntimeBytesHelper implements RuntimeBytes {
         return
       }
 
-      RuntimeBytesHelper.shared.copyRange(source, target, to, from, from + size)
-      return
+      const slow = NativeBytes.shared.slowCopyLength
+      const isSlow =
+        size <= slow && (target.length <= slow || source.length <= slow)
+      if (!isSlow) {
+        const end = from + size
+        RuntimeBytesHelper.shared.copyRange(source, target, to, from, end)
+        return
+      }
     }
 
     let read = from
