@@ -130,6 +130,10 @@ describe('SlotTransfer', (): void => {
       process: first.process,
     })
     expect<boolean>(forgotten.process === first.process).toBe(false)
-    expect<SlotAnswer>(unseen).toEqual({ taken: null, process: first.process })
+    expect<SlotAnswer>(unseen).toEqual({
+      taken: null,
+      process: first.process,
+      sure: true,
+    })
   })
 })

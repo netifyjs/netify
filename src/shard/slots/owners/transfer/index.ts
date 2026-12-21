@@ -262,7 +262,7 @@ export class SlotTransfer {
     if (this.isForgotten(key)) return { taken: null, process: '' }
 
     this.remember<number>(this.declined, key, performance.now())
-    return { taken: null, process }
+    return { taken: null, process, sure: true }
   }
 
   /**
@@ -463,6 +463,7 @@ export class SlotTransfer {
     process: string,
     parcels: readonly SlotParcel[],
   ): Promise<Verdict> {
+    const since = performance.now()
     for (let delay = 100; ; delay = Math.min(delay * 2, SlotTransfer.maxPoll)) {
       if (this.state.stopped) return 'abandoned'
       if (!this.state.link.has(to)) return 'lost'
@@ -474,6 +475,10 @@ export class SlotTransfer {
           key,
         )
         if (answer.process !== process) return 'lost'
+        if (answer.taken === null && SlotTransfer.isDoubtful(answer, since)) {
+          return 'lost'
+        }
+
         if (answer.taken === null) return parcels.map((): boolean => false)
         if (SlotTransfer.isVerdict(answer.taken, parcels.length)) {
           return answer.taken
@@ -484,6 +489,17 @@ export class SlotTransfer {
 
       await Runtime.current.sleep(delay)
     }
+  }
+
+  /**
+   * Whether a shard may have forgotten a move it says never arrived
+   * @param answer what it said
+   * @param since clock time the move was offered
+   */
+  private static isDoubtful(answer: SlotAnswer, since: number): boolean {
+    if (answer.sure === true) return false
+
+    return performance.now() - since > SlotTransfer.keepAnswers / 2
   }
 
   /**

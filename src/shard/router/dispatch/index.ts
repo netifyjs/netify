@@ -1,11 +1,13 @@
 import type { ShardLink } from '../../link/index.ts'
 import type { ShardRouteOptions } from '../call/index.ts'
 import type { ScatterHandler } from '../collector/index.ts'
+import { RouteCourier } from '../courier/index.ts'
 import { RouteExchange } from '../exchange/index.ts'
 import { ScatterFanout } from '../fanout/index.ts'
 import type { RouteHandler } from '../handler/index.ts'
 import type { RouteListener } from '../listener/index.ts'
 import type { ShardRouterOptions } from '../options/index.ts'
+import { RouteOwners } from '../owners/index.ts'
 import type { ScatterResult } from '../result/index.ts'
 import type { ScatterOptions } from '../scatter/index.ts'
 import { RouteWire } from '../wire/index.ts'
@@ -51,9 +53,14 @@ export class ShardRouter {
   private readonly fanout: ScatterFanout
 
   /**
-   * Local listeners for routed fire-and-forget messages
+   * Looks up who owns a key
    */
-  private readonly sendListeners: Map<string, RouteListener>
+  private readonly owners: RouteOwners
+
+  /**
+   * Routed fire-and-forget coordinator
+   */
+  private readonly courier: RouteCourier
 
   /**
    * Whether the router has detached from the link
@@ -68,9 +75,11 @@ export class ShardRouter {
     this.wire = new RouteWire(
       options.topicPrefix ?? ShardRouter.defaultTopicPrefix,
     )
+    this.owners = new RouteOwners(options)
     this.exchange = new RouteExchange(
       options,
       this.wire,
+      this.owners,
       options.retries ?? ShardRouter.defaultRetries,
       options.retryDelay ?? ShardRouter.defaultRetryDelay,
     )
@@ -79,7 +88,7 @@ export class ShardRouter {
       this.wire,
       options.timeout ?? null,
     )
-    this.sendListeners = new Map<string, RouteListener>()
+    this.courier = new RouteCourier(this.link, this.wire, this.owners)
     this.closed = false
   }
 
@@ -95,19 +104,19 @@ export class ShardRouter {
   }
 
   /**
-   * Shard currently owning a key, or null
+   * Shard answering for a key right now, or null
    * @param key routing key
    */
   public ownerOf(key: string | number): number | null {
-    return this.exchange.ownerOf(key)
+    return this.owners.ownerOf(key)
   }
 
   /**
-   * Whether this shard currently owns a key
+   * Whether this shard answers for a key right now
    * @param key routing key
    */
   public owns(key: string | number): boolean {
-    return this.exchange.owns(key)
+    return this.owners.owns(key)
   }
 
   /**
@@ -135,17 +144,7 @@ export class ShardRouter {
     if (this.closed) throw new Error('Router is closed')
     if (topic.length === 0) throw new RangeError('Topic is empty')
 
-    const typed = listener as RouteListener
-    this.sendListeners.set(topic, typed)
-    this.link.on(
-      this.wire.sendTopic(topic),
-      (payload: unknown, from: number): void => {
-        const entry = RouteWire.unpackEntry(payload)
-        if (entry === null) return
-
-        typed(entry[1], from, String(entry[0]))
-      },
-    )
+    this.courier.register(topic, listener as RouteListener)
     return this
   }
 
@@ -190,17 +189,7 @@ export class ShardRouter {
   public send(key: string | number, topic: string, data: unknown): boolean {
     if (this.closed) throw new Error('Router is closed')
 
-    const owner = this.ownerOf(key)
-    if (owner === null) return false
-
-    if (owner === this.link.id) {
-      this.sendListeners.get(topic)?.(data, this.link.id, String(key))
-      return true
-    }
-
-    if (!this.link.has(owner)) return false
-
-    return this.link.send(owner, this.wire.sendTopic(topic), [key, data])
+    return this.courier.send(key, topic, data)
   }
 
   /**
@@ -227,13 +216,8 @@ export class ShardRouter {
 
     this.closed = true
     this.exchange.close()
-
-    for (const topic of this.sendListeners.keys()) {
-      this.link.off(this.wire.sendTopic(topic))
-    }
-
+    this.courier.close()
     this.fanout.close()
-    this.sendListeners.clear()
   }
 
   /**

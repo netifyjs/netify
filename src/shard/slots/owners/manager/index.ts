@@ -215,6 +215,14 @@ export class ShardSlots {
   }
 
   /**
+   * Resolves once a slot isn't on the move
+   * @param slot the slot
+   */
+  public whenSettled(slot: number): Promise<undefined> {
+    return this.state.whenSettled(slot)
+  }
+
+  /**
    * Counts since the slots opened
    */
   public get stats(): ShardSlotsStats {
@@ -264,6 +272,7 @@ export class ShardSlots {
     if (this.timer !== null) clearInterval(this.timer)
     this.timer = null
     this.state.stopped = true
+    this.state.release()
     this.link
       .unhandle(this.state.topic('claims'))
       .unhandle(this.state.topic('adopt'))

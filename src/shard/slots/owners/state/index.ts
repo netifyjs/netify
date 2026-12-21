@@ -72,6 +72,11 @@ export class SlotState {
   public stopped: boolean
 
   /**
+   * Whoever waits for a slot to stop moving
+   */
+  private readonly thaws: Map<number, PromiseWithResolvers<undefined>>
+
+  /**
    * Topic prefix
    */
   private readonly prefix: string
@@ -103,6 +108,7 @@ export class SlotState {
     this.prefix = `netify:slots:${name}`
     this.held = new Uint8Array(SlotTable.size)
     this.count = 0
+    this.thaws = new Map<number, PromiseWithResolvers<undefined>>()
     this.moving = new Map<number, number>()
     this.overrides = new Map<number, number>()
     this.draining = new Set<number>()
@@ -133,7 +139,8 @@ export class SlotState {
    * @param slot the slot
    */
   public ownerOfSlot(slot: number): number | null {
-    if (this.held[slot] !== 0) return this.link.id
+    if (this.held[slot] === 1) return this.link.id
+    if (this.held[slot] === 2) return null
 
     const owner = this.table.owners[slot] ?? SlotTable.nobody
     if (owner === SlotTable.nobody || owner === this.link.id) return null
@@ -155,6 +162,28 @@ export class SlotState {
    */
   public serves(slot: number): boolean {
     return this.held[slot] === 1
+  }
+
+  /**
+   * Resolves once a slot isn't on the move
+   * @param slot the slot
+   */
+  public whenSettled(slot: number): Promise<undefined> {
+    if (this.held[slot] !== 2) return Promise.resolve<undefined>(undefined)
+
+    const known = this.thaws.get(slot)
+    if (known !== undefined) return known.promise
+
+    const thaw = Promise.withResolvers<undefined>()
+    this.thaws.set(slot, thaw)
+    return thaw.promise
+  }
+
+  /**
+   * Lets go of everyone waiting for slots on the move
+   */
+  public release(): void {
+    for (const slot of [...this.thaws.keys()]) this.thaw(slot)
   }
 
   /**
@@ -200,6 +229,7 @@ export class SlotState {
     this.tally.refused += 1
     this.held[slot] = 1
     this.mover.restore(slot)
+    this.thaw(slot)
   }
 
   /**
@@ -214,6 +244,7 @@ export class SlotState {
     this.tally.dropped += 1
     this.table.owners[slot] = SlotTable.nobody
     this.mover.drop(slot)
+    this.thaw(slot)
   }
 
   /**
@@ -229,6 +260,7 @@ export class SlotState {
     this.tally.sent += 1
     this.table.owners[slot] = to
     this.mover.release(slot, to)
+    this.thaw(slot)
   }
 
   /**
@@ -405,6 +437,7 @@ export class SlotState {
     }
 
     this.count = 0
+    this.release()
   }
 
   /**
@@ -426,6 +459,15 @@ export class SlotState {
     this.table.stamps[slot] = stamp
     this.mover.drop(slot)
     return false
+  }
+
+  /**
+   * Tells whoever waited that a slot stopped moving
+   * @param slot the slot
+   */
+  private thaw(slot: number): void {
+    this.thaws.get(slot)?.resolve(undefined)
+    this.thaws.delete(slot)
   }
 
   /**

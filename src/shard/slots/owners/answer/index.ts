@@ -11,4 +11,9 @@ export type SlotAnswer = {
    * The process that answered
    */
   readonly process: string
+
+  /**
+   * Whether a missing move surely never arrived, missing on older versions
+   */
+  readonly sure?: boolean
 }
