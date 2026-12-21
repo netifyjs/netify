@@ -9,6 +9,7 @@ import type { Expiring } from '../expiring/index.ts'
 import { ExpiryLane } from '../lane/index.ts'
 import type { ShardListener } from '../listener/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
+import type { LinkTally } from '../tally/index.ts'
 
 /**
  * A request waiting for its reply
@@ -44,6 +45,11 @@ export class LinkRpc {
    * What every part of the link shares
    */
   private readonly context: LinkContext
+
+  /**
+   * Running totals
+   */
+  private readonly tally: LinkTally
 
   /**
    * Queues an outgoing envelope
@@ -89,6 +95,7 @@ export class LinkRpc {
     post: (message: ShardMessage) => boolean,
   ) {
     this.context = context
+    this.tally = context.tally
     this.post = post
     this.listeners = new Map<string, ShardListener>()
     this.responders = new Map<string, ShardResponder>()
@@ -159,7 +166,7 @@ export class LinkRpc {
     timeout: number = this.context.timeout,
   ): Promise<T> {
     const id = ++this.nextId
-    this.context.tally.requests += 1
+    this.tally.requests += 1
     const resolvers = Promise.withResolvers<unknown>()
     const lane =
       timeout === this.context.timeout ? this.lane : this.detour(id, timeout)
@@ -183,7 +190,7 @@ export class LinkRpc {
    */
   public deliver(message: ShardMessage): void {
     if (this.context.isClosed) return
-    this.context.tally.received += 1
+    this.tally.received += 1
 
     switch (message.kind) {
       case 'send':
@@ -344,7 +351,7 @@ export class LinkRpc {
    * @param waiting the request
    */
   private expire(waiting: Waiting): void {
-    this.context.tally.failures += 1
+    this.tally.failures += 1
     waiting.resolvers.reject(new Error('Request timed out'))
   }
 
@@ -414,7 +421,7 @@ export class LinkRpc {
       return
     }
 
-    this.context.tally.failures += 1
+    this.tally.failures += 1
     waiting.resolvers.reject(error)
   }
 

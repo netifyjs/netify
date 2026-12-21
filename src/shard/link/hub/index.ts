@@ -22,6 +22,7 @@ import type { ShardResponder } from '../responder/index.ts'
 import { LinkRpc } from '../rpc/index.ts'
 import { LinkServer } from '../socket/index.ts'
 import type { ShardLinkStats } from '../stats/index.ts'
+import type { LinkTally } from '../tally/index.ts'
 import { PeerTransport } from '../transport/index.ts'
 import type { ShardWatcher } from '../watcher/index.ts'
 import { RelayWire } from '../wire/index.ts'
@@ -65,6 +66,11 @@ export class ShardLink {
    * What every part of the link shares
    */
   private readonly context: LinkContext
+
+  /**
+   * Running totals
+   */
+  private readonly tally: LinkTally
 
   /**
    * Where this shard listens, or null for a lone shard
@@ -177,6 +183,7 @@ export class ShardLink {
 
     this.id = id
     this.context = context
+    this.tally = context.tally
     this.own = own
     this.maxBacklog = maxBacklog
     this.handshake = handshake
@@ -420,7 +427,7 @@ export class ShardLink {
    * Counts since the link opened
    */
   public get stats(): ShardLinkStats {
-    return { ...this.context.tally, departing: this.handoffs.departingCount }
+    return { ...this.tally, departing: this.handoffs.departingCount }
   }
 
   /**
@@ -597,11 +604,11 @@ export class ShardLink {
       if (shard === this.id) continue
       const peer = this.transport.connect(shard)
       if (peer === null || this.transport.isBacked(peer, size)) {
-        this.context.tally.shed += 1
+        this.tally.shed += 1
         continue
       }
 
-      this.context.tally.sent += 1
+      this.tally.sent += 1
       this.wire.append(peer, head, bytes, size)
       this.transport.mark(peer)
     }
@@ -632,11 +639,11 @@ export class ShardLink {
 
     const peer = this.transport.connect(shard)
     if (peer === null || this.transport.isBacked(peer, size)) {
-      this.context.tally.shed += 1
+      this.tally.shed += 1
       return false
     }
 
-    this.context.tally.sent += 1
+    this.tally.sent += 1
     this.wire.append(peer, head, bytes, size)
     this.transport.mark(peer)
     return true
@@ -853,7 +860,7 @@ export class ShardLink {
           this.context.timeout,
           this.transport.sealedTo(this.id),
           (): void => {
-            this.context.tally.refused += 1
+            this.tally.refused += 1
           },
           this.gate,
         ),
@@ -897,7 +904,7 @@ export class ShardLink {
       return false
     }
 
-    this.context.tally.sent += 1
+    this.tally.sent += 1
     this.framer.frameRelay(peer)
     peer.queue.push(message)
     this.transport.mark(peer)
@@ -911,7 +918,7 @@ export class ShardLink {
    * @param reason what a waiting request is told
    */
   private shed(message: ShardMessage, reason: string): void {
-    this.context.tally.shed += 1
+    this.tally.shed += 1
     if (message.kind === 'request') this.rpc.failRequest(message.id, reason)
   }
 }

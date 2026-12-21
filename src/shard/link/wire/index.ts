@@ -6,6 +6,7 @@ import type { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import type { LinkPeer } from '../peer/index.ts'
 import type { ShardRelay } from '../relay/index.ts'
+import type { LinkTally } from '../tally/index.ts'
 
 /**
  * Cached UTF-8 topic bytes and decoded name
@@ -51,6 +52,11 @@ export class RelayWire {
    * What every part of the link shares
    */
   private readonly context: LinkContext
+
+  /**
+   * Running totals
+   */
+  private readonly tally: LinkTally
 
   /**
    * Frame serialiser and flusher
@@ -108,6 +114,7 @@ export class RelayWire {
    */
   public constructor(context: LinkContext, framer: LinkFramer) {
     this.context = context
+    this.tally = context.tally
     this.framer = framer
     this.routes = new Map<string, BytesRoute>()
     this.routeList = []
@@ -296,7 +303,7 @@ export class RelayWire {
       const start = sized + 4
       if (start + size > body.length) return
 
-      this.context.tally.received += 1
+      this.tally.received += 1
       const route =
         this.routeList.length === 0 ? null : this.routeAt(body, at + 2, named)
       const payload = body.slice(start, start + size)
