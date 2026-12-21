@@ -25,9 +25,10 @@ import {
   type WebSocketBootstrapOptions,
   type WebSocketState,
 } from '../../src/serve/index.ts'
-import type {
-  RuntimeTlsOptions,
-  RuntimeWebSocketServer,
+import {
+  Runtime,
+  type RuntimeTlsOptions,
+  type RuntimeWebSocketServer,
 } from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
@@ -508,6 +509,20 @@ describe('WebSocketBootstrap', (): void => {
     again.socket.close()
 
     expect<number>(turnedAway.status).toBe(429)
+  })
+
+  test('warns that compression is off on Node', async (): Promise<void> => {
+    const logger = new MemoryLogger()
+    Runtime.use(Runtime.node())
+    try {
+      await start(new RoomHandler(), { perMessageDeflate: true }, logger)
+    } finally {
+      Runtime.reset()
+    }
+
+    expect<string[]>(
+      logger.entries.map((entry: LogEntry): string => entry.message),
+    ).toEqual(['Compression is not supported on Node'])
   })
 
   test('reuses binary frames nobody kept', async (): Promise<void> => {

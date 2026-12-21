@@ -103,6 +103,13 @@ export class WebSocketBootstrap {
     const settings = this.serverSettings
     const childSettings = this.childSettings
     const logger = childSettings.logger ?? new ConsoleLogger()
+    if (
+      settings.perMessageDeflate === true &&
+      Runtime.current.name === 'node'
+    ) {
+      logger.warn({}, 'Compression is not supported on Node')
+    }
+
     const gate = new UpgradeGate({
       /**
        * Upgrade path, or null

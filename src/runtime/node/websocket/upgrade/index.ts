@@ -34,6 +34,11 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
     new Set<string>(['upgrade', 'connection', 'sec-websocket-accept'])
 
   /**
+   * Most fragments one message may come in
+   */
+  private static readonly maxFragments: number = 16_384
+
+  /**
    * Owning WebSocket server
    */
   private readonly server: NodeWebSocketServer<T>
@@ -290,6 +295,10 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
          * Maximum reassembled message payload
          */
         maxMessagePayloadLength: webSocketHandler.maxPayloadLength,
+        /**
+         * Maximum fragments per message
+         */
+        maxFragments: NodeHttpUpgradeHandler.maxFragments,
         /**
          * Unmask frames inside the read buffer
          */

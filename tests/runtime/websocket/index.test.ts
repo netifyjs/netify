@@ -685,6 +685,34 @@ describe('NodeWebSocketServer security and correctness', (): void => {
     expect(errors).toEqual(['Error: Gate broke', 'Error: Handler broke'])
   })
 
+  test('joins a message split into thousands of fragments', async (): Promise<void> => {
+    const count = 4000
+    const received = Promise.withResolvers<string | Uint8Array>()
+    const server = await startTestServer({
+      websocket: {
+        message: (
+          _socket: RuntimeWebSocket<Record<string, unknown>>,
+          message: string | Uint8Array,
+        ): void => {
+          received.resolve(message)
+        },
+        close: (): void => {
+          received.reject(new Error('Socket closed'))
+        },
+      },
+    })
+
+    const { socket } = await openRawWebSocket(server.port)
+    const fragments = Array.from({ length: count }, (_, index): Uint8Array => {
+      const frame = maskedFrame(index === 0 ? 0x2 : 0x0, new Uint8Array([7]))
+      if (index < count - 1) frame[0] = (frame[0] ?? 0) & 0x7f
+      return frame
+    })
+    socket.write(Buffer.concat(fragments))
+
+    expect(await received.promise).toEqual(new Uint8Array(count).fill(7))
+  })
+
   test('fires drain after sends that reported backpressure', async (): Promise<void> => {
     const results: number[] = []
     const opened =
