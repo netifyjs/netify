@@ -3,6 +3,7 @@ import { ShardStoppedError } from '../../../link/error/stopped/index.ts'
 import { ShardLink } from '../../../link/index.ts'
 import { SlotTable } from '../../table/index.ts'
 import type { SlotAnswer } from '../answer/index.ts'
+import { SlotBackoff } from '../backoff/index.ts'
 import type { SlotOffer } from '../offer/index.ts'
 import type { SlotParcel } from '../parcel/index.ts'
 import type { SlotState } from '../state/index.ts'
@@ -108,9 +109,19 @@ export class SlotTransfer {
   private readonly stuck: Set<number>
 
   /**
-   * Slots that were busy or refused, tried after the rest
+   * Slots that were busy, tried after the rest
    */
   private readonly deferred: Set<number>
+
+  /**
+   * Slots other shards turned down
+   */
+  private readonly backoff: SlotBackoff
+
+  /**
+   * Slots turned down here, already logged
+   */
+  private readonly unwanted: Set<number>
 
   /**
    * Moves out right now
@@ -142,6 +153,8 @@ export class SlotTransfer {
     this.declined = new Map<string, number>()
     this.stuck = new Set<number>()
     this.deferred = new Set<number>()
+    this.backoff = new SlotBackoff()
+    this.unwanted = new Set<number>()
     this.batches = 0
     this.sequence = 0
   }
@@ -156,6 +169,7 @@ export class SlotTransfer {
     const targets = this.state.table.targets
     const groups = new Map<number, number[]>()
     const later: number[] = []
+    const now = performance.now()
     let waiting = false
     for (let slot = 0; slot < SlotTable.size; slot++) {
       if (this.state.held[slot] !== 1 || this.state.moving.has(slot)) continue
@@ -163,6 +177,11 @@ export class SlotTransfer {
       const target = targets[slot] ?? SlotTable.nobody
       if (target === self || target === SlotTable.nobody) continue
       if (!this.state.link.has(target)) continue
+
+      if (this.backoff.blocks(slot, target, now)) {
+        waiting = true
+        continue
+      }
 
       if (this.deferred.has(slot)) {
         later.push(slot)
@@ -455,10 +474,12 @@ export class SlotTransfer {
 
       const slot = parcel.slot
       if (verdict !== 'lost' && verdict[index] !== true) {
+        this.backoff.refuse(slot, to, performance.now())
         this.state.restore(slot)
         continue
       }
 
+      this.backoff.clear(slot)
       if (verdict === 'lost') {
         this.state.dropMoved(slot, parcel.stamp)
         continue
@@ -511,10 +532,15 @@ export class SlotTransfer {
     try {
       this.state.mover.unpack(slot, bytes, from)
     } catch (err) {
-      this.state.logger.warn({ err, slot, from }, 'Slot was turned down')
+      if (!this.unwanted.has(slot)) {
+        this.state.logger.warn({ err, slot, from }, 'Slot was turned down')
+      }
+
+      this.unwanted.add(slot)
       return false
     }
 
+    this.unwanted.delete(slot)
     this.state.receive(slot, stamp)
     this.onKeep(slot)
     return true
