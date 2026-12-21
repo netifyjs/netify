@@ -23,6 +23,7 @@ import type {
   RuntimeWebSocketUpgradeOptions,
 } from '../../../runtime/types/index.ts'
 import { NodeTlsConverter } from '../../../runtime/node/tls/index.ts'
+import type { NodeTopicBatch } from '../batch/index.ts'
 import { NodeWebSocketIdleMonitor } from '../idle/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
@@ -156,6 +157,13 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
    */
   public get idleTick(): number {
     return this.idleMonitor?.currentTick ?? 0
+  }
+
+  /**
+   * Published frames waiting for the end of the turn
+   */
+  public get topicBatch(): NodeTopicBatch<T> {
+    return this.topics.batch
   }
 
   /**

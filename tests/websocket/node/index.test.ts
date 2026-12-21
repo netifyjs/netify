@@ -838,6 +838,107 @@ describe('NodeWebSocketServer security and correctness', (): void => {
     expect(hitBackpressure).toBe(true)
   })
 
+  test('keeps published frames in order with direct sends, joins and closes', async (): Promise<void> => {
+    const sockets: RuntimeWebSocket<Record<string, unknown>>[] = []
+    const opened = [
+      Promise.withResolvers<undefined>(),
+      Promise.withResolvers<undefined>(),
+      Promise.withResolvers<undefined>(),
+    ]
+
+    const server = await startTestServer({
+      websocket: {
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          sockets.push(socket)
+          opened[sockets.length - 1]?.resolve(undefined)
+        },
+      },
+    })
+
+    const clients = []
+    for (const entry of opened) {
+      clients.push(await openRawWebSocket(server.port))
+      await entry.promise
+    }
+
+    const [first, second, late] = sockets
+    for (const socket of [first, second]) {
+      socket?.subscribe('room')
+      socket?.subscribe('other')
+    }
+
+    const expected = [
+      ['a', 'b', 'c', 'direct', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k'],
+      ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'],
+      ['f', 'g', 'i', 'j', 'k', 'l'],
+    ]
+    const reads = clients.map((client, index): Promise<Uint8Array> => {
+      const texts = expected[index] ?? []
+      const size = texts.join('').length + texts.length * 2
+      return readSocketBytes(client.socket, client.trailing, size)
+    })
+
+    const results = ['a', 'b', 'c'].map((text: string): number =>
+      server.publish('room', text),
+    )
+    first?.sendText('direct')
+    results.push(server.publish('room', 'd'), server.publish('room', 'e'))
+    late?.subscribe('room')
+    results.push(server.publish('room', 'f'), server.publish('room', 'g'))
+    results.push(server.publish('other', 'h'), server.publish('room', 'i'))
+    second?.unsubscribe('room')
+    results.push(server.publish('room', 'j'), server.publish('room', 'k'))
+    results.push(first?.publish('room', 'l') ?? 0)
+    first?.close(1000, '')
+
+    const received = (await Promise.all(reads)).map((bytes): string[] =>
+      decodeServerFrames(bytes)
+        .filter((frame): boolean => frame.opcode === 0x1)
+        .map((frame): string => new TextDecoder().decode(frame.payload)),
+    )
+
+    expect(received).toEqual(expected)
+    expect(results).toEqual([2, 2, 2, 2, 2, 3, 3, 2, 3, 2, 2, 1])
+  })
+
+  test('tells the publisher about backpressure from frames sent in one turn', async (): Promise<void> => {
+    const opened = Promise.withResolvers<undefined>()
+    let count = 0
+
+    const server = await startTestServer({
+      websocket: {
+        open: (socket: RuntimeWebSocket<Record<string, unknown>>): void => {
+          socket.subscribe('room')
+          count += 1
+          if (count === 2) opened.resolve(undefined)
+        },
+      },
+    })
+
+    const clients = [
+      await openRawWebSocket(server.port),
+      await openRawWebSocket(server.port),
+    ]
+    await opened.promise
+
+    const reads = clients.map((client): Promise<Uint8Array> =>
+      readSocketBytes(client.socket, client.trailing, 80 * 1004),
+    )
+    const results: number[] = []
+    for (let index = 0; index < 80; index++) {
+      results.push(server.publish('room', new Uint8Array(1000).fill(index)))
+    }
+
+    expect(results.indexOf(-1)).toBe(65)
+    for (const bytes of await Promise.all(reads)) {
+      expect(
+        decodeServerFrames(bytes).map((frame): number | undefined =>
+          frame.payload.at(-1),
+        ),
+      ).toEqual(Array.from({ length: 80 }, (_, index): number => index))
+    }
+  })
+
   test('extends lazy idle timeout on traffic and closes idle sockets with 1001', async (): Promise<void> => {
     const closed = Promise.withResolvers<{
       readonly code: number

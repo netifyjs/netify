@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 
+import { NodeTopicBatch } from '../batch/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'
 
@@ -29,10 +30,16 @@ export class NodeWebSocketTopics<T> {
   private readonly topics: Map<string, TopicGroup<T>>
 
   /**
+   * Frames waiting to go to one topic
+   */
+  public readonly batch: NodeTopicBatch<T>
+
+  /**
    * Sets up an empty topic registry
    */
   public constructor() {
     this.topics = new Map<string, TopicGroup<T>>()
+    this.batch = new NodeTopicBatch<T>()
   }
 
   /**
@@ -110,21 +117,28 @@ export class NodeWebSocketTopics<T> {
         : message.byteLength
     const framed = NodeWebSocketWire.shared.encode(message, payloadBytes)
 
-    let delivered = 0
+    const batch = this.batch
+    const batched = batch.add(list, excluded, framed, payloadBytes)
+    if (batched >= 0) return batched * payloadBytes
+
+    batch.settle()
+    batch.book()
+
+    let reached = 0
     let backpressured = false
+    let roomy = true
     const total = list.length
     for (let index = 0; index < total; index++) {
       const member = list[index]
       if (member === undefined || member === excluded) continue
 
       const result = member.sendPreframed(framed, payloadBytes)
-      if (result < 0) {
-        backpressured = true
-      } else if (result > 0) {
-        delivered += payloadBytes
-      }
+      if (result < 0) backpressured = true
+      if (result > 0) reached += 1
+      if (result <= 0 || !member.hasRoom) roomy = false
     }
 
-    return backpressured ? -1 : delivered
+    if (roomy && reached > 1) batch.open(list, excluded, reached)
+    return backpressured ? -1 : reached * payloadBytes
   }
 }

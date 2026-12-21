@@ -1,7 +1,7 @@
 import type * as net from 'node:net'
 import { Buffer } from 'node:buffer'
 
-import type { Channel } from '../../../channel/connection/index.ts'
+import { Channel } from '../../../channel/connection/index.ts'
 import type { Outbound } from '../../../channel/outbound/contract/index.ts'
 import { CloseWebSocketFrame } from '../../../codec/websocket/frame/close/index.ts'
 import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
@@ -10,6 +10,7 @@ import type {
   RuntimeWebSocket,
   RuntimeWebSocketHandler,
 } from '../../../runtime/types/index.ts'
+import { NodeTopicBatch } from '../batch/index.ts'
 import type { NodeWebSocketServer } from '../server/index.ts'
 import type { NodeChannelTransport } from '../transport/index.ts'
 import { NodeWebSocketWire } from '../wire/index.ts'
@@ -68,6 +69,11 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * Topics currently subscribed by this socket
    */
   private readonly subscribed: Set<string>
+
+  /**
+   * Published frames that go out ahead of its own
+   */
+  private readonly batch: NodeTopicBatch<T>
 
   /**
    * Server sweep tick of the latest inbound activity
@@ -138,6 +144,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     this.server = server
     this.handler = handler
     this.subscribed = new Set<string>()
+    this.batch = server.topicBatch
     this.lastActivityTick = server.idleTick
     this.idlePingSent = false
     this.state = 1
@@ -160,6 +167,8 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public get isWritable(): boolean {
     if (this.state !== 1) return false
+
+    if (this.batch.isOpen) this.batch.settle()
     if (!this.channel.isWritable || this.transport.isBackpressured) return false
 
     const limit = this.handler.backpressureLimit
@@ -174,6 +183,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public sendBinary(bytes: Uint8Array): number {
     if (this.state !== 1) return 0
+    if (this.batch.isOpen) this.batch.settle()
 
     const size = bytes.byteLength
     if (!this.checkBackpressure(size)) return 0
@@ -198,6 +208,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public sendText(text: string, byteLength?: number): number {
     if (this.state !== 1) return 0
+    if (this.batch.isOpen) this.batch.settle()
 
     const size = byteLength ?? Buffer.byteLength(text, 'utf8')
     if (!this.checkBackpressure(size)) return 0
@@ -238,11 +249,37 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   }
 
   /**
+   * Sends published frames that were already counted as delivered
+   * @param framed whole frames joined together
+   * @param payloadBytes bytes of payload in them
+   */
+  public sendBatch(framed: Uint8Array, payloadBytes: number): void {
+    if (this.state !== 1) return
+
+    this.channel.sendShared(framed)
+    this.deliveryStatus(payloadBytes)
+  }
+
+  /**
+   * Whether a full batch fits without any backpressure
+   */
+  public get hasRoom(): boolean {
+    if (this.transport.isBackpressured) return false
+
+    const queued = this.channel.pendingBytes + NodeTopicBatch.limit
+    const limit = this.handler.backpressureLimit
+    return (
+      queued <= Channel.defaultHighWaterMark && (limit <= 0 || queued <= limit)
+    )
+  }
+
+  /**
    * Sends a ping control frame
    * @param bytes optional ping payload
    */
   public ping(bytes?: Uint8Array): number {
     if (this.state !== 1) return 0
+    if (this.batch.isOpen) this.batch.settle()
 
     const payload = bytes ?? NodeWebSocketAdapter.emptyBytes
     if (!this.checkBackpressure(2 + payload.byteLength)) return 0
@@ -257,6 +294,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public pong(bytes?: Uint8Array): number {
     if (this.state !== 1) return 0
+    if (this.batch.isOpen) this.batch.settle()
 
     const payload = bytes ?? NodeWebSocketAdapter.emptyBytes
     if (!this.checkBackpressure(2 + payload.byteLength)) return 0
@@ -271,6 +309,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public replyPong(payload: Uint8Array): void {
     if (this.state !== 1) return
+    if (this.batch.isOpen) this.batch.settle()
 
     const frameSize = 2 + payload.byteLength
     if (!this.checkBackpressure(frameSize)) return
@@ -289,6 +328,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public close(code = 1000, reason = ''): void {
     if (this.state >= 2) return
+    if (this.batch.isOpen) this.batch.settle()
 
     this.state = 2
     this.closeCode = code
@@ -320,10 +360,12 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * @param callback batched writes
    */
   public cork(callback: () => void): void {
+    if (this.batch.isOpen) this.batch.settle()
     this.raw.cork()
     try {
       callback()
     } finally {
+      if (this.batch.isOpen) this.batch.settle()
       this.channel.flushDirect()
       this.outbound.send()
       this.raw.uncork()
@@ -363,6 +405,8 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * Queued outbound bytes not yet flushed to the kernel
    */
   public getBufferedAmount(): number {
+    if (this.batch.isOpen) this.batch.settle()
+
     const channelBuffered = this.channel.isReading
       ? 0
       : this.channel.pendingBytes
@@ -437,6 +481,8 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * @param reason peer close reason
    */
   public handleRemoteClose(code: number | null, reason: string): void {
+    if (this.batch.isOpen) this.batch.settle()
+
     this.closeCode = code ?? 1005
     this.closeReason = reason
     if (this.state === 1) {

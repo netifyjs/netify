@@ -1,4 +1,5 @@
 export type { BoundAddress } from './server/index.ts'
+export { NodeTopicBatch } from './batch/index.ts'
 export { NodeWebSocketFrameHandler } from './frames/index.ts'
 export { NodeWebSocketIdleMonitor } from './idle/index.ts'
 export type { PendingUpgrade } from './pending/index.ts'
