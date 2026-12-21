@@ -73,6 +73,7 @@ describe('SlotSync', (): void => {
     const back = new Zones(await shards.open(1))
     open.push(back)
     await LocalShards.until((): boolean => back.slots.stats.held > 1500, 4000)
+    await LocalShards.until((): boolean => staying.slots.stats.moving === 0)
 
     expect<number>(back.slots.stats.held).toBeGreaterThan(1500)
     expect<number>(Zones.held(staying, back)).toBe(SlotTable.size)

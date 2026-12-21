@@ -1,7 +1,7 @@
-import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
 import { LinkBatch } from '../batch/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import { NoHandlerError } from '../error/absent/index.ts'
 import { ShardDownError } from '../error/down/index.ts'
 import { ShardStoppedError } from '../error/stopped/index.ts'
@@ -9,7 +9,6 @@ import type { Expiring } from '../expiring/index.ts'
 import { ExpiryLane } from '../lane/index.ts'
 import type { ShardListener } from '../listener/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
-import type { LinkTally } from '../tally/index.ts'
 
 /**
  * A request waiting for its reply
@@ -42,29 +41,9 @@ export class LinkRpc {
   public static readonly down: string = 'Shard is down'
 
   /**
-   * This shard
+   * What every part of the link shares
    */
-  private readonly id: number
-
-  /**
-   * Request timeout in milliseconds
-   */
-  private readonly timeout: number
-
-  /**
-   * Hears about listeners that threw and batches that made no sense
-   */
-  private readonly logger: Logger
-
-  /**
-   * Running totals
-   */
-  private readonly tally: LinkTally
-
-  /**
-   * Checks whether the link is closed
-   */
-  private readonly isClosed: () => boolean
+  private readonly context: LinkContext
 
   /**
    * Queues an outgoing envelope
@@ -102,31 +81,19 @@ export class LinkRpc {
   private nextId: number
 
   /**
-   * @param id this shard
-   * @param timeout request timeout in milliseconds
-   * @param logger hears about failed listeners and bad batches
-   * @param tally shared counters
-   * @param isClosed checks whether the link closed
+   * @param context what every part of the link shares
    * @param post queues an outgoing envelope
    */
   public constructor(
-    id: number,
-    timeout: number,
-    logger: Logger,
-    tally: LinkTally,
-    isClosed: () => boolean,
+    context: LinkContext,
     post: (message: ShardMessage) => boolean,
   ) {
-    this.id = id
-    this.timeout = timeout
-    this.logger = logger
-    this.tally = tally
-    this.isClosed = isClosed
+    this.context = context
     this.post = post
     this.listeners = new Map<string, ShardListener>()
     this.responders = new Map<string, ShardResponder>()
     this.lane = new ExpiryLane<number, Waiting>(
-      timeout,
+      context.timeout,
       (_id: number, waiting: Waiting): void => {
         this.expire(waiting)
       },
@@ -189,17 +156,18 @@ export class LinkRpc {
     shard: number,
     topic: string,
     data: unknown,
-    timeout: number = this.timeout,
+    timeout: number = this.context.timeout,
   ): Promise<T> {
     const id = ++this.nextId
-    this.tally.requests += 1
+    this.context.tally.requests += 1
     const resolvers = Promise.withResolvers<unknown>()
-    const lane = timeout === this.timeout ? this.lane : this.detour(id, timeout)
+    const lane =
+      timeout === this.context.timeout ? this.lane : this.detour(id, timeout)
     lane.add(id, { resolvers, shard, at: lane.expiry() })
 
     this.post({
       kind: 'request',
-      from: this.id,
+      from: this.context.id,
       to: shard,
       topic,
       id,
@@ -214,8 +182,8 @@ export class LinkRpc {
    * @param message what was decoded
    */
   public deliver(message: ShardMessage): void {
-    if (this.isClosed()) return
-    this.tally.received += 1
+    if (this.context.isClosed) return
+    this.context.tally.received += 1
 
     switch (message.kind) {
       case 'send':
@@ -242,7 +210,7 @@ export class LinkRpc {
     try {
       batch = Runtime.current.deserialize(body)
     } catch (error) {
-      this.logger.warn({ err: error }, 'Shard batch is invalid')
+      this.context.logger.warn({ err: error }, 'Shard batch is invalid')
       return null
     }
 
@@ -253,7 +221,7 @@ export class LinkRpc {
         : null
     if (messages !== null) return messages
 
-    this.logger.warn({}, 'Shard batch is invalid')
+    this.context.logger.warn({}, 'Shard batch is invalid')
     return null
   }
 
@@ -337,7 +305,7 @@ export class LinkRpc {
     try {
       this.listeners.get(message.topic)?.(message.data, message.from)
     } catch (error) {
-      this.logger.warn(
+      this.context.logger.warn(
         { err: error, topic: message.topic, from: message.from },
         'Shard listener failed',
       )
@@ -376,7 +344,7 @@ export class LinkRpc {
    * @param waiting the request
    */
   private expire(waiting: Waiting): void {
-    this.tally.failures += 1
+    this.context.tally.failures += 1
     waiting.resolvers.reject(new Error('Request timed out'))
   }
 
@@ -414,11 +382,11 @@ export class LinkRpc {
     data: unknown,
     error: string | null,
   ): void {
-    if (this.isClosed()) return
+    if (this.context.isClosed) return
 
     this.post({
       kind: 'reply',
-      from: this.id,
+      from: this.context.id,
       to: request.from,
       topic: request.topic,
       id: request.id,
@@ -446,7 +414,7 @@ export class LinkRpc {
       return
     }
 
-    this.tally.failures += 1
+    this.context.tally.failures += 1
     waiting.resolvers.reject(error)
   }
 

@@ -1,8 +1,8 @@
 import { Runtime } from '../../../runtime/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import { ShardDownError } from '../error/down/index.ts'
 import type { Expiring } from '../expiring/index.ts'
 import { ExpiryLane } from '../lane/index.ts'
-import type { LinkTally } from '../tally/index.ts'
 
 /**
  * A handed off player nobody has claimed yet
@@ -70,39 +70,14 @@ export class LinkHandoff {
   private static readonly envelopeSize: number = 512
 
   /**
-   * This shard
+   * What every part of the link shares
    */
-  private readonly id: number
-
-  /**
-   * Names this process, new on every start
-   */
-  private readonly instance: string
-
-  /**
-   * Request timeout in milliseconds
-   */
-  private readonly timeout: number
-
-  /**
-   * Biggest message in bytes
-   */
-  private readonly maxMessageSize: number
-
-  /**
-   * Running totals
-   */
-  private readonly tally: LinkTally
+  private readonly context: LinkContext
 
   /**
    * Checks whether a shard belongs to the cluster
    */
   private readonly hasShard: (shard: number) => boolean
-
-  /**
-   * Checks whether the link is closed
-   */
-  private readonly isClosed: () => boolean
 
   /**
    * Sends a request to another shard
@@ -133,42 +108,27 @@ export class LinkHandoff {
   private idle: PromiseWithResolvers<undefined> | null
 
   /**
-   * @param id this shard
-   * @param instance names this process
-   * @param timeout request timeout in milliseconds
+   * @param context what every part of the link shares
    * @param handoffTimeout handoff timeout in milliseconds
-   * @param maxMessageSize biggest message in bytes
-   * @param tally shared counters
    * @param hasShard checks whether a shard is known
-   * @param isClosed checks whether the link closed
    * @param request sends an inter-shard request
    * @param send sends an inter-shard message
    */
   public constructor(
-    id: number,
-    instance: string,
-    timeout: number,
+    context: LinkContext,
     handoffTimeout: number,
-    maxMessageSize: number,
-    tally: LinkTally,
     hasShard: (shard: number) => boolean,
-    isClosed: () => boolean,
     request: <T>(shard: number, topic: string, data: unknown) => Promise<T>,
     send: (shard: number, topic: string, data: unknown) => boolean,
   ) {
-    this.id = id
-    this.instance = instance
-    this.timeout = timeout
-    this.maxMessageSize = maxMessageSize
-    this.tally = tally
+    this.context = context
     this.hasShard = hasShard
-    this.isClosed = isClosed
     this.request = request
     this.send = send
     this.departures = new ExpiryLane<string, Departure>(
       handoffTimeout,
       (): void => {
-        this.tally.expired += 1
+        this.context.tally.expired += 1
         this.rest()
       },
     )
@@ -189,10 +149,10 @@ export class LinkHandoff {
    */
   public handoff(shard: number, state: unknown): string {
     const bytes = this.pack(state)
-    const token = `${String(this.id)}.${crypto.randomUUID()}`
+    const token = `${String(this.context.id)}.${crypto.randomUUID()}`
     const at = this.departures.expiry()
 
-    this.tally.handoffs += 1
+    this.context.tally.handoffs += 1
     this.departures.add(token, { bytes, shard, taker: null, at })
     return token
   }
@@ -205,7 +165,7 @@ export class LinkHandoff {
     const from = Number.parseInt(token, 10)
     if (!Number.isInteger(from) || !this.hasShard(from)) return null
 
-    const claim: Claim = { token, instance: this.instance }
+    const claim: Claim = { token, instance: this.context.instance }
     const bytes = await this.request<Uint8Array | null>(
       from,
       LinkHandoff.claimTopic,
@@ -213,7 +173,7 @@ export class LinkHandoff {
     )
     if (bytes === null) return null
 
-    if (!this.isClosed()) this.send(from, LinkHandoff.settledTopic, token)
+    if (!this.context.isClosed) this.send(from, LinkHandoff.settledTopic, token)
     return Runtime.current.deserialize(bytes) as T
   }
 
@@ -231,7 +191,7 @@ export class LinkHandoff {
     }
 
     this.forget(token)
-    this.tally.recalled += 1
+    this.context.tally.recalled += 1
     return Runtime.current.deserialize(departure.bytes) as T
   }
 
@@ -268,7 +228,7 @@ export class LinkHandoff {
     const departure = this.departures.get(token)
     if (departure?.shard !== from || departure.taker === null) return
 
-    this.tally.claimed += 1
+    this.context.tally.claimed += 1
     this.forget(token)
   }
 
@@ -292,7 +252,7 @@ export class LinkHandoff {
       throw new Error('State is invalid', { cause })
     }
 
-    if (bytes.length > this.maxMessageSize - LinkHandoff.envelopeSize) {
+    if (bytes.length > this.context.maxMessageSize - LinkHandoff.envelopeSize) {
       throw new RangeError('State is too large')
     }
 
@@ -305,7 +265,7 @@ export class LinkHandoff {
    * @param instance the process that was there
    */
   private async replaced(shard: number, instance: string): Promise<boolean> {
-    const deadline = performance.now() + this.timeout
+    const deadline = performance.now() + this.context.timeout
 
     for (;;) {
       try {

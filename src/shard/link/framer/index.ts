@@ -1,11 +1,12 @@
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Channel } from '../../../channel/index.ts'
-import type { Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { LinkCipher } from '../../cipher/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
 import { LinkBatch } from '../batch/index.ts'
+import type { LinkContext } from '../context/index.ts'
 import type { LinkPeer } from '../peer/index.ts'
+import { LengthPrefix } from '../prefix/index.ts'
 
 /**
  * Serialises message batches and flushes framed bytes onto shard channels
@@ -62,14 +63,9 @@ export class LinkFramer {
   private static readonly stagedBelow: number = 4092
 
   /**
-   * Biggest message in bytes
+   * What every part of the link shares
    */
-  private readonly maxMessageSize: number
-
-  /**
-   * Hears about serialisation failures
-   */
-  private readonly logger: Logger
+  private readonly context: LinkContext
 
   /**
    * Rejects a pending request whose envelope could not be framed
@@ -77,17 +73,14 @@ export class LinkFramer {
   private readonly failRequest: (id: number, reason: string) => void
 
   /**
-   * @param maxMessageSize biggest message in bytes
-   * @param logger hears about serialisation errors
+   * @param context what every part of the link shares
    * @param failRequest fails a pending request by id
    */
   public constructor(
-    maxMessageSize: number,
-    logger: Logger,
+    context: LinkContext,
     failRequest: (id: number, reason: string) => void,
   ) {
-    this.maxMessageSize = maxMessageSize
-    this.logger = logger
+    this.context = context
     this.failRequest = failRequest
   }
 
@@ -135,7 +128,7 @@ export class LinkFramer {
         continue
       }
 
-      if (bytes.length > this.maxMessageSize) {
+      if (bytes.length > this.context.maxMessageSize) {
         this.frameSingly(peer, channel, batch)
         continue
       }
@@ -225,7 +218,10 @@ export class LinkFramer {
       try {
         single = Runtime.current.serialize([message])
       } catch (err) {
-        this.logger.warn({ err }, 'Shard message could not be serialised')
+        this.context.logger.warn(
+          { err },
+          'Shard message could not be serialised',
+        )
         if (message.kind === 'request') {
           this.failRequest(message.id, 'Message could not be serialised')
         } else if (message.kind === 'reply') {
@@ -240,7 +236,7 @@ export class LinkFramer {
         continue
       }
 
-      if (single.length <= this.maxMessageSize) {
+      if (single.length <= this.context.maxMessageSize) {
         LinkFramer.write(channel, peer.cipher, LinkFramer.messageKind, single)
       } else if (message.kind === 'request') {
         this.failRequest(message.id, 'Message is too large')
@@ -279,7 +275,7 @@ export class LinkFramer {
       return
     }
 
-    if (bytes.length <= this.maxMessageSize) {
+    if (bytes.length <= this.context.maxMessageSize) {
       LinkFramer.write(channel, peer.cipher, LinkFramer.messageKind, bytes)
     }
   }
@@ -319,77 +315,29 @@ export class LinkFramer {
       return true
     }
 
-    if (kind < 0) {
-      const size = body.length
-      if (size <= LinkFramer.stagedBelow) {
-        const offset = channel.reserve(size + 4)
-        if (offset >= 0) {
-          const target = channel.stagingBuffer
-          target[offset] = size >>> 24
-          target[offset + 1] = (size >>> 16) & 0xff
-          target[offset + 2] = (size >>> 8) & 0xff
-          target[offset + 3] = size & 0xff
-          ByteBuf.copyBytes(body, 0, target, offset + 4, size)
-          channel.commit()
-          return true
-        }
-      }
-
-      const headOffset = channel.reserve(4)
-      if (headOffset >= 0) {
-        const target = channel.stagingBuffer
-        target[headOffset] = size >>> 24
-        target[headOffset + 1] = (size >>> 16) & 0xff
-        target[headOffset + 2] = (size >>> 8) & 0xff
-        target[headOffset + 3] = size & 0xff
-        channel.commit()
-      } else {
-        const head = new Uint8Array(4)
-        head[0] = size >>> 24
-        head[1] = (size >>> 16) & 0xff
-        head[2] = (size >>> 8) & 0xff
-        head[3] = size & 0xff
-        channel.queueOutbound(head)
-      }
-
-      channel.send(body)
-      return false
-    }
-
-    const size = body.length + 1
+    const prefix = LengthPrefix.shared
+    const lead = kind < 0 ? 0 : 1
+    const start = prefix.size + lead
+    const size = body.length + lead
     if (size <= LinkFramer.stagedBelow) {
-      const offset = channel.reserve(size + 4)
+      const offset = channel.reserve(size + prefix.size)
       if (offset >= 0) {
         const target = channel.stagingBuffer
-        target[offset] = size >>> 24
-        target[offset + 1] = (size >>> 16) & 0xff
-        target[offset + 2] = (size >>> 8) & 0xff
-        target[offset + 3] = size & 0xff
-        target[offset + 4] = kind
-        ByteBuf.copyBytes(body, 0, target, offset + 5, body.length)
+        prefix.put(target, offset, size)
+        if (lead > 0) target[offset + prefix.size] = kind
+        ByteBuf.copyBytes(body, 0, target, offset + start, body.length)
         channel.commit()
         return true
       }
     }
 
-    const headOffset = channel.reserve(5)
-    if (headOffset >= 0) {
-      const target = channel.stagingBuffer
-      target[headOffset] = size >>> 24
-      target[headOffset + 1] = (size >>> 16) & 0xff
-      target[headOffset + 2] = (size >>> 8) & 0xff
-      target[headOffset + 3] = size & 0xff
-      target[headOffset + 4] = kind
-      channel.commit()
-    } else {
-      const head = new Uint8Array(5)
-      head[0] = size >>> 24
-      head[1] = (size >>> 16) & 0xff
-      head[2] = (size >>> 8) & 0xff
-      head[3] = size & 0xff
-      head[4] = kind
-      channel.queueOutbound(head)
-    }
+    const offset = channel.reserve(start)
+    const head = offset >= 0 ? channel.stagingBuffer : new Uint8Array(start)
+    const at = Math.max(0, offset)
+    prefix.put(head, at, size)
+    if (lead > 0) head[at + prefix.size] = kind
+    if (offset >= 0) channel.commit()
+    else channel.queueOutbound(head)
 
     channel.send(body)
     return false
