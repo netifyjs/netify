@@ -4,6 +4,7 @@ import type { OwnedTransport } from '../../transport/owned/index.ts'
 import { BumpSlab } from '../bump/index.ts'
 import type { OutboundEvents } from '../events/index.ts'
 import type { OutboundLimits } from '../limits/index.ts'
+import { JoinedRun } from '../joined/index.ts'
 import { OutboundQueue } from '../queue/index.ts'
 
 /**
@@ -150,6 +151,9 @@ export class AsyncOutbound extends OutboundQueue {
     const entryBytes = this.entryBytes
     const mask = this.mask
     const head = this.head
+    const known = JoinedRun.shared.find(entryBytes, head, mask, this.count)
+    if (known !== null) return known
+
     const first = entryBytes[head]
     const second = entryBytes[(head + 1) & mask]
     if (first === undefined || second === undefined) return null
@@ -187,6 +191,7 @@ export class AsyncOutbound extends OutboundQueue {
       slot = (slot + 1) & mask
     }
 
+    JoinedRun.shared.note(entryBytes, head, mask, count, slice)
     return slice
   }
 
