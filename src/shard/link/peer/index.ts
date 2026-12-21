@@ -10,6 +10,11 @@ import type { LinkFrame } from '../frame/index.ts'
  */
 export type LinkPeer = {
   /**
+   * The shard at the other end
+   */
+  readonly shard: number
+
+  /**
    * The channel, or null
    */
   channel: Channel | null

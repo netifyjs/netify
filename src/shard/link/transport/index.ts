@@ -2,6 +2,7 @@ import { Bootstrap } from '../../../bootstrap/client/index.ts'
 import type { Channel } from '../../../channel/index.ts'
 import type { LengthFieldBasedFrameDecoder } from '../../../codec/length/index.ts'
 import { LengthFieldPrepender } from '../../../codec/prepender/index.ts'
+import type { Logger } from '../../../logger/index.ts'
 import type { LinkHandshake } from '../../handshake/index.ts'
 import type { ShardPeer } from '../../member/index.ts'
 import type { LinkAgreement } from '../agreement/index.ts'
@@ -84,6 +85,11 @@ export class PeerTransport {
   private readonly framer: LinkFramer
 
   /**
+   * Hears about connections that break
+   */
+  private readonly logger: Logger
+
+  /**
    * Resolves a shard id to its address
    */
   private readonly addressOf: (shard: number) => ShardPeer | undefined
@@ -136,6 +142,7 @@ export class PeerTransport {
    * @param gate caps untrusted connections and widens frames
    * @param tally shared counters
    * @param framer wire framer and flusher
+   * @param logger hears about connections that break
    * @param addressOf resolves shard id to peer address
    * @param isClosed checks whether the link closed
    * @param onShardLost rejects pending requests for a lost shard
@@ -148,6 +155,7 @@ export class PeerTransport {
     gate: LinkGate,
     tally: LinkTally,
     framer: LinkFramer,
+    logger: Logger,
     addressOf: (shard: number) => ShardPeer | undefined,
     isClosed: () => boolean,
     onShardLost: (shard: number, reason: string) => void,
@@ -159,6 +167,7 @@ export class PeerTransport {
     this.gate = gate
     this.tally = tally
     this.framer = framer
+    this.logger = logger
     this.addressOf = addressOf
     this.isClosed = isClosed
     this.onShardLost = onShardLost
@@ -173,7 +182,7 @@ export class PeerTransport {
 
       this.dirty = this.flushing
       this.flushing = peers
-      for (const peer of peers) this.framer.transmit(peer)
+      for (const peer of peers) this.transmit(peer)
       peers.clear()
     }
   }
@@ -289,6 +298,7 @@ export class PeerTransport {
 
     const dialAbort = new AbortController()
     const peer: LinkPeer = {
+      shard,
       channel: null,
       dialling: null,
       dialAbort,
@@ -447,7 +457,22 @@ export class PeerTransport {
     peer.cipher = agreement.cipher
     peer.version = agreement.version
     peer.channel = channel
-    this.framer.transmit(peer)
+    this.transmit(peer)
+  }
+
+  /**
+   * Sends everything queued for a shard, dropping the connection if that fails
+   * @param peer the shard's connection
+   */
+  private transmit(peer: LinkPeer): void {
+    try {
+      this.framer.transmit(peer)
+    } catch (err) {
+      const channel = peer.channel
+      this.logger.warn({ err, shard: peer.shard }, 'Shard could not be sent to')
+      this.lose(peer.shard, peer)
+      void channel?.close()
+    }
   }
 
   /**
@@ -476,9 +501,9 @@ export class PeerTransport {
     this.dirty.delete(peer)
     this.flushing.delete(peer)
 
+    if (!current) return
     this.onShardLost(shard, reason)
-
-    if (!current || this.isClosed()) return
+    if (this.isClosed()) return
 
     const failures = (this.retries.get(shard)?.failures ?? 0) + 1
     const delay = Math.min(

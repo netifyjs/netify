@@ -246,6 +246,7 @@ export class ShardLink {
       gate,
       tally,
       this.framer,
+      logger,
       (shard: number): ShardPeer | undefined => this.cluster.addressOf(shard),
       isClosed,
       (shard: number, reason: string): void => {
