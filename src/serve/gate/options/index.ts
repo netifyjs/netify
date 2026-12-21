@@ -26,7 +26,7 @@ export type UpgradeGateOptions = {
   readonly upgrade: UpgradeHandler | null
 
   /**
-   * Hears about a hook that threw
+   * Hears about upgrades that broke
    */
   readonly logger: Logger
 }

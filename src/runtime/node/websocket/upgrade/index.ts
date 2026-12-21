@@ -163,7 +163,8 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
       let fetchFailed = false
       try {
         response = await this.server.invokeFetch(request)
-      } catch {
+      } catch (error) {
+        this.server.reportError(error)
         fetchFailed = true
         response = new Response(null, {
           /**
@@ -218,7 +219,8 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
           }),
       )
       void this.channel.close()
-    } catch {
+    } catch (error) {
+      this.server.reportError(error)
       if (!this.responseStarted) {
         this.sendErrorStatus(context, HttpResponseStatus.INTERNAL_SERVER_ERROR)
         return
@@ -328,6 +330,9 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
       const frameHandler = new NodeWebSocketFrameHandler<T>(
         adapter,
         webSocketHandler,
+        (error: unknown): void => {
+          this.server.reportError(error)
+        },
       )
       decoder.attachReceiver(
         (

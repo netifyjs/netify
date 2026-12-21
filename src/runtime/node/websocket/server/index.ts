@@ -73,6 +73,11 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   private readonly fetchHandler: RuntimeServeWebSocketOptions<T>['fetch']
 
   /**
+   * Caller fault callback, or undefined
+   */
+  private readonly onError: RuntimeServeWebSocketOptions<T>['onError']
+
+  /**
    * Pending requests inside fetch
    */
   private readonly pending: Map<Request, PendingUpgrade<T>>
@@ -114,6 +119,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     this.server = server
     this.bound = bound
     this.fetchHandler = options.fetch
+    this.onError = options.onError
     this.webSocketHandler = options.websocket
     this.pending = new Map<Request, PendingUpgrade<T>>()
     this.topics = new NodeWebSocketTopics<T>()
@@ -349,6 +355,14 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   }
 
   /**
+   * Passes a fault on to the caller
+   * @param error what went wrong
+   */
+  public reportError(error: unknown): void {
+    this.onError?.(error)
+  }
+
+  /**
    * Tracks an upgraded WebSocket adapter
    * @param socket active WebSocket
    */
@@ -507,8 +521,8 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
       upgradedSocket?.notifyDrain()
     })
 
-    raw.on('error', (error: Error): void => {
-      channel.failed(error)
+    raw.on('error', (): void => {
+      channel.ended()
     })
 
     raw.once('close', (): void => {
@@ -589,7 +603,9 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
 
         server.listen(listenOptions, (): void => {
           server.removeListener('error', onListenError)
-          server.on('error', (): void => undefined)
+          server.on('error', (error: Error): void => {
+            options.onError?.(error)
+          })
 
           const address = server.address()
           bound.hostname =

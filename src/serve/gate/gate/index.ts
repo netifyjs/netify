@@ -181,7 +181,8 @@ export class UpgradeGate {
       })
     } catch (error) {
       this.release(address)
-      throw error
+      this.options.logger.warn({ err: error }, 'Upgrade failed')
+      return new Response(null, { status: 500 })
     }
 
     if (upgraded) return undefined

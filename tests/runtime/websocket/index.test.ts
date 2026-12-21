@@ -266,6 +266,7 @@ async function startTestServer(
     readonly websocket?: Partial<
       RuntimeWebSocketHandler<Record<string, unknown>>
     >
+    readonly onError?: (error: unknown) => void
   } = {},
 ): Promise<RuntimeWebSocketServer<Record<string, unknown>>> {
   const defaultHandler: RuntimeWebSocketHandler<Record<string, unknown>> = {
@@ -333,6 +334,7 @@ async function startTestServer(
      * WebSocket callbacks
      */
     websocket: defaultHandler,
+    ...(overrides.onError === undefined ? {} : { onError: overrides.onError }),
   })
   servers.push(server)
   return server
@@ -628,6 +630,59 @@ describe('NodeWebSocketServer security and correctness', (): void => {
 
     expect(await closed.promise).toBe(1008)
     expect(sendResults).toEqual([100, 0])
+  })
+
+  test('reports callback faults, closing with 1011, and a lost peer with 1006', async (): Promise<void> => {
+    const errors: string[] = []
+    const codes: number[] = []
+    let closed = Promise.withResolvers<undefined>()
+    const server = await startTestServer({
+      fetch: (
+        request: Request,
+        owner: RuntimeWebSocketServer<Record<string, unknown>>,
+      ): Response | undefined => {
+        if (request.url.endsWith('/broken')) throw new Error('Gate broke')
+        if (owner.upgrade(request, { data: {} })) return undefined
+
+        return new Response(null, { status: 400 })
+      },
+      websocket: {
+        message: (): void => {
+          throw new Error('Handler broke')
+        },
+        close: (
+          _socket: RuntimeWebSocket<Record<string, unknown>>,
+          code: number,
+        ): void => {
+          codes.push(code)
+          closed.resolve(undefined)
+        },
+      },
+      onError: (error: unknown): void => {
+        errors.push(String(error))
+      },
+    })
+
+    const response = await sendRawHttp(
+      server.port,
+      'GET /broken HTTP/1.1\r\nHost: x\r\n\r\n',
+    )
+    const faulty = await openRawWebSocket(server.port)
+    faulty.socket.write(maskedFrame(0x1, new TextEncoder().encode('go')))
+    const frames = decodeServerFrames(
+      await readSocketBytes(faulty.socket, faulty.trailing, 4),
+    )
+    await closed.promise
+
+    closed = Promise.withResolvers<undefined>()
+    const lost = await openRawWebSocket(server.port)
+    lost.socket.resetAndDestroy()
+    await closed.promise
+
+    expect(response.startsWith('HTTP/1.1 500')).toBe(true)
+    expect(frames[0]?.payload).toEqual(new Uint8Array([0x03, 0xf3]))
+    expect(codes).toEqual([1011, 1006])
+    expect(errors).toEqual(['Error: Gate broke', 'Error: Handler broke'])
   })
 
   test('fires drain after sends that reported backpressure', async (): Promise<void> => {

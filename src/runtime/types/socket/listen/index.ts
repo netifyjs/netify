@@ -36,6 +36,11 @@ export type RuntimeListenOptions<T = unknown> =
        * Callbacks for every accepted socket
        */
       readonly socket: RuntimeSocketHandler<T>
+
+      /**
+       * Hears about listener faults after the bind
+       */
+      readonly onError?: ((error: Error) => void) | undefined
     }
   | {
       /**
@@ -58,4 +63,9 @@ export type RuntimeListenOptions<T = unknown> =
        * Callbacks for every accepted socket
        */
       readonly socket: RuntimeSocketHandler<T>
+
+      /**
+       * Hears about listener faults after the bind
+       */
+      readonly onError?: ((error: Error) => void) | undefined
     }

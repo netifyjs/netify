@@ -67,6 +67,11 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   private readonly sizedMessage: SizedMessageCallback<T>
 
   /**
+   * Hears about faults in the callbacks
+   */
+  private readonly report: (error: unknown) => void
+
+  /**
    * Fragmented message kind currently being reassembled, or null
    */
   private fragmentKind: 'text' | 'binary' | null
@@ -84,16 +89,19 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   /**
    * @param socket WebSocket adapter receiving events
    * @param handler caller lifecycle callbacks and limits
+   * @param report hears about faults in the callbacks
    */
   public constructor(
     socket: NodeWebSocketAdapter<T>,
     handler: RuntimeWebSocketHandler<T>,
+    report: (error: unknown) => void,
   ) {
     super()
 
     this.socket = socket
     this.handler = handler
     this.sizedMessage = handler.message
+    this.report = report
     this.fragmentKind = null
     this.fragmentChunks = []
     this.fragmentBytes = 0
@@ -269,7 +277,7 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
   }
 
   /**
-   * Closes the WebSocket with the protocol close status on decoder errors
+   * Closes with the status of a bad frame, or 1011 for any other fault
    * @param _context handler context
    * @param error decoder or pipeline error
    */
@@ -277,8 +285,13 @@ export class NodeWebSocketFrameHandler<T> extends InboundHandlerAdapter {
     _context: HandlerContext,
     error: unknown,
   ): void {
-    const status = error instanceof CorruptedFrameError ? error.status : 1002
-    this.socket.close(status, '')
+    if (error instanceof CorruptedFrameError) {
+      this.socket.close(error.status, '')
+      return
+    }
+
+    this.report(error)
+    this.socket.close(1011, '')
   }
 
   /**

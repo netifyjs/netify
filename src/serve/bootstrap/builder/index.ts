@@ -5,7 +5,7 @@ import { HttpHeaders } from '../../../codec/http/headers/index.ts'
 import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
 import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
 import { WebSocketHandshakeComplete } from '../../../codec/websocket/handshake/index.ts'
-import { ConsoleLogger } from '../../../logger/index.ts'
+import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeTlsOptions,
@@ -146,6 +146,7 @@ export class WebSocketBootstrap {
         topics,
         gate,
         settings,
+        logger,
         settings.tls,
       )
     } catch (cause) {
@@ -182,7 +183,16 @@ export class WebSocketBootstrap {
       restart: (
         tls: RuntimeTlsOptions,
       ): Promise<RuntimeWebSocketServer<WebSocketState>> =>
-        this.serve(bound, initializer, children, topics, gate, settings, tls),
+        this.serve(
+          bound,
+          initializer,
+          children,
+          topics,
+          gate,
+          settings,
+          logger,
+          tls,
+        ),
       /**
        * Active TLS settings for rollback
        */
@@ -206,6 +216,7 @@ export class WebSocketBootstrap {
    * @param topics shared with every channel
    * @param gate shared upgrade gate across reloads
    * @param settings captured server settings
+   * @param logger hears about server faults
    * @param tls certificates for wss, or undefined
    */
   private async serve(
@@ -215,6 +226,7 @@ export class WebSocketBootstrap {
     topics: WebSocketTopics,
     gate: UpgradeGate,
     settings: WebSocketBootstrapOptions,
+    logger: Logger,
     tls: RuntimeTlsOptions | undefined,
   ): Promise<RuntimeWebSocketServer<WebSocketState>> {
     const controlFrames = settings.controlFrames ?? false
@@ -246,6 +258,13 @@ export class WebSocketBootstrap {
       ): Response | undefined | Promise<Response | undefined> => {
         owner ??= server
         return gate.handle(request, server)
+      },
+      /**
+       * Logs faults outside any channel
+       * @param error what went wrong
+       */
+      onError: (error: unknown): void => {
+        logger.warn({ err: error }, 'WebSocket server failed')
       },
       /**
        * WebSocket protocol settings and lifecycle callbacks

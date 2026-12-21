@@ -40,4 +40,10 @@ export type RuntimeServeWebSocketOptions<T = unknown> = {
    * WebSocket protocol settings and lifecycle callbacks
    */
   readonly websocket: RuntimeWebSocketHandler<T>
+
+  /**
+   * Hears about faults in the callbacks and the listener
+   * @param error what went wrong
+   */
+  readonly onError?: ((error: unknown) => void) | undefined
 }

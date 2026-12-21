@@ -444,6 +444,9 @@ describe('WebSocketBootstrap', (): void => {
         upgrade: async (request: Request): Promise<UpgradeVerdict> => {
           await Bun.sleep(20)
           if (request.url.includes('id=2')) throw new Error('Hook broke')
+          if (request.url.includes('id=3')) {
+            return { accept: true, headers: { 'bad name': 'x' } }
+          }
 
           return { accept: true }
         },
@@ -453,6 +456,14 @@ describe('WebSocketBootstrap', (): void => {
     const address = `127.0.0.1:${String(slow.port)}/game`
 
     const broken = await fetch(`http://${address}?id=2`)
+    const unusable = await fetch(`http://${address}?id=3`, {
+      headers: {
+        upgrade: 'websocket',
+        connection: 'upgrade',
+        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'sec-websocket-version': '13',
+      },
+    })
     const outcomes = await Promise.all(
       range(4).map(
         (): Promise<string> =>
@@ -470,9 +481,10 @@ describe('WebSocketBootstrap', (): void => {
     await until((): boolean => limited.protocols.length === 1)
 
     expect<number>(broken.status).toBe(500)
+    expect<number>(unusable.status).toBe(500)
     expect<string[]>(
       logger.entries.map((entry: LogEntry): string => entry.message),
-    ).toContain('Upgrade hook failed')
+    ).toEqual(['Upgrade hook failed', 'Upgrade failed'])
     expect<string[]>(outcomes.toSorted()).toEqual([
       'open',
       'refused',
