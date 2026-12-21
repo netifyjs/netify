@@ -718,6 +718,9 @@ describe('ReliableBootstrap', (): void => {
           server: { hostname: 'localhost', port: 1 },
         }),
     ).toThrow('Server address is not an IP')
+    expect<string>(
+      (await caught(new ReliableHandler({ role: 'server' }).connected)).message,
+    ).toBe('Handler is a server')
   })
 
   test('fails at once when nothing can be sent or found', async (): Promise<void> => {

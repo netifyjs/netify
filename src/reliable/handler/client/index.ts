@@ -1,4 +1,5 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
+import type { PacketAddress } from '../../../datagram/packet/index.ts'
 import type { PacketCipher } from '../../cipher/index.ts'
 import {
   connectPacket,
@@ -7,8 +8,8 @@ import {
   readUint32,
   refusalMessage,
 } from '../../handshake/index.ts'
-import { PeerConnected } from '../../message/index.ts'
 import {
+  PacketKind,
   acceptSize,
   acceptTerms,
   challengeSize,
@@ -21,6 +22,8 @@ import type { PeerRegistry } from '../../registry/index.ts'
 import { Terms } from '../../terms/index.ts'
 import type { HandlerCounters } from '../counters/index.ts'
 import { PeerFactory } from '../factory/index.ts'
+import type { Handshake } from '../handshake/index.ts'
+import type { PeerLifecycle } from '../lifecycle/index.ts'
 import type { PeerScheduler } from '../scheduler/index.ts'
 import type { HandlerSettings } from '../settings/index.ts'
 import type { PacketTransport } from '../transport/index.ts'
@@ -29,7 +32,7 @@ import type { PacketTransport } from '../transport/index.ts'
  * Client-side connect retry, cookie reply, server key verification and acceptance
  * @class
  */
-export class ClientHandshake {
+export class ClientHandshake implements Handshake {
   /**
    * How often a client repeats its connect packet
    */
@@ -64,6 +67,11 @@ export class ClientHandshake {
    * Shared drop and refusal counters
    */
   private readonly counters: HandlerCounters
+
+  /**
+   * Brings the server's peer in and lets it go
+   */
+  private readonly lifecycle: PeerLifecycle
 
   /**
    * Peer tick and flush scheduler
@@ -107,6 +115,7 @@ export class ClientHandshake {
    * @param registry active peer registry
    * @param transport outbound packet writer
    * @param counters shared drop and refusal counters
+   * @param lifecycle brings peers in and lets them go
    * @param scheduler peer tick and flush scheduler
    * @param factory peer builder
    */
@@ -116,6 +125,7 @@ export class ClientHandshake {
     registry: PeerRegistry,
     transport: PacketTransport,
     counters: HandlerCounters,
+    lifecycle: PeerLifecycle,
     scheduler: PeerScheduler,
     factory: PeerFactory,
   ) {
@@ -124,6 +134,7 @@ export class ClientHandshake {
     this.registry = registry
     this.transport = transport
     this.counters = counters
+    this.lifecycle = lifecycle
     this.scheduler = scheduler
     this.factory = factory
     this.server = null
@@ -143,20 +154,20 @@ export class ClientHandshake {
   }
 
   /**
-   * Rejects the pending connect promise
-   * @param error refusal or shutdown error
+   * Gives up on connecting for good
+   * @param error why
    */
-  public reject(error: Error): void {
+  public stop(error: Error): void {
     this.connecting.reject(error)
   }
 
   /**
-   * Starts the client handshake if this handler is in client role
+   * Sends the first connect packet
    * @param context pipeline slot to reply from
    */
   public start(context: HandlerContext): void {
     const server = this.settings.server
-    if (this.settings.role !== 'client' || server === null) return
+    if (server === null) return
 
     const peer = this.factory.create(
       server,
@@ -167,29 +178,65 @@ export class ClientHandshake {
     )
     this.server = peer
     this.registry.add(peer)
-    this.scheduler.addAwake(peer)
     this.connectStartedAt = performance.now()
     this.sendConnect(context, peer, this.connectStartedAt)
   }
 
   /**
-   * Advances client connect retries and timeout checks, returning true if timed out
+   * Repeats the connect packet or gives up
    * @param context pipeline slot to reply from
    * @param now current time in ms
    */
-  public tick(context: HandlerContext, now: number): boolean {
+  public tick(context: HandlerContext, now: number): void {
     const server = this.server
-    if (server?.state !== 'connecting') return false
+    if (server?.state !== 'connecting') return
     if (now - this.connectStartedAt > this.settings.timeout) {
-      this.scheduler.drop(context, server, 'timeout')
-      return true
+      this.fail(server, new Error('Connection timed out'))
+      return
     }
 
     if (now - this.lastConnectAt >= ClientHandshake.connectInterval) {
       this.sendConnect(context, server, now)
     }
+  }
 
-    return false
+  /**
+   * Sorts the server's handshake packets by kind
+   * @param context pipeline slot to reply from
+   * @param bytes the packet
+   * @param sender where the server is
+   * @param now current time in ms
+   */
+  public read(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    sender: PacketAddress,
+    now: number,
+  ): void {
+    switch ((bytes[0] ?? 0) & 0x7f) {
+      case PacketKind.challenge:
+        this.challenge(context, bytes, now)
+        return
+      case PacketKind.accept:
+        this.accept(context, bytes, now)
+        return
+      case PacketKind.refuse:
+        this.refused(bytes)
+        return
+    }
+
+    this.counters.malformed += 1
+  }
+
+  /**
+   * Stops connecting over a socket error
+   * @param error what the socket reported
+   */
+  public interrupt(error: unknown): void {
+    const peer = this.server
+    if (peer?.state !== 'connecting') return
+
+    this.fail(peer, new Error('Connect was not sent', { cause: error }))
   }
 
   /**
@@ -198,7 +245,7 @@ export class ClientHandshake {
    * @param bytes the packet
    * @param now current time in ms
    */
-  public challenge(
+  private challenge(
     context: HandlerContext,
     bytes: Uint8Array,
     now: number,
@@ -220,7 +267,11 @@ export class ClientHandshake {
    * @param bytes the packet
    * @param now current time in ms
    */
-  public accept(context: HandlerContext, bytes: Uint8Array, now: number): void {
+  private accept(
+    context: HandlerContext,
+    bytes: Uint8Array,
+    now: number,
+  ): void {
     const old = this.server
     const encryption = this.settings.encryption
     const size = acceptSize + (encryption === null ? 0 : keySize)
@@ -265,23 +316,19 @@ export class ClientHandshake {
       this.terms.meet(theirs),
       cipher,
     )
-    old.state = 'closed'
-    this.scheduler.detach(old)
-    peer.state = 'connected'
-    peer.lastReceivedAt = now
+    this.lifecycle.forget(old)
+    this.lifecycle.open(peer, now)
     this.server = peer
-    this.registry.add(peer)
-    this.scheduler.addAwake(peer)
     this.connecting.resolve(peer)
     this.scheduler.schedule(peer)
-    context.fireUserEventTriggered(new PeerConnected(peer))
+    this.lifecycle.announce(context, peer)
   }
 
   /**
    * Handles a server refusal packet on a client
    * @param bytes the packet
    */
-  public refused(bytes: Uint8Array): void {
+  private refused(bytes: Uint8Array): void {
     const peer = this.server
     if (peer?.state !== 'connecting') return
     if (bytes.length < refuseSize || !isOurs(bytes)) {
@@ -295,25 +342,12 @@ export class ClientHandshake {
   }
 
   /**
-   * Stops connecting over a socket error
-   * @param error what the socket reported
-   */
-  public interrupt(error: unknown): void {
-    const peer = this.server
-    if (peer?.state !== 'connecting') return
-
-    this.fail(peer, new Error('Connect was not sent', { cause: error }))
-  }
-
-  /**
    * Gives up on connecting, with the reason
    * @param peer the client's peer for the server
    * @param error why it can't connect
    */
   private fail(peer: ReliablePeer, error: Error): void {
-    peer.state = 'closed'
-    this.registry.remove(peer)
-    this.scheduler.detach(peer)
+    this.lifecycle.forget(peer)
     this.connecting.reject(error)
   }
 

@@ -5,10 +5,11 @@ import {
   DatagramPacket,
   type PacketAddress,
 } from '../../../datagram/packet/index.ts'
+import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { type KeyPair, KeyExchange } from '../../cipher/index.ts'
 import { readUint32 } from '../../handshake/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
-import { PeerDisconnected, ReliableMessage } from '../../message/index.ts'
+import { ReliableMessage } from '../../message/index.ts'
 import { PacketKind, dataHeaderSize } from '../../packet/index.ts'
 import { Receipt, type ReliablePeer } from '../../peer/index.ts'
 import { PeerRegistry } from '../../registry/index.ts'
@@ -16,12 +17,15 @@ import { Terms } from '../../terms/index.ts'
 import { ClientHandshake } from '../client/index.ts'
 import { HandlerCounters } from '../counters/index.ts'
 import { PeerFactory } from '../factory/index.ts'
+import type { Handshake } from '../handshake/index.ts'
+import { PeerLifecycle } from '../lifecycle/index.ts'
 import type { ReliableOptions } from '../options/index.ts'
 import { PeerScheduler } from '../scheduler/index.ts'
 import { ServerHandshake } from '../server/index.ts'
 import { HandlerSettings } from '../settings/index.ts'
 import type { HandlerSnapshot } from '../snapshot/index.ts'
 import { PacketTransport } from '../transport/index.ts'
+import { RestingWheel } from '../wheel/index.ts'
 
 /**
  * Reliable UDP on a DatagramChannel, turns packets into ReliableMessages and back
@@ -61,24 +65,24 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private readonly registry: PeerRegistry
 
   /**
+   * Brings peers in and lets them go
+   */
+  private readonly lifecycle: PeerLifecycle
+
+  /**
    * Outbound packet writer and simulator
    */
   private readonly transport: PacketTransport
 
   /**
-   * Tick timer, resting wheel and flush scheduler
+   * Decides when packets go out
    */
   private readonly scheduler: PeerScheduler
 
   /**
-   * Server cookie and admission handshake gate
+   * This role's side of getting connected
    */
-  private readonly serverHandshake: ServerHandshake
-
-  /**
-   * Client connect and accept handshake controller
-   */
-  private readonly clientHandshake: ClientHandshake
+  private readonly handshake: Handshake
 
   /**
    * Messages one data packet let out, emptied after each one
@@ -91,9 +95,9 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   private burstNow: number
 
   /**
-   * Bound per-tick client handshake check
+   * Tick timer, or null
    */
-  private readonly tickClient: (context: HandlerContext, now: number) => boolean
+  private timer: RuntimeTimeout | null
 
   /**
    * Checks the settings and fills in defaults
@@ -114,37 +118,39 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.counters = new HandlerCounters()
     this.registry = new PeerRegistry()
     this.transport = new PacketTransport(settings.simulate)
+    const wheel = new RestingWheel()
+    this.lifecycle = new PeerLifecycle(this.registry, wheel)
     this.scheduler = new PeerScheduler(
       settings,
-      this.registry,
+      wheel,
+      this.lifecycle,
       this.transport,
-      (): void => {
-        this.clientHandshake.reject(new Error('Connection timed out'))
-      },
     )
     const factory = new PeerFactory(settings, this.scheduler.wake)
-    this.serverHandshake = new ServerHandshake(
-      settings,
-      terms,
-      this.registry,
-      this.transport,
-      this.counters,
-      this.scheduler,
-      factory,
-    )
-    this.clientHandshake = new ClientHandshake(
-      settings,
-      terms,
-      this.registry,
-      this.transport,
-      this.counters,
-      this.scheduler,
-      factory,
-    )
+    this.handshake =
+      settings.role === 'client'
+        ? new ClientHandshake(
+            settings,
+            terms,
+            this.registry,
+            this.transport,
+            this.counters,
+            this.lifecycle,
+            this.scheduler,
+            factory,
+          )
+        : new ServerHandshake(
+            settings,
+            terms,
+            this.registry,
+            this.transport,
+            this.counters,
+            this.lifecycle,
+            factory,
+          )
     this.arrivals = []
     this.burstNow = -1
-    this.tickClient = (context: HandlerContext, now: number): boolean =>
-      this.clientHandshake.tick(context, now)
+    this.timer = null
   }
 
   /**
@@ -155,10 +161,10 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   }
 
   /**
-   * Resolves with the server's peer
+   * Resolves with the server's peer, rejects on a server
    */
   public get connected(): Promise<ReliablePeer> {
-    return this.clientHandshake.connected
+    return this.handshake.connected
   }
 
   /**
@@ -240,7 +246,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     context: HandlerContext,
     error: unknown,
   ): Outcome {
-    this.clientHandshake.interrupt(error)
+    this.handshake.interrupt(error)
     context.fireExceptionCaught(error)
   }
 
@@ -258,7 +264,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    const server = this.clientHandshake.server
+    const server = this.handshake.server
     if (
       server !== null &&
       (message.sender.port !== server.address.port ||
@@ -278,24 +284,12 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       case PacketKind.data:
         this.data(context, bytes, message.sender, now)
         return
-      case PacketKind.connect:
-        this.serverHandshake.connect(context, bytes, message.sender, now)
-        return
-      case PacketKind.challenge:
-        this.clientHandshake.challenge(context, bytes, now)
-        return
-      case PacketKind.accept:
-        this.clientHandshake.accept(context, bytes, now)
-        return
       case PacketKind.disconnect:
         this.hangup(context, bytes, message.sender)
         return
-      case PacketKind.refuse:
-        this.clientHandshake.refused(bytes)
-        return
     }
 
-    this.counters.malformed += 1
+    this.handshake.read(context, bytes, message.sender, now)
   }
 
   /**
@@ -340,9 +334,15 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * @param context pipeline slot to reply from
    */
   private start(context: HandlerContext): void {
-    if (!this.scheduler.start(context, this.tickClient)) return
+    if (this.timer !== null) return
 
-    this.clientHandshake.start(context)
+    this.timer = setInterval((): void => {
+      const now = performance.now()
+      this.handshake.tick(context, now)
+      this.scheduler.update(context, now)
+    }, this.settings.tick)
+    this.timer.unref()
+    this.handshake.start(context)
   }
 
   /**
@@ -353,17 +353,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     this.burstNow = -1
     this.transport.reset()
 
-    const connected = [...this.registry.peers].filter(
-      (peer: ReliablePeer): boolean => peer.state === 'connected',
-    )
-    for (const peer of this.registry.peers) peer.state = 'closed'
-    this.registry.clear()
+    if (this.timer !== null) clearInterval(this.timer)
+    this.timer = null
     this.scheduler.stop()
-    this.clientHandshake.reject(new Error('Channel is closed'))
-
-    for (const peer of connected) {
-      context.fireUserEventTriggered(new PeerDisconnected(peer, 'local'))
-    }
+    this.handshake.stop(new Error('Channel is closed'))
+    this.lifecycle.clear(context)
   }
 
   /**
@@ -384,7 +378,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    const peer = this.clientHandshake.server ?? this.registry.find(sender)
+    const peer = this.handshake.server ?? this.registry.find(sender)
     if (peer?.state !== 'connected' || peer.session !== readUint32(bytes, 1)) {
       this.counters.stale += 1
       return
@@ -420,7 +414,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     bytes: Uint8Array,
     sender: PacketAddress,
   ): void {
-    const peer = this.clientHandshake.server ?? this.registry.find(sender)
+    const peer = this.handshake.server ?? this.registry.find(sender)
     if (
       bytes.length < dataHeaderSize ||
       peer?.state !== 'connected' ||
@@ -437,7 +431,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    this.scheduler.drop(context, peer, 'closed')
+    this.lifecycle.drop(context, peer, 'closed')
   }
 
   /**
