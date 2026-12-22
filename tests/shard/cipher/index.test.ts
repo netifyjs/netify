@@ -4,6 +4,7 @@ import { deserialize } from 'bun:jsc'
 import { LinkCipher } from '../../../src/shard/cipher/index.ts'
 import { LinkHandshake } from '../../../src/shard/handshake/index.ts'
 import { ShardLink } from '../../../src/shard/index.ts'
+import { TestPorts } from '../../fixtures/ports/index.ts'
 
 describe('LinkCipher', (): void => {
   test('opens frames once, in order and untouched', (): void => {
@@ -111,7 +112,7 @@ describe('LinkCipher', (): void => {
   })
 
   test('turns away a dialler that speaks another version', async (): Promise<void> => {
-    const port = 30000 + Math.floor(Math.random() * 1000)
+    const port = await new TestPorts().take()
     const link = await ShardLink.open({
       id: 0,
       peers: [{ hostname: '127.0.0.1', port }],

@@ -1,3 +1,4 @@
+import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import type { RouteOwners } from '../owners/index.ts'
 import { RouteWire } from '../wire/index.ts'
@@ -20,6 +21,11 @@ export type RouteListener<T = unknown> = (
  */
 export class RouteCourier {
   /**
+   * Most messages held waiting for moving slots
+   */
+  private static readonly maxHeld: number = 4096
+
+  /**
    * Inter-shard transport link
    */
   private readonly link: ShardLink
@@ -35,20 +41,50 @@ export class RouteCourier {
   private readonly owners: RouteOwners
 
   /**
+   * Hears about dropped or failed routed messages
+   */
+  private readonly logger: Logger
+
+  /**
    * Listeners by topic
    */
   private readonly listeners: Map<string, RouteListener>
 
   /**
+   * Messages waiting for moving slots
+   */
+  private held: number
+
+  /**
+   * Whether the current full hold queue was already logged
+   */
+  private full: boolean
+
+  /**
+   * Closed yet
+   */
+  private closed: boolean
+
+  /**
    * @param link inter-shard transport link
    * @param wire topic formatting and wire envelope helper
    * @param owners looks up who owns a key
+   * @param logger hears about dropped or failed routed messages
    */
-  public constructor(link: ShardLink, wire: RouteWire, owners: RouteOwners) {
+  public constructor(
+    link: ShardLink,
+    wire: RouteWire,
+    owners: RouteOwners,
+    logger: Logger = new ConsoleLogger(),
+  ) {
     this.link = link
     this.wire = wire
     this.owners = owners
+    this.logger = logger
     this.listeners = new Map<string, RouteListener>()
+    this.held = 0
+    this.full = false
+    this.closed = false
   }
 
   /**
@@ -66,6 +102,18 @@ export class RouteCourier {
 
         const [key, data] = entry
         if (this.owners.isAway(key)) {
+          if (this.closed) return
+
+          if (this.held >= RouteCourier.maxHeld) {
+            if (!this.full) {
+              this.full = true
+              this.logger.warn({ topic, from }, 'Routed hold queue is full')
+            }
+
+            return
+          }
+
+          this.held += 1
           void this.redirect(topic, payload as readonly unknown[], from)
           return
         }
@@ -82,11 +130,16 @@ export class RouteCourier {
    * @param data message payload
    */
   public send(key: string | number, topic: string, data: unknown): boolean {
+    if (this.closed) return false
+
     const owner = this.owners.ownerOf(key)
     if (owner === null) return false
 
     if (owner === this.link.id) {
       if (this.owners.isAway(key)) {
+        if (this.held >= RouteCourier.maxHeld) return false
+
+        this.held += 1
         void this.redirect(topic, [key, data], owner)
         return true
       }
@@ -104,6 +157,8 @@ export class RouteCourier {
    * Stops listening on every topic
    */
   public close(): void {
+    this.closed = true
+    this.full = false
     for (const topic of this.listeners.keys()) {
       this.link.off(this.wire.sendTopic(topic))
     }
@@ -122,30 +177,38 @@ export class RouteCourier {
     payload: readonly unknown[],
     from: number,
   ): Promise<void> {
-    const [key, data] = payload as readonly [string | number, unknown]
-    await this.owners.settled(key, null)
+    try {
+      const [key, data] = payload as readonly [string | number, unknown]
+      await this.owners.settled(key, null)
+      if (this.closed || !this.link.isOpen) return
 
-    const name = this.wire.sendTopic(topic)
-    const owner = this.owners.ownerOf(key)
-    if (owner === null) return
+      const name = this.wire.sendTopic(topic)
+      const owner = this.owners.ownerOf(key)
+      if (owner === null) return
 
-    if (owner === this.link.id) {
-      if (this.owners.isAway(key)) return
+      if (owner === this.link.id) {
+        if (this.owners.isAway(key)) return
 
-      this.link.deliver({
-        kind: 'send',
-        from,
-        to: owner,
-        topic: name,
-        id: 0,
-        data: payload,
-        error: null,
-      })
-      return
-    }
+        this.link.deliver({
+          kind: 'send',
+          from,
+          to: owner,
+          topic: name,
+          id: 0,
+          data: payload,
+          error: null,
+        })
+        return
+      }
 
-    if (RouteWire.senderOf(payload) === null) {
-      this.link.send(owner, name, [key, data, from])
+      if (RouteWire.senderOf(payload) === null && this.link.has(owner)) {
+        this.link.send(owner, name, [key, data, from])
+      }
+    } catch (err) {
+      this.logger.warn({ err, topic, from }, 'Routed redirect failed')
+    } finally {
+      this.held -= 1
+      if (this.held < RouteCourier.maxHeld) this.full = false
     }
   }
 }

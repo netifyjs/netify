@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -53,9 +54,9 @@ describe('Discovery', (): void => {
       limit: 4,
     })
 
-    await Bun.write(path, JSON.stringify([{ id: 9, address: { unix: 'a' } }]))
+    await writeFile(path, JSON.stringify([{ id: 9, address: { unix: 'a' } }]))
     const outside = await caught(discovery.members())
-    await Bun.write(path, JSON.stringify([{ id: 0, address: { port: 1 } }]))
+    await writeFile(path, JSON.stringify([{ id: 0, address: { port: 1 } }]))
     const broken = await caught(discovery.members())
 
     expect<number | null>(
@@ -70,8 +71,8 @@ describe('Discovery', (): void => {
     const base = folder()
     const path = join(base, 'shards.json')
     const sockets = [join(base, '0.sock'), join(base, '1.sock')]
-    const write = (count: number): Promise<number> =>
-      Bun.write(
+    const write = (count: number): Promise<void> =>
+      writeFile(
         path,
         JSON.stringify(
           sockets.slice(0, count).map((unix: string, id: number) => ({

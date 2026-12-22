@@ -545,7 +545,7 @@ export class NodeHttpUpgradeHandler<T> extends InboundHandlerAdapter {
     }
 
     const url = new URL(uri, base)
-    if (uri.startsWith('/') && url.origin !== base.origin) {
+    if (url.origin !== base.origin) {
       throw new TypeError('Request URI is invalid')
     }
 

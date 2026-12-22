@@ -201,12 +201,19 @@ export class HttpHeaderNames {
     bound: number,
     limit: number,
   ): number {
-    if (bytes.length - limit <= bound - start) {
-      const found = bytes.indexOf(0x0a, start)
+    const inlineEnd = Math.min(bound, start + 48)
+    for (let index = start; index < inlineEnd; index++) {
+      if (bytes[index] === 0x0a) return index
+    }
+
+    if (inlineEnd >= bound) return -1
+
+    if (bytes.length - limit <= bound - inlineEnd) {
+      const found = bytes.indexOf(0x0a, inlineEnd)
       return found !== -1 && found < bound ? found : -1
     }
 
-    for (let index = start; index < bound; index++) {
+    for (let index = inlineEnd; index < bound; index++) {
       if (bytes[index] === 0x0a) return index
     }
 

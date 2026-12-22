@@ -1,3 +1,4 @@
+import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import {
   type ScatterHandler,
@@ -65,6 +66,11 @@ export type ShardRouterOptions = {
    * Default request timeout in milliseconds
    */
   readonly timeout?: number
+
+  /**
+   * Hears about dropped or failed routed messages, the console by default
+   */
+  readonly logger?: Logger
 }
 
 /**
@@ -143,7 +149,12 @@ export class ShardRouter {
       this.wire,
       options.timeout ?? null,
     )
-    this.courier = new RouteCourier(this.link, this.wire, this.owners)
+    this.courier = new RouteCourier(
+      this.link,
+      this.wire,
+      this.owners,
+      options.logger ?? new ConsoleLogger(),
+    )
     this.closed = false
   }
 

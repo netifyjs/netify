@@ -26,6 +26,11 @@ export class ConnectAttempt {
   private readonly signal: AbortSignal | undefined
 
   /**
+   * Tells the runtime to give up
+   */
+  private readonly abandon: AbortController
+
+  /**
    * Cancels on the signal
    */
   private readonly onAbort: () => void
@@ -59,6 +64,7 @@ export class ConnectAttempt {
     this.opening = Promise.withResolvers<Channel>()
     void this.opening.promise.catch((): undefined => undefined)
     this.signal = signal
+    this.abandon = new AbortController()
     this.socket = null
     this.settled = false
     this.cancelled = false
@@ -83,6 +89,13 @@ export class ConnectAttempt {
     }
     this.timer = timeout > 0 ? this.countDown(timeout) : null
     signal?.addEventListener('abort', this.onAbort)
+  }
+
+  /**
+   * Aborts once the attempt is called off
+   */
+  public get abandoned(): AbortSignal {
+    return this.abandon.signal
   }
 
   /**
@@ -143,6 +156,7 @@ export class ConnectAttempt {
     if (channel === undefined) this.socket?.terminate()
     else void channel.close()
 
+    this.abandon.abort()
     this.opening.reject(error)
   }
 

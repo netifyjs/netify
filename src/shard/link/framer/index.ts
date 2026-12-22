@@ -121,7 +121,7 @@ export class LinkFramer {
       let bytes: Uint8Array
       try {
         bytes = Runtime.current.serialize(
-          isFlat ? new LinkBatch(batch).flatten() : batch,
+          isFlat ? LinkBatch.flatten(batch) : batch,
         )
       } catch {
         this.frameSingly(peer, channel, batch)
@@ -164,6 +164,7 @@ export class LinkFramer {
 
     peer.relayed = null
     return peer.channel !== null &&
+      Runtime.current.name === 'bun' &&
       relayed.capacity <= LinkFramer.relayLimit + 1
       ? relayed
       : null
@@ -192,7 +193,11 @@ export class LinkFramer {
     this.frameMessages(peer)
     const sent = this.frameRelay(peer)
     channel.flush()
-    if (sent !== null && peer.relayed === null) {
+    if (
+      sent !== null &&
+      peer.relayed === null &&
+      Runtime.current.name === 'bun'
+    ) {
       if (channel.pendingBytes === 0) {
         sent.clear()
         peer.relayed = sent

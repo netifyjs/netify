@@ -1,3 +1,5 @@
+import { parentPort } from 'node:worker_threads'
+
 import { SharedRingBuffer } from '../../../src/worker/ring/index.ts'
 
 /**
@@ -30,8 +32,7 @@ type RingReport = {
   readonly valid: boolean
 }
 
-addEventListener('message', (event: MessageEvent<RingJob>): void => {
-  const { buffer, count } = event.data
+parentPort?.once('message', ({ buffer, count }: RingJob): void => {
   const ring = SharedRingBuffer.from(buffer)
   const scratch = new Uint8Array(512)
   let received = 0
@@ -76,5 +77,5 @@ addEventListener('message', (event: MessageEvent<RingJob>): void => {
   }
 
   const report: RingReport = { received, valid }
-  postMessage(report)
+  parentPort?.postMessage(report)
 })

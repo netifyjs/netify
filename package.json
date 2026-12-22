@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/netify",
   "description": "A Netty-inspired networking framework for Bun, for TCP, UDP, reliable UDP and WebSocket game servers",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "type": "module",
   "exports": {
     ".": {
@@ -25,9 +25,10 @@
     "dist"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun --bun tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun --bun tsc -p tsconfig.build.json --declaration false --declarationMap false --removeComments && bun --bun tsc -p tsconfig.build.json --emitDeclarationOnly",
     "prepublishOnly": "bun run build",
     "test": "bun test",
+    "test:node": "node --expose-gc --no-report-on-signal --import ./tests/node/index.ts --test 'tests/**/*.test.ts'",
     "typecheck": "bun --bun tsc --noEmit",
     "lint": "bun --bun eslint .",
     "format": "bun --bun prettier --write .",
@@ -69,17 +70,30 @@
     "cluster",
     "sharding"
   ],
+  "peerDependencies": {
+    "saxes": "^6.0.0"
+  },
+  "peerDependenciesMeta": {
+    "saxes": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/bun": "^1.5.0",
+    "@types/ws": "8",
     "eslint": "^10.15.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-import-x": "^4.18.1",
+    "expect": "30.5.2",
+    "jest-mock": "30.5.2",
     "jiti": "^2.7.0",
     "msgpackr": "^2.1.4",
     "prettier": "^3.10.1",
     "protobufjs": "^8.8.1",
+    "saxes": "6.0.0",
     "typescript": "^6",
-    "typescript-eslint": "^8.74.0"
+    "typescript-eslint": "^8.74.0",
+    "ws": "8"
   }
 }

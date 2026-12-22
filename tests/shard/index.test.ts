@@ -17,8 +17,9 @@ import {
 } from '../../src/shard/index.ts'
 import { type LogEntry, MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
+import { TestPorts } from '../fixtures/ports/index.ts'
 
-const port = 24000 + Math.floor(Math.random() * 1000)
+const port = await new TestPorts().take()
 
 let cluster: Cluster | null = null
 
@@ -72,7 +73,7 @@ const askReady = async (
 
 beforeAll(async (): Promise<void> => {
   cluster = new Cluster({
-    script: `${import.meta.dir}/../fixtures/shard/index.ts`,
+    script: `${import.meta.dirname}/../fixtures/shard/index.ts`,
     workers: 3,
     env: { PORT: String(port) },
   }).start()
@@ -101,7 +102,7 @@ describe('ShardMap', (): void => {
 
 describe('ShardLink', (): void => {
   test('talks to peers over TCP', async (): Promise<void> => {
-    const base = 25000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -134,7 +135,7 @@ describe('ShardLink', (): void => {
   })
 
   test('fails waiting requests once a shard goes away', async (): Promise<void> => {
-    const base = 26000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -156,7 +157,7 @@ describe('ShardLink', (): void => {
   })
 
   test('keeps relayed bytes in order with messages and drops sends to a shard that failed a moment ago', async (): Promise<void> => {
-    const base = 27000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -208,7 +209,7 @@ describe('ShardLink', (): void => {
   })
 
   test('sends raw bytes to keyed listeners in order with everything else and says so once the shard is gone', async (): Promise<void> => {
-    const base = 28000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -297,7 +298,7 @@ describe('ShardLink', (): void => {
   }, 15000)
 
   test('lets exactly one of claim and recall win', async (): Promise<void> => {
-    const base = 27000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -334,7 +335,7 @@ describe('ShardLink', (): void => {
   })
 
   test('takes a player back once the shard that took them is replaced', async (): Promise<void> => {
-    const base = 28000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -370,7 +371,7 @@ describe('ShardLink', (): void => {
   })
 
   test('only talks to shards that hold the secret', async (): Promise<void> => {
-    const base = 29000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -408,6 +409,7 @@ describe('ShardLink', (): void => {
 
     const answer = await second.request<number>(0, 'add', 1)
     const forged = await caught(wrong.request<number>(0, 'add', 1))
+    const blank = await caught(ShardLink.open({ secret: '' }))
     const bare = await caught(open.request<number>(0, 'add', 1))
     const token = second.handoff(0, { name: 'ana' })
     await first.claim<object>(token)
@@ -421,9 +423,7 @@ describe('ShardLink', (): void => {
     expect<number>(second.stats.handoffs).toBe(1)
     expect<number>(second.stats.claimed).toBe(1)
     expect<number>(second.stats.departing).toBe(0)
-    expect<() => Promise<ShardLink>>(() =>
-      ShardLink.open({ secret: '' }),
-    ).toThrow('Secret is empty')
+    expect<string>(blank.message).toBe('Secret is empty')
     const remote = [{ hostname: '10.0.0.1', port: base + 4 }]
     const refused = await caught(ShardLink.open({ id: 0, peers: remote }))
     const allowed = await ShardLink.open({
@@ -511,7 +511,7 @@ describe('ShardLink', (): void => {
   })
 
   test('keeps frames whole and in step at every size, sealed or not', async (): Promise<void> => {
-    const base = 31000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const sizes = [1, 1018, 1019, 1020, 4096, 70_000, 600_000, 3]
 
     for (const secret of [undefined, 'hush']) {
@@ -543,7 +543,7 @@ describe('ShardLink', (): void => {
   })
 
   test('logs a throwing listener and still delivers the rest of the batch', async (): Promise<void> => {
-    const base = 32000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -575,7 +575,7 @@ describe('ShardLink', (): void => {
   })
 
   test('sends what was queued before it closes', async (): Promise<void> => {
-    const base = 26000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -606,7 +606,7 @@ describe('ShardLink', (): void => {
   }, 30000)
 
   test('refuses non-loopback bind without a secret', async (): Promise<void> => {
-    const port = 33000 + Math.floor(Math.random() * 1000)
+    const port = await new TestPorts().take()
     const firstError = await ShardLink.open({
       id: 0,
       peers: [{ hostname: '0.0.0.0', port }],
@@ -625,7 +625,7 @@ describe('ShardLink', (): void => {
   })
 
   test('sends a compact error reply for oversized or unserialisable replies', async (): Promise<void> => {
-    const base = 34000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -660,7 +660,7 @@ describe('ShardLink', (): void => {
   })
 
   test('aborts in-flight peer dials on timeout and close', async (): Promise<void> => {
-    const base = 35000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },

@@ -33,6 +33,7 @@ import {
 import { createCertificate } from '../fixtures/certificate/index.ts'
 import { MemoryLogger, type LogEntry } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
+import { refusal } from '../fixtures/upgrade/index.ts'
 
 const servers: WebSocketServer[] = []
 
@@ -425,15 +426,13 @@ describe('WebSocketBootstrap', (): void => {
     const base = `http://127.0.0.1:${String(server.port)}`
 
     const missing = await fetch(`${base}/other`)
-    const refused = await fetch(`${base}/game?id=2`, {
-      headers: { upgrade: 'websocket', connection: 'upgrade' },
-    })
+    const refused = await refusal(`${base}/game?id=2`)
     const { socket } = await connect(server.port)
     await until((): boolean => handler.users.length === 1)
     socket.close()
 
     expect<number>(missing.status).toBe(404)
-    expect<number>(refused.status).toBe(401)
+    expect<number>(refused).toBe(401)
     expect<unknown[]>(handler.users).toEqual([{ user: 'ada' }])
 
     const limited = new RoomHandler()
@@ -457,14 +456,7 @@ describe('WebSocketBootstrap', (): void => {
     const address = `127.0.0.1:${String(slow.port)}/game`
 
     const broken = await fetch(`http://${address}?id=2`)
-    const unusable = await fetch(`http://${address}?id=3`, {
-      headers: {
-        upgrade: 'websocket',
-        connection: 'upgrade',
-        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
-        'sec-websocket-version': '13',
-      },
-    })
+    const unusable = await refusal(`http://${address}?id=3`)
     const outcomes = await Promise.all(
       range(4).map(
         (): Promise<string> =>
@@ -482,7 +474,7 @@ describe('WebSocketBootstrap', (): void => {
     await until((): boolean => limited.protocols.length === 1)
 
     expect<number>(broken.status).toBe(500)
-    expect<number>(unusable.status).toBe(500)
+    expect<number>(unusable).toBe(500)
     expect<string[]>(
       logger.entries.map((entry: LogEntry): string => entry.message),
     ).toEqual(['Upgrade hook failed', 'Upgrade failed'])
@@ -498,9 +490,8 @@ describe('WebSocketBootstrap', (): void => {
       maxConnectionsPerAddress: 1,
     })
     const held = await connect(perAddress.port)
-    const turnedAway = await fetch(
+    const turnedAway = await refusal(
       `http://127.0.0.1:${String(perAddress.port)}/game`,
-      { headers: { upgrade: 'websocket', connection: 'upgrade' } },
     )
     held.socket.close()
     await until((): boolean => perAddress.connections === 0)
@@ -508,7 +499,7 @@ describe('WebSocketBootstrap', (): void => {
     const again = await connect(perAddress.port)
     again.socket.close()
 
-    expect<number>(turnedAway.status).toBe(429)
+    expect<number>(turnedAway).toBe(429)
   })
 
   test('warns that compression is off on Node', async (): Promise<void> => {
@@ -853,17 +844,7 @@ describe('WebSocketBootstrap', (): void => {
       },
     })
 
-    const request = fetch(`http://127.0.0.1:${String(server.port)}/game`, {
-      /**
-       * WebSocket upgrade headers
-       */
-      headers: {
-        Upgrade: 'websocket',
-        Connection: 'Upgrade',
-        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
-        'Sec-WebSocket-Version': '13',
-      },
-    })
+    const request = refusal(`http://127.0.0.1:${String(server.port)}/game`)
     await entered.promise
 
     const draining = server.drain({
@@ -882,7 +863,7 @@ describe('WebSocketBootstrap', (): void => {
     const response = await request
     await draining
 
-    expect<number>(response.status).toBe(503)
+    expect<number>(response).toBe(503)
     expect<number>(server.connections).toBe(0)
   })
 

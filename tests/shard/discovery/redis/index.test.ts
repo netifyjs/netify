@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RedisClient } from 'bun'
 
+import { Runtime } from '../../../../src/runtime/index.ts'
 import { RedisDiscovery, ShardLink } from '../../../../src/shard/index.ts'
 import { MemoryLogger } from '../../../fixtures/logger/index.ts'
 
-const url = Bun.env['REDIS_URL'] ?? ''
+const url = Runtime.isBun ? (Bun.env['REDIS_URL'] ?? '') : ''
 const base = mkdtempSync(join(tmpdir(), 'netify-redis-'))
 const redis = url === '' ? null : new RedisClient(url)
 const cluster = `test-${crypto.randomUUID()}`

@@ -428,18 +428,21 @@ describe('ShardRouter', (): void => {
        */
       count: 2,
     })
+    const candidates = Array.from(
+      { length: 500 },
+      (_: unknown, index: number): string => `room-${String(index)}`,
+    )
     let redirectKey = ''
-    for (let index = 0; index < 500; index++) {
-      const candidate = `room-${String(index)}`
-      if (
-        slots0.owns(candidate) &&
-        slots1.ownerOf(candidate) === 0 &&
-        shards.shardOf(candidate) === 1
-      ) {
-        redirectKey = candidate
-        break
-      }
-    }
+    await waitUntil((): boolean => {
+      redirectKey =
+        candidates.find(
+          (candidate: string): boolean =>
+            slots0.owns(candidate) &&
+            slots1.ownerOf(candidate) === 0 &&
+            shards.shardOf(candidate) === 1,
+        ) ?? ''
+      return redirectKey !== ''
+    })
 
     expect<string>(redirectKey).not.toBe('')
 

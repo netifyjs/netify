@@ -242,6 +242,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    */
   public sendPreframed(framed: Uint8Array, payloadBytes: number): number {
     if (this.state !== 1) return 0
+    if (this.batch.isOpen) this.batch.settle()
     if (!this.checkBackpressure(payloadBytes)) return 0
 
     this.channel.sendShared(framed)
@@ -256,6 +257,18 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   public sendBatch(framed: Uint8Array, payloadBytes: number): void {
     if (this.state !== 1) return
 
+    const limit = this.handler.backpressureLimit
+    if (
+      this.handler.closeOnBackpressureLimit &&
+      limit > 0 &&
+      this.queuedBytes() + framed.byteLength > limit
+    ) {
+      this.closeCode = 1008
+      this.closeReason = ''
+      this.terminate()
+      return
+    }
+
     this.channel.sendShared(framed)
     this.deliveryStatus(payloadBytes)
   }
@@ -266,7 +279,8 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
   public get hasRoom(): boolean {
     if (this.transport.isBackpressured) return false
 
-    const queued = this.channel.pendingBytes + NodeTopicBatch.limit
+    const queued =
+      this.channel.pendingBytes + this.raw.writableLength + NodeTopicBatch.limit
     const limit = this.handler.backpressureLimit
     return (
       queued <= Channel.defaultHighWaterMark && (limit <= 0 || queued <= limit)
@@ -410,11 +424,8 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
     const channelBuffered = this.channel.isReading
       ? 0
       : this.channel.pendingBytes
-    const socketBuffered = this.transport.isBackpressured
-      ? this.raw.writableLength
-      : 0
 
-    return channelBuffered + socketBuffered
+    return channelBuffered + this.raw.writableLength
   }
 
   /**
@@ -537,10 +548,7 @@ export class NodeWebSocketAdapter<T> implements RuntimeWebSocket<T> {
    * Queued outbound bytes including writes queued during an active read
    */
   private queuedBytes(): number {
-    return (
-      this.channel.pendingBytes +
-      (this.transport.isBackpressured ? this.raw.writableLength : 0)
-    )
+    return this.channel.pendingBytes + this.raw.writableLength
   }
 
   /**

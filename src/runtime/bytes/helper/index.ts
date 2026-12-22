@@ -11,6 +11,18 @@ import { XxHash32 } from '../xxhash/index.ts'
  */
 export class RuntimeBytesHelper implements RuntimeBytes {
   /**
+   * Longest array native copy is slow on, or 0
+   */
+  private static readonly slowCopyLength: number =
+    NativeBytes.shared.slowCopyLength
+
+  /**
+   * Native Buffer copy helper, or null
+   */
+  private static readonly bufferCopy: NativeBytes['copy'] =
+    NativeBytes.shared.copy
+
+  /**
    * Shared singleton instance
    */
   public static readonly shared: RuntimeBytesHelper = new RuntimeBytesHelper()
@@ -197,12 +209,20 @@ export class RuntimeBytesHelper implements RuntimeBytes {
         return
       }
 
-      const slow = NativeBytes.shared.slowCopyLength
+      const slow = RuntimeBytesHelper.slowCopyLength
       const isSlow =
         size <= slow && (target.length <= slow || source.length <= slow)
       if (!isSlow) {
         const end = from + size
-        RuntimeBytesHelper.shared.copyRange(source, target, to, from, end)
+        const copy = RuntimeBytesHelper.bufferCopy
+        if (copy !== null) {
+          copy.call(source, target, to, from, end)
+          return
+        }
+
+        const slice = source.subarray(from, end)
+        const count = Math.min(slice.length, Math.max(0, target.length - to))
+        target.set(slice.subarray(0, count), to)
         return
       }
     }

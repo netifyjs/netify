@@ -1,5 +1,6 @@
 import * as net from 'node:net'
 import { afterEach, describe, expect, test } from 'bun:test'
+import { createHmac } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +22,7 @@ import {
   type RuntimeWebSocketServer,
 } from '../../src/runtime/index.ts'
 import { createCertificate } from '../fixtures/certificate/index.ts'
+import { caught } from '../fixtures/rejection/index.ts'
 import { EchoHandler } from '../fixtures/handlers/index.ts'
 
 const listeners: RuntimeListener[] = []
@@ -139,7 +141,7 @@ function openWebSocket(url: string): Promise<{
   })
 }
 
-describe('Runtime registry', (): void => {
+describe.skipIf(!Runtime.isBun)('Runtime registry', (): void => {
   test('auto-detects Bun and supports swapping and resetting adapters', (): void => {
     expect(Runtime.isBun).toBe(true)
     expect(Runtime.current.name).toBe('bun')
@@ -206,29 +208,32 @@ describe('RuntimeBytesHelper', (): void => {
     ).toThrow()
   })
 
-  test('matches Bun.hash.xxHash32 across 100 ASCII and Unicode inputs', (): void => {
-    const bun = Runtime.bun()
-    const node = Runtime.node()
-    const inputs = hashInputs()
-    expect(inputs.length).toBe(100)
+  test.skipIf(!Runtime.isBun)(
+    'matches Bun.hash.xxHash32 across 100 ASCII and Unicode inputs',
+    (): void => {
+      const bun = Runtime.bun()
+      const node = Runtime.node()
+      const inputs = hashInputs()
+      expect(inputs.length).toBe(100)
 
-    for (const input of inputs) {
-      expect(node.xxHash32(input)).toBe(bun.xxHash32(input))
-    }
+      for (const input of inputs) {
+        expect(node.xxHash32(input)).toBe(bun.xxHash32(input))
+      }
 
-    const boundaryInputs = [
-      '0123456789abcdef',
-      '0123456789abcdef\u0080',
-      '0123456789abcdef123\u0080',
-      '0123456789abcdef1234\u0080',
-      '\u00800123456789abcdef',
-      'a'.repeat(32),
-      'a'.repeat(35) + 'é',
-    ]
-    for (const input of boundaryInputs) {
-      expect(node.xxHash32(input)).toBe(bun.xxHash32(input))
-    }
-  })
+      const boundaryInputs = [
+        '0123456789abcdef',
+        '0123456789abcdef\u0080',
+        '0123456789abcdef123\u0080',
+        '0123456789abcdef1234\u0080',
+        '\u00800123456789abcdef',
+        'a'.repeat(32),
+        'a'.repeat(35) + 'é',
+      ]
+      for (const input of boundaryInputs) {
+        expect(node.xxHash32(input)).toBe(bun.xxHash32(input))
+      }
+    },
+  )
 
   test('skips CDATA and comments during Node XML declaration checks', (): void => {
     const node = Runtime.node()
@@ -247,64 +252,83 @@ describe('RuntimeBytesHelper', (): void => {
     }
   })
 
-  test('validates Bun socket buffer descriptors and signed 32-bit sizes', (): void => {
-    expect((): number =>
-      BunSocketBuffers.of(-1).resize('receive', 1024),
-    ).toThrow(RangeError)
-    expect((): number => BunSocketBuffers.of(1).resize('receive', 0)).toThrow(
-      RangeError,
-    )
-    expect((): number =>
-      BunSocketBuffers.of(1).resize('send', 0x80000000),
-    ).toThrow(RangeError)
-  })
+  test.skipIf(!Runtime.isBun)(
+    'sizes Bun socket buffers and checks descriptors and sizes',
+    async (): Promise<void> => {
+      const socket = await Bun.udpSocket({ hostname: '127.0.0.1' })
+      const granted =
+        'fd' in socket && typeof socket.fd === 'number'
+          ? BunSocketBuffers.of(socket.fd).resize('receive', 65_536)
+          : 0
+      socket.close()
 
-  test('BunRuntime parseXml parses XML and NodeRuntime asks for @eksml/xml', (): void => {
-    const bun = Runtime.bun()
-    const node = Runtime.node()
-
-    expect(
-      bun.parseXml('<root a="1"><item>one</item><item>two</item></root>'),
-    ).toEqual({
-      root: {
-        '@a': '1',
-        item: ['one', 'two'],
-      },
-    })
-
-    let parsedOnNode: unknown = null
-    let nodeError: unknown = null
-    try {
-      parsedOnNode = node.parseXml(
-        '<root a="1"><item>one</item><item>two</item></root>',
+      expect(granted).toBe(65_536)
+      expect((): number =>
+        BunSocketBuffers.of(-1).resize('receive', 1024),
+      ).toThrow(RangeError)
+      expect((): number => BunSocketBuffers.of(1).resize('receive', 0)).toThrow(
+        RangeError,
       )
-    } catch (error) {
-      nodeError = error
-    }
-
-    if (nodeError !== null) {
-      expect(nodeError).toBeInstanceOf(Error)
-      expect((nodeError as Error).message).toBe(
-        'Install @eksml/xml for XML on Node',
-      )
-    } else {
-      expect(parsedOnNode).toEqual({
-        root: {
-          '@a': '1',
-          item: ['one', 'two'],
-        },
-      })
-    }
-  })
+      expect((): number =>
+        BunSocketBuffers.of(1).resize('send', 0x80000000),
+      ).toThrow(RangeError)
+    },
+  )
 })
 
-const adapters: readonly RuntimeAdapter[] = [
-  new BunRuntime(),
-  new NodeRuntime(),
-]
+const adapters: readonly RuntimeAdapter[] = Runtime.isBun
+  ? [new BunRuntime(), new NodeRuntime()]
+  : [new NodeRuntime()]
 
 for (const adapter of adapters) {
   describe(`${adapter.name} runtime adapter`, (): void => {
+    test('parses XML and turns away what is not well formed', (): void => {
+      const read = (text: string): string => {
+        try {
+          return JSON.stringify(adapter.parseXml(text))
+        } catch {
+          return 'refused'
+        }
+      }
+
+      expect(
+        [
+          '<?xml version="1.0"?>\n<a b="1"><c>x</c><c>&#121;<![CDATA[<]]></c></a>',
+          '<a> <!-- note --><b/>\r\n</a>',
+          '\ufeff<a><!--->--><?p a>b?>&#128;</a>',
+          '<a b="x\ty&#10;"> </a>',
+        ].map(read),
+      ).toEqual([
+        '{"a":{"@b":"1","c":["x","y<"]}}',
+        '{"a":{"b":""}}',
+        '{"a":"\u0080"}',
+        '{"a":{"@b":"x y\\n","#text":" "}}',
+      ])
+      expect<unknown>(adapter.parseXml('<a>\u00a0<b/> </a>')).toEqual({
+        a: { '#text': '\u00a0', b: '' },
+      })
+      expect(
+        [
+          '',
+          '<a>',
+          '<a/><b/>',
+          '<a b/>',
+          '<a b="1" b="2"/>',
+          '<a>&nbsp;</a>',
+          '<a>\u0001</a>',
+          '<a>&#0;</a>',
+          '<a>]]></a>',
+          '<a></a\ufeff>',
+          '<a/><![CDATA[ ]]>',
+          ' <?xml version="1.0"?><a/>',
+          '<!DOCTYPE a><a/>',
+          '<constructor/>',
+        ]
+          .map(read)
+          .filter((result: string): boolean => result !== 'refused'),
+      ).toEqual([])
+    })
+
     test('compresses with Zstandard and gzip, hashes SHA-1 and HMAC-SHA256', (): void => {
       const sample = new TextEncoder().encode(
         'netify runtime compression test '.repeat(20),
@@ -330,9 +354,7 @@ for (const adapter of adapters) {
       const hmac = adapter.hmacSha256('secret', ['part1:', 'part2'])
       expect(hmac.byteLength).toBe(32)
       expect(Buffer.from(hmac).toString('hex')).toBe(
-        Buffer.from(
-          Runtime.bun().hmacSha256('secret', ['part1:', 'part2']),
-        ).toString('hex'),
+        createHmac('sha256', 'secret').update('part1:part2').digest('hex'),
       )
 
       const target32 = new Uint8Array(32)
@@ -820,6 +842,26 @@ describe('Node runtime edge cases', (): void => {
     }
 
     expect(bindError).toBeInstanceOf(Error)
+  })
+
+  test('drops a connect that is called off', async (): Promise<void> => {
+    const giveUp = new AbortController()
+    const start = performance.now()
+    const connecting = caught(
+      Runtime.node().connect({
+        hostname: '192.0.2.1',
+        port: 65000,
+        socket: {},
+        signal: giveUp.signal,
+      }),
+    )
+    setTimeout((): void => {
+      giveUp.abort()
+    }, 20)
+    const error = await connecting
+
+    expect(error).toBeInstanceOf(Error)
+    expect(performance.now() - start).toBeLessThan(1000)
   })
 
   test('sends default SNI and separates TLS handshake and TCP connect errors', async (): Promise<void> => {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -99,7 +100,7 @@ const list = async (
   path: string,
   members: readonly (readonly [number, string])[],
 ): Promise<void> => {
-  await Bun.write(
+  await writeFile(
     path,
     JSON.stringify(
       members.map(([id, unix]: readonly [number, string]) => ({

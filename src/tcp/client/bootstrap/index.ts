@@ -119,7 +119,7 @@ export class Bootstrap {
     )
 
     try {
-      attempt.follow(this.open(address, dispatcher))
+      attempt.follow(this.open(address, dispatcher, attempt.abandoned))
     } catch (cause) {
       attempt.fail(cause)
     }
@@ -146,10 +146,12 @@ export class Bootstrap {
    * Connects via the active runtime for a TCP or Unix address
    * @param address TCP host and port, or a Unix socket path
    * @param dispatcher turns socket callbacks into channel events
+   * @param signal gives up on the connection
    */
   private open(
     address: ConnectOptions,
     dispatcher: Dispatcher,
+    signal: AbortSignal,
   ): Promise<RuntimeSocket<SocketData>> {
     const tlsSetting = this.settings.tls
     const tls =
@@ -167,6 +169,10 @@ export class Bootstrap {
          * Callbacks for this socket
          */
         socket: dispatcher.handler(),
+        /**
+         * Gives up on the connection
+         */
+        signal,
         ...tls,
       })
     }
@@ -184,6 +190,10 @@ export class Bootstrap {
        * Callbacks for this socket
        */
       socket: dispatcher.handler(),
+      /**
+       * Gives up on the connection
+       */
+      signal,
       ...tls,
     })
   }

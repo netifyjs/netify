@@ -9,7 +9,6 @@ import type {
 import {
   DatagramBootstrap,
   DatagramPacket,
-  SocketBuffers,
   type DatagramChannel,
   type PacketAddress,
 } from '../../src/udp/index.ts'
@@ -444,14 +443,6 @@ describe('DatagramBootstrap', (): void => {
       })
     channels.push(channel)
 
-    const raw = await Bun.udpSocket({ hostname })
-    const granted =
-      'fd' in raw && typeof raw.fd === 'number'
-        ? SocketBuffers.of(raw.fd).resize('receive', 65_536)
-        : 0
-    raw.close()
-
-    expect<number>(granted).toBe(65_536)
     expect<unknown[]>(
       logger.entries.map((entry: LogEntry): unknown => [
         entry.level,

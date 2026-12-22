@@ -16,6 +16,9 @@ import {
   WebSocketFrameDecoder,
   WebSocketFrameEncoder,
 } from '../../src/index.ts'
+import { BunRuntime } from '../../src/runtime/bun/index.ts'
+import { NodeRuntime } from '../../src/runtime/node/index.ts'
+import { Runtime } from '../../src/runtime/index.ts'
 import { KeyExchange } from '../../src/reliable/cipher/index.ts'
 import { ReliableHandler } from '../../src/reliable/handler/index.ts'
 import { DatagramPacket } from '../../src/udp/packet/index.ts'
@@ -377,4 +380,53 @@ describe('Fuzzing', (): void => {
 
     void udpChannel.close()
   })
+  test.skipIf(!Runtime.isBun)(
+    'reads and refuses the same XML on Node as on Bun',
+    (): void => {
+      const random = new Random(0x71c4)
+      const bun = new BunRuntime()
+      const node = new NodeRuntime()
+      const documents = [
+        '<?xml version="1.0"?>\n<a b="1" c=\'x\ty\'><b>x &amp; y</b> <b/></a>',
+        '<a>&#65;<!-- note --><![CDATA[<b>]]>\r\n<b> </b>&#x1F600;</a>',
+        '<a><b><c>1</c><c>2</c></b><?note a>b?></a>\n<!-- end -->',
+      ]
+      const pieces = [
+        ...['<', '>', '&', ';', '/', '"', "'", '=', ' ', '\t', '\r', ']', '-'],
+        ...['<a>', '</a>', '<b/>', '<!--', '-->', '<![CDATA[', ']]>'],
+        ...[
+          '&lt;',
+          '&#10;',
+          '&#128;',
+          '&#0;',
+          '&no;',
+          '\0',
+          '\u00a0',
+          'é',
+          ' b="2"',
+        ],
+      ]
+      const read = (
+        runtime: BunRuntime | NodeRuntime,
+        text: string,
+      ): unknown => {
+        try {
+          return runtime.parseXml(text)
+        } catch {
+          return 'refused'
+        }
+      }
+
+      for (let run = 0; run < iterations; run++) {
+        let text = documents[random.int(documents.length)] ?? ''
+        for (let edits = random.int(4); edits > 0; edits--) {
+          const at = random.int(text.length + 1)
+          const piece = pieces[random.int(pieces.length)] ?? ''
+          text = `${text.slice(0, at)}${piece}${text.slice(at + random.int(3))}`
+        }
+
+        expect<unknown>(read(node, text), text).toEqual(read(bun, text))
+      }
+    },
+  )
 })

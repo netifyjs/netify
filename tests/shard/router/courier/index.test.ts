@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
-import { ShardRouter, ShardSlots } from '../../../../src/index.ts'
+import {
+  ShardRouter,
+  ShardSlots,
+  type ShardLink,
+} from '../../../../src/index.ts'
+import { RouteCourier } from '../../../../src/shard/router/courier/index.ts'
+import type { RouteOwners } from '../../../../src/shard/router/owners/index.ts'
+import { RouteWire } from '../../../../src/shard/router/wire/index.ts'
+import { MemoryLogger } from '../../../fixtures/logger/index.ts'
 import { LocalShards } from '../../../fixtures/shards/index.ts'
 import { SlowTaker } from '../../../fixtures/taker/index.ts'
 import { Zones } from '../../../fixtures/zones/index.ts'
@@ -61,5 +69,120 @@ describe('RouteCourier', (): void => {
       [key, 'moving', 1],
       [key, 'late', 1],
     ])
+  })
+
+  test('logs dropped inbound messages past the hold cap and redirect errors', async (): Promise<void> => {
+    const logger = new MemoryLogger()
+    let onMessage: ((payload: unknown, from: number) => void) | null = null
+    let gate = Promise.withResolvers<undefined>()
+    let shouldFail = false
+
+    const fakeLink = {
+      /**
+       * Local shard id
+       */
+      id: 0,
+      /**
+       * Link stays open during the test
+       */
+      isOpen: true,
+      /**
+       * Captures the registered route listener
+       */
+      on: (
+        _topic: string,
+        handler: (payload: unknown, from: number) => void,
+      ): void => {
+        onMessage = handler
+      },
+      /**
+       * Ignores listener cleanup
+       */
+      off: (): void => undefined,
+      /**
+       * Claims peer 1 is connected
+       */
+      has: (): boolean => true,
+      /**
+       * Succeeds on normal forward
+       */
+      send: (): boolean => true,
+      /**
+       * Succeeds on local redelivery
+       */
+      deliver: (): void => undefined,
+    } as unknown as ShardLink
+
+    const fakeOwners = {
+      /**
+       * Treats every key as moving
+       */
+      isAway: (): boolean => true,
+      /**
+       * Routes back to shard 1 once settled
+       */
+      ownerOf: (): number => 1,
+      /**
+       * Waits on the gate or throws on failure
+       */
+      settled: async (): Promise<void> => {
+        if (shouldFail) throw new Error('Slot move broke')
+
+        await gate.promise
+      },
+    } as unknown as RouteOwners
+
+    const courier = new RouteCourier(
+      fakeLink,
+      new RouteWire('netify:route:'),
+      fakeOwners,
+      logger,
+    )
+    courier.register('note', (): void => undefined)
+    const deliver = onMessage as
+      ((payload: unknown, from: number) => void) | null
+    if (deliver === null) throw new Error('Listener was not registered')
+
+    for (let index = 0; index < 4100; index++) {
+      deliver(['key', index], 2)
+    }
+
+    expect<number>(logger.entries.length).toBe(1)
+    expect<string | undefined>(logger.entries[0]?.message).toBe(
+      'Routed hold queue is full',
+    )
+    expect<unknown>(logger.entries[0]?.fields['topic']).toBe('note')
+    expect<unknown>(logger.entries[0]?.fields['from']).toBe(2)
+
+    gate.resolve(undefined)
+    await Bun.sleep(10)
+
+    gate = Promise.withResolvers<undefined>()
+    for (let index = 0; index < 4100; index++) {
+      deliver(['key', index], 2)
+    }
+
+    expect<number>(logger.entries.length).toBe(2)
+    expect<string | undefined>(logger.entries[1]?.message).toBe(
+      'Routed hold queue is full',
+    )
+
+    gate.resolve(undefined)
+    await Bun.sleep(10)
+
+    shouldFail = true
+    deliver(['key', 'fail'], 3)
+    await Bun.sleep(10)
+
+    expect<number>(logger.entries.length).toBe(3)
+    expect<string | undefined>(logger.entries[2]?.message).toBe(
+      'Routed redirect failed',
+    )
+    expect<unknown>(logger.entries[2]?.fields['topic']).toBe('note')
+    expect<unknown>(logger.entries[2]?.fields['from']).toBe(3)
+    expect<boolean>(logger.entries[2]?.fields['err'] instanceof Error).toBe(
+      true,
+    )
+    courier.close()
   })
 })

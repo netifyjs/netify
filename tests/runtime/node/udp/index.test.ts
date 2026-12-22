@@ -42,8 +42,10 @@ describe('NodeUdpSocketAdapter', (): void => {
     const channel = await bind()
     const handed: unknown[] = []
     spyOn(Socket.prototype, 'send').mockImplementation(
-      (payload: unknown): void => {
+      (payload: unknown, ...rest: unknown[]): void => {
         handed.push(payload)
+        const sent = rest.at(-1)
+        if (typeof sent === 'function') Reflect.apply(sent, undefined, [null])
       },
     )
     const bytes = new Uint8Array(1)

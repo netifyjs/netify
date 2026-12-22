@@ -220,4 +220,43 @@ describe('Lane', (): void => {
       accounting.receive(10, 0, 2, new Uint8Array(1300).fill(3), deliver),
     ).toBe(false)
   })
+
+  test('gives each reassembled lane message its own backing buffer and copying slice', (): void => {
+    const check = (
+      delivery: 'reliable-ordered' | 'reliable-unordered',
+    ): void => {
+      const delivered: Uint8Array[] = []
+      const lane = new Lane(
+        { delivery },
+        { window: 8, maxMessageSize: 512, maxHeldBytes: 4096 },
+      )
+      const deliver = (bytes: Uint8Array): void => {
+        delivered.push(bytes)
+      }
+
+      lane.receive(0, 0, 2, new Uint8Array([1, 2]), deliver)
+      lane.receive(1, 1, 2, new Uint8Array([3, 4]), deliver)
+      lane.receive(2, 0, 2, new Uint8Array([5, 6]), deliver)
+      lane.receive(3, 1, 2, new Uint8Array([7, 8]), deliver)
+
+      const first = delivered[0]
+      const second = delivered[1]
+      if (first === undefined || second === undefined) {
+        throw new Error('Missing reassembled messages')
+      }
+
+      expect<boolean>(first.buffer === second.buffer).toBe(false)
+      expect<number>(first.byteOffset).toBe(0)
+      expect<number>(first.buffer.byteLength).toBe(first.byteLength)
+      expect<number>(second.byteOffset).toBe(0)
+      expect<number>(second.buffer.byteLength).toBe(second.byteLength)
+
+      const copy = first.slice()
+      copy[0] = 99
+      expect<number | undefined>(first[0]).toBe(1)
+    }
+
+    check('reliable-ordered')
+    check('reliable-unordered')
+  })
 })

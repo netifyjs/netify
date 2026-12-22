@@ -1,4 +1,4 @@
-import { OutboundQueue } from '../queue/index.ts'
+import { BumpSlab } from '../bump/index.ts'
 
 /**
  * Remembers the last pieces joined, for channels that hold the same ones
@@ -84,7 +84,7 @@ export class JoinedRun {
 
     for (let index = 0; index < count; index++) {
       const piece = ring[(head + index) & mask]
-      if (piece === undefined || piece.length > OutboundQueue.stagingLimit) {
+      if (piece === undefined || piece.length > BumpSlab.size) {
         return
       }
 

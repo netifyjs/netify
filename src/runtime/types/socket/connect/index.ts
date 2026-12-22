@@ -25,6 +25,11 @@ export type RuntimeConnectOptions<T = unknown> =
        * Callbacks for the connected socket
        */
       readonly socket: RuntimeSocketHandler<T>
+
+      /**
+       * Gives up on the connection
+       */
+      readonly signal?: AbortSignal
     }
   | {
       /**
@@ -41,4 +46,9 @@ export type RuntimeConnectOptions<T = unknown> =
        * Callbacks for the connected socket
        */
       readonly socket: RuntimeSocketHandler<T>
+
+      /**
+       * Gives up on the connection
+       */
+      readonly signal?: AbortSignal
     }

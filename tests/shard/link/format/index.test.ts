@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
+import { Runtime } from '../../../../src/runtime/index.ts'
 import { type LogEntry, MemoryLogger } from '../../../fixtures/logger/index.ts'
 import { LegacyShard } from '../../../fixtures/legacy/index.ts'
 import { caught } from '../../../fixtures/rejection/index.ts'
@@ -30,8 +31,9 @@ describe('LinkFormat', (): void => {
     const first = await caught(link.request<null>(1, 'any', null))
     await Bun.sleep(60)
     const second = await caught(link.request<null>(1, 'any', null))
-    const node = await LegacyShard.dial(here.unix, 0x26)
-    const bun = await LegacyShard.dial(here.unix, 0x16)
+    const [bun, node] = [0x16, 0x26]
+    const other = await LegacyShard.dial(here.unix, Runtime.isBun ? node : bun)
+    const same = await LegacyShard.dial(here.unix, Runtime.isBun ? bun : node)
 
     expect<string[]>([first.message, second.message]).toEqual([
       'Link format does not match',
@@ -40,7 +42,7 @@ describe('LinkFormat', (): void => {
     expect<string[]>(
       logger.entries.map((entry: LogEntry): string => entry.message),
     ).toEqual(['Shard runs on another runtime'])
-    expect<number[]>([...node]).toEqual([...refusal])
-    expect<number[]>([...bun]).toEqual([5, 6])
+    expect<number[]>([...other]).toEqual([...refusal])
+    expect<number[]>([...same]).toEqual([5, 6])
   })
 })

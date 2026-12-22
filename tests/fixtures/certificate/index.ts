@@ -1,6 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 
 /**
  * Throwaway key and cert for TLS tests
@@ -26,10 +28,27 @@ export const createCertificate = async (): Promise<Certificate> => {
   const certPath = join(directory, 'cert.pem')
 
   try {
-    await Bun.$`openssl req -x509 -newkey rsa:2048 -nodes -keyout ${keyPath} -out ${certPath} -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1`.quiet()
+    await promisify(execFile)('openssl', [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-subj',
+      '/CN=localhost',
+      '-addext',
+      'subjectAltName=DNS:localhost,IP:127.0.0.1',
+    ])
+
     return {
-      key: await Bun.file(keyPath).text(),
-      cert: await Bun.file(certPath).text(),
+      key: await readFile(keyPath, 'utf8'),
+      cert: await readFile(certPath, 'utf8'),
     }
   } finally {
     await rm(directory, { recursive: true, force: true })

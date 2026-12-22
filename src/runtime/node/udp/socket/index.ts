@@ -2,6 +2,7 @@ import * as dgram from 'node:dgram'
 import { Buffer } from 'node:buffer'
 import { isIP } from 'node:net'
 
+import { RuntimeBytesHelper } from '../../../bytes/helper/index.ts'
 import type {
   RuntimeUdpBufferKind,
   RuntimeUdpBufferResize,
@@ -83,6 +84,11 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   private isClosed: boolean
 
   /**
+   * Whether the underlying dgram socket has been closed
+   */
+  private rawClosed: boolean
+
+  /**
    * Whether a send was refused and the queue hasn't emptied since
    */
   private stuck: boolean
@@ -120,17 +126,22 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     this.onError = onError
     this.onDrain = onDrain
     this.isClosed = false
+    this.rawClosed = false
     this.stuck = false
     this.handed = 0
     this.unsettled = 0
     this.onSendResult = (error: Error | null): void => {
       this.unsettled -= 1
+      if (this.unsettled === 0) this.handed = 0
       if (this.isClosed) {
-        if (this.unsettled === 0) this.raw.close()
+        if (this.unsettled === 0 && !this.rawClosed) {
+          this.rawClosed = true
+          this.raw.close()
+        }
+
         return
       }
 
-      this.handed = 0
       if (error !== null) this.sendFailed(error)
       if (this.stuck) this.recover()
     }
@@ -321,7 +332,10 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   public send(bytes: Uint8Array, port?: number, hostname?: string): boolean {
     if (!this.hasRoom()) return false
 
-    return this.sendOwned(Buffer.from(bytes), port, hostname)
+    const length = bytes.byteLength
+    const copy = Buffer.allocUnsafe(length)
+    RuntimeBytesHelper.copyBytes(bytes, 0, copy, 0, length)
+    return this.dispatchOwned(copy, port, hostname)
   }
 
   /**
@@ -337,12 +351,23 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   ): boolean {
     if (!this.hasRoom()) return false
 
-    const payload = Buffer.isBuffer(bytes)
-      ? bytes
-      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    return this.dispatchOwned(bytes, port, hostname)
+  }
+
+  /**
+   * Hands an already checked owned datagram to dgram
+   * @param bytes immutable datagram payload
+   * @param port recipient port for unconnected sockets
+   * @param hostname recipient host for unconnected sockets
+   */
+  private dispatchOwned(
+    bytes: Uint8Array,
+    port?: number,
+    hostname?: string,
+  ): boolean {
     if (this.connected !== null) {
-      this.raw.send(payload, this.onSendResult)
-      this.note(payload.length)
+      this.raw.send(bytes, this.onSendResult)
+      this.note(bytes.byteLength)
       return true
     }
 
@@ -350,8 +375,8 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
       throw new Error('Recipient is missing')
     }
 
-    this.raw.send(payload, port, hostname, this.onSendResult)
-    this.note(payload.length)
+    this.raw.send(bytes, port, hostname, this.onSendResult)
+    this.note(bytes.byteLength)
     return true
   }
 
@@ -390,7 +415,10 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
 
       if (payload !== original) {
         original = payload
-        copy = Buffer.from(payload)
+        const length = payload.byteLength
+        const cloned = Buffer.allocUnsafe(length)
+        RuntimeBytesHelper.copyBytes(payload, 0, cloned, 0, length)
+        copy = cloned
       }
 
       if (!this.sendOwned(copy, port, hostname)) break
@@ -408,7 +436,10 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     if (this.isClosed) return
 
     this.isClosed = true
-    if (this.unsettled === 0) this.raw.close()
+    if (this.unsettled === 0 && !this.rawClosed) {
+      this.rawClosed = true
+      this.raw.close()
+    }
   }
 
   /**
@@ -478,6 +509,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
    */
   private markClosed(): void {
     this.isClosed = true
+    this.rawClosed = true
   }
 
   /**
@@ -494,6 +526,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
    */
   private hasRoom(): boolean {
     if (this.isClosed || this.stuck) return false
+    if (this.unsettled === 0) return true
 
     const queued = this.raw.getSendQueueSize() + this.handed
     if (queued <= NodeUdpSocketAdapter.queueLimit) return true

@@ -23,7 +23,7 @@ export class PacketWire {
   /**
    * Size of each shared bump slab for unencrypted outgoing packets
    */
-  private static readonly slabSize: number = 8192
+  private static readonly slabSize: number = 32 * 1024
 
   /**
    * Largest unencrypted packet taken from the shared bump slab
@@ -33,7 +33,7 @@ export class PacketWire {
   /**
    * Current shared bump slab for unencrypted outgoing packets
    */
-  private static slab: Uint8Array = new Uint8Array(PacketWire.slabSize)
+  private static slab: Uint8Array = PacketWire.allocate(PacketWire.slabSize)
 
   /**
    * Next free byte offset in the current bump slab
@@ -502,13 +502,13 @@ export class PacketWire {
    */
   private static copyPacket(source: Uint8Array, length: number): Uint8Array {
     if (length > PacketWire.slabLimit) {
-      const packet = Buffer.allocUnsafe(length)
+      const packet = PacketWire.allocate(length)
       ByteBuf.copyBytes(source, 0, packet, 0, length)
       return packet
     }
 
     if (PacketWire.slabOffset + length > PacketWire.slabSize) {
-      PacketWire.slab = Buffer.allocUnsafe(PacketWire.slabSize)
+      PacketWire.slab = PacketWire.allocate(PacketWire.slabSize)
       PacketWire.slabOffset = 0
     }
 
@@ -517,5 +517,14 @@ export class PacketWire {
     const packet = PacketWire.slab.subarray(start, start + length)
     ByteBuf.copyBytes(source, 0, packet, 0, length)
     return packet
+  }
+
+  /**
+   * Allocates an uninitialised byte array with Uint8Array slice semantics
+   * @param size bytes to allocate
+   */
+  private static allocate(size: number): Uint8Array {
+    const raw = Buffer.allocUnsafe(size)
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
   }
 }

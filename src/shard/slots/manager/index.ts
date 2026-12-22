@@ -392,6 +392,7 @@ export class ShardSlots {
    */
   private static refusal(options: ShardSlotsOptions): string | null {
     if (!options.link.isOpen) return 'Link is closed'
+    if (options.link.isFenced) return 'Link is fenced'
     if (options.name === '') return 'Name is empty'
 
     const concurrency = options.concurrency ?? 4

@@ -49,7 +49,7 @@ describe('ServerChannel.shutdownGracefully', (): void => {
   test('waits for channels to leave, then closes the rest', async (): Promise<void> => {
     const child = Bun.spawn([
       process.execPath,
-      join(import.meta.dir, '../../fixtures/graceful/index.ts'),
+      join(import.meta.dirname, '../../fixtures/graceful/index.ts'),
     ])
     const polite = await new ServerBootstrap()
       .childHandler((channel: Channel): void => {

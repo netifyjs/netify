@@ -33,6 +33,11 @@ export class SharedRingBuffer {
   public static readonly maxCapacity: number = RingLayout.maxCapacity
 
   /**
+   * Largest contiguous frame copied straight into a fresh array
+   */
+  private static readonly directCopyLimit = 192
+
+  /**
    * Backing shared memory passed across threads
    */
   public readonly buffer: SharedArrayBuffer
@@ -239,6 +244,13 @@ export class SharedRingBuffer {
     const length = this.frameLength
     const start = (this.localReadPos + 4) & this.mask
     if (start + length <= this.capacity) {
+      if (length <= SharedRingBuffer.directCopyLimit) {
+        const frame = new Uint8Array(length)
+        if (length > 0) ByteBuf.copyBytes(this.data, start, frame, 0, length)
+        this.consume(length)
+        return frame
+      }
+
       const frame = this.data.slice(start, start + length)
       this.consume(length)
       return frame

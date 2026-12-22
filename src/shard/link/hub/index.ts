@@ -5,6 +5,7 @@ import { LinkCipher } from '../../cipher/index.ts'
 import type { ShardMessage } from '../../envelope/index.ts'
 import { LinkHandshake } from '../../handshake/index.ts'
 import type { Discovery, ShardPeer } from '../../member/index.ts'
+import { LinkBatch } from '../batch/index.ts'
 import type { ShardBytesListener } from '../bytes/index.ts'
 import { LinkDiscovery } from '../cluster/index.ts'
 import type { ShardFence } from '../fence/index.ts'
@@ -860,8 +861,24 @@ export class ShardLink {
       return
     }
 
-    const isFlat = kind === LinkFramer.flatKind
-    const messages = this.rpc.batchOf(body, isFlat)
+    if (kind === LinkFramer.flatKind) {
+      const flat = this.rpc.flatOf(body)
+      if (flat === null) return
+
+      if (flat.length > LinkBatch.lead) {
+        this.transport.clearRetry(flat[0] as number)
+      }
+
+      this.rpc.deliverFlat(flat)
+      return
+    }
+
+    if (kind !== LinkFramer.messageKind) {
+      this.context.logger.warn({ kind }, 'Shard frame kind is unknown')
+      return
+    }
+
+    const messages = this.rpc.batchOf(body, false)
     if (messages === null) return
 
     const from = messages[0]?.from

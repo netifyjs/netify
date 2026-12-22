@@ -378,6 +378,9 @@ describe('ChannelPool', (): void => {
 
     const first = await pool.acquire()
     const waiterForUnhealthy = pool.acquire()
+    while (server.connections < 1) await Bun.sleep(1)
+
+    const original = server.channels[0]
     healthy = false
     pool.release(first)
     healthy = true
@@ -387,7 +390,9 @@ describe('ChannelPool', (): void => {
     expect<number>(pool.stats.destroyed).toBe(1)
 
     pool.release(replacement)
-    while (server.connections < 1) await Bun.sleep(1)
+    while (server.connections !== 1 || server.channels[0] === original) {
+      await Bun.sleep(1)
+    }
 
     const serverChild = server.channels[0]
     if (serverChild === undefined) throw new Error('Expected accepted child')

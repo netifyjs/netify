@@ -251,6 +251,7 @@ export class RelayWire {
       if (spare !== null) {
         peer.spareRelayed = null
         if (
+          Runtime.current.name === 'bun' &&
           peer.channel !== null &&
           peer.channel.pendingBytes === 0 &&
           spare.capacity >= size + 3

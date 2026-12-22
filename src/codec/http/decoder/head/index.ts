@@ -141,6 +141,39 @@ export class HttpHeadBytes {
     while (cursor < limit) {
       const absStart = base + cursor
       const first = bytes[absStart] ?? 0
+      if (
+        first === 0x0d &&
+        cursor + 1 < limit &&
+        bytes[absStart + 1] === 0x0a &&
+        headerSize <= maxHeaders
+      ) {
+        headerSize += 2
+        input.readerIndex = cursor + 2
+        if (
+          lengths === null &&
+          codings === null &&
+          message instanceof HttpRequest &&
+          !hasUpgrade
+        ) {
+          HttpFraming.shared.validateHost(message, hosts, hostValue)
+          out.push(message)
+          out.push(LastHttpContent.emptyLast)
+          return 3
+        }
+
+        this.parsedMessage = message
+        block.load(
+          headers,
+          headerSize,
+          headerCount,
+          lengths,
+          codings,
+          hosts,
+          hostValue,
+        )
+        return 1
+      }
+
       if (first === 0x20 || first === 0x09) {
         if (strict) throw new DecoderError('Header is invalid')
         return -1

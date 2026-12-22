@@ -115,15 +115,25 @@ export class NodeWebSocketTopics<T> {
       typeof message === 'string'
         ? Buffer.byteLength(message, 'utf8')
         : message.byteLength
-    const framed = NodeWebSocketWire.shared.encode(message, payloadBytes)
 
+    const wire = NodeWebSocketWire.shared
+    const frameSize = wire.frameSize(payloadBytes)
     const batch = this.batch
-    const batched = batch.add(list, excluded, framed, payloadBytes)
-    if (batched >= 0) return batched * payloadBytes
+    const offset = batch.reserve(list, excluded, frameSize, payloadBytes)
+    if (offset >= 0) {
+      if (typeof message === 'string') {
+        wire.writeTextInto(batch.slab, offset, message, payloadBytes)
+      } else {
+        wire.writeBinaryInto(batch.slab, offset, message)
+      }
+
+      return batch.reached * payloadBytes
+    }
 
     batch.settle()
     batch.book()
 
+    const framed = wire.encode(message, payloadBytes)
     let reached = 0
     let backpressured = false
     let roomy = true

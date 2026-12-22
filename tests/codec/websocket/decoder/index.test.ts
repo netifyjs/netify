@@ -320,4 +320,30 @@ describe('WebSocketFrameDecoder', (): void => {
     expect<string[]>(unlimited.errors()).toEqual([])
     expect<number>(unlimited.recorder.messages.length).toBe(5)
   })
+
+  test('gives each unmasked frame its own backing buffer and copying slice', async (): Promise<void> => {
+    const harness = serverHarness(1024, false)
+    await harness.feed(masked(0x82, [1, 2, 3, 4]), masked(0x82, [5, 6, 7, 8]))
+
+    const first = harness.recorder.messages[0]
+    const second = harness.recorder.messages[1]
+    if (
+      !(first instanceof WebSocketFrame) ||
+      !(second instanceof WebSocketFrame)
+    ) {
+      throw new Error('Missing decoded frames')
+    }
+
+    const firstBytes = first.content.array
+    const secondBytes = second.content.array
+    expect<boolean>(firstBytes.buffer === secondBytes.buffer).toBe(false)
+    expect<number>(firstBytes.byteOffset).toBe(0)
+    expect<number>(firstBytes.buffer.byteLength).toBe(firstBytes.byteLength)
+    expect<number>(secondBytes.byteOffset).toBe(0)
+    expect<number>(secondBytes.buffer.byteLength).toBe(secondBytes.byteLength)
+
+    const copy = firstBytes.slice()
+    copy[0] = 99
+    expect<number | undefined>(firstBytes[0]).toBe(1)
+  })
 })

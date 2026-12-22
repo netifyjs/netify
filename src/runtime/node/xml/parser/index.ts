@@ -1,201 +1,145 @@
 import { createRequire } from 'node:module'
 
-import type {
-  RuntimeXmlDocument,
-  RuntimeXmlValue,
-} from '../../../types/index.ts'
+import type { RuntimeXmlDocument } from '../../../types/index.ts'
 import { XmlSafety } from '../../../xml/index.ts'
-import type { EksmlNode } from '../node/index.ts'
+import { XmlTree } from '../tree/index.ts'
 
 /**
- * Shape of the @eksml/xml parser module
+ * The parts of a saxes parser Netify uses
  */
-export type EksmlParserModule = {
+type SaxesParser = {
   /**
-   * Parses XML into a tree of element and text nodes
+   * Listens for parts of a document
    */
-  readonly parse: (
-    text: string,
-    options?: Readonly<Record<string, unknown>>,
-  ) => readonly (EksmlNode | string)[]
+  readonly on: {
+    (event: 'error', listener: (error: Error) => void): void
+    (event: 'text' | 'cdata', listener: (text: string) => void): void
+    (event: 'closetag', listener: () => void): void
+    (
+      event: 'opentag',
+      listener: (tag: {
+        readonly name: string
+        readonly attributes: Readonly<Record<string, string>>
+      }) => void,
+    ): void
+  }
+
+  /**
+   * Feeds it text
+   */
+  readonly write: (text: string) => void
+
+  /**
+   * Ends the document
+   */
+  readonly close: () => void
 }
 
 /**
- * Mutable element counter for one XML parse pass
+ * How saxes should read a document
  */
-export type XmlParseState = {
+type SaxesOptions = {
   /**
-   * Converted element nodes so far
+   * Whether it tracks lines and columns
    */
-  nodes: number
+  readonly position: boolean
+
+  /**
+   * Version it goes by
+   */
+  readonly defaultXMLVersion: '1.0'
+
+  /**
+   * Whether that version always wins
+   */
+  readonly forceXMLVersion: true
 }
 
 /**
- * Parses XML documents on Node with @eksml/xml
+ * Shape of the saxes module
+ */
+type SaxesModule = {
+  /**
+   * Makes a parser
+   */
+  readonly SaxesParser: new (options: SaxesOptions) => SaxesParser
+}
+
+/**
+ * Parses XML on Node with saxes
  * @class
  */
 export class NodeXmlParser {
   /**
-   * Lazily loaded @eksml/xml parse function, or null
+   * The saxes module, or null
    */
-  private xmlParse: EksmlParserModule['parse'] | null
+  private module: SaxesModule | null
 
   /**
-   * Sets up a Node XML parser
+   * Leaves saxes for the first document
    */
   public constructor() {
-    this.xmlParse = null
+    this.module = null
   }
 
   /**
-   * Parses XML with @eksml/xml
+   * Parses one document
    * @param text raw XML string
    */
   public parse(text: string): RuntimeXmlDocument {
     XmlSafety.shared.scan(text)
+    if (!text.isWellFormed()) throw new Error('Invalid XML')
 
-    const parse = this.loadParser()
-    let nodes: readonly (EksmlNode | string)[]
-    try {
-      nodes = parse(text, {
-        /**
-         * Require well-formed XML
-         */
-        strict: true,
-        /**
-         * Decode standard XML entities
-         */
-        entities: true,
-      })
-    } catch (cause) {
+    const { SaxesParser: Parser } = this.load()
+    const parser = new Parser({
+      /**
+       * Not worth the time
+       */
+      position: false,
+      /**
+       * Same rules as Bun
+       */
+      defaultXMLVersion: '1.0',
+      /**
+       * Whatever the document says
+       */
+      forceXMLVersion: true,
+    })
+
+    const tree = new XmlTree()
+    parser.on('error', (cause: Error): void => {
       throw new Error('Invalid XML', { cause })
-    }
+    })
+    parser.on('opentag', (tag): void => {
+      tree.enter(tag.name, tag.attributes)
+    })
+    parser.on('text', (part: string): void => {
+      tree.write(part)
+    })
+    parser.on('cdata', (part: string): void => {
+      tree.write(part)
+    })
+    parser.on('closetag', (): void => {
+      tree.leave()
+    })
 
-    const state: XmlParseState = { nodes: 0 }
-    const document: Record<string, RuntimeXmlValue> = Object.create(
-      null,
-    ) as Record<string, RuntimeXmlValue>
-    for (const node of nodes) {
-      if (typeof node === 'string') {
-        if (node.trim().length > 0) throw new Error('XML text outside root')
-        continue
-      }
-
-      NodeXmlParser.appendNode(document, node, 1, state)
-    }
-
-    return document
+    parser.write(text)
+    parser.close()
+    return tree.document
   }
 
   /**
-   * Loads and caches @eksml/xml on first use
+   * Loads saxes once
    */
-  private loadParser(): EksmlParserModule['parse'] {
-    if (this.xmlParse !== null) return this.xmlParse
+  private load(): SaxesModule {
+    if (this.module !== null) return this.module
 
-    const requireFromModule = createRequire(import.meta.url)
-    let loaded: EksmlParserModule
     try {
-      loaded = requireFromModule('@eksml/xml/parser') as EksmlParserModule
-    } catch {
-      try {
-        loaded = requireFromModule('@eksml/xml') as EksmlParserModule
-      } catch (cause) {
-        throw new Error('Install @eksml/xml for XML on Node', { cause })
-      }
+      this.module = createRequire(import.meta.url)('saxes') as SaxesModule
+    } catch (cause) {
+      throw new Error('Install saxes for XML on Node', { cause })
     }
 
-    if (typeof loaded.parse !== 'function') {
-      throw new Error('Install @eksml/xml for XML on Node')
-    }
-
-    this.xmlParse = loaded.parse
-    return this.xmlParse
-  }
-
-  /**
-   * Converts an @eksml/xml element into the plain object format
-   * @param node element node to convert
-   * @param depth current nesting level
-   * @param state node count tracker
-   */
-  private static convertNode(
-    node: EksmlNode,
-    depth: number,
-    state: XmlParseState,
-  ): RuntimeXmlValue {
-    if (depth > XmlSafety.maxDepth) throw new Error('XML is too deep')
-
-    const element: Record<string, RuntimeXmlValue> = Object.create(
-      null,
-    ) as Record<string, RuntimeXmlValue>
-    let hasAttributes = false
-    if (node.attributes !== null) {
-      for (const [key, value] of Object.entries(node.attributes)) {
-        if (XmlSafety.shared.isForbiddenKey(key)) {
-          throw new Error('XML attribute is not allowed')
-        }
-
-        element[`@${key}`] = value
-        hasAttributes = true
-      }
-    }
-
-    let hasChildren = false
-    let text = ''
-    for (const child of node.children) {
-      if (typeof child === 'string') {
-        text += child
-        continue
-      }
-
-      hasChildren = true
-      NodeXmlParser.appendNode(element, child, depth + 1, state)
-    }
-
-    if (!hasAttributes && !hasChildren) return text
-    if (text.length > 0 && (!hasChildren || text.trim().length > 0)) {
-      element['#text'] = text
-    }
-
-    return element
-  }
-
-  /**
-   * Adds one child element onto a parent object
-   * @param parent target object
-   * @param node child element
-   * @param depth current nesting level
-   * @param state node count tracker
-   */
-  private static appendNode(
-    parent: Record<string, RuntimeXmlValue>,
-    node: EksmlNode,
-    depth: number,
-    state: XmlParseState,
-  ): void {
-    state.nodes += 1
-    if (state.nodes > XmlSafety.maxNodes) {
-      throw new Error('XML has too many nodes')
-    }
-
-    const tag = node.tagName
-    if (XmlSafety.shared.isForbiddenKey(tag)) {
-      throw new Error('XML tag is not allowed')
-    }
-
-    const value = NodeXmlParser.convertNode(node, depth, state)
-    const existing = parent[tag]
-    if (existing === undefined) {
-      parent[tag] = value
-      return
-    }
-
-    if (Array.isArray(existing)) {
-      existing.push(value)
-      return
-    }
-
-    parent[tag] = [existing, value]
+    return this.module
   }
 }

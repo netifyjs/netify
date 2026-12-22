@@ -275,7 +275,7 @@ export class NodeRuntime implements RuntimeAdapter {
   }
 
   /**
-   * Parses XML with @eksml/xml
+   * Parses XML with saxes
    * @param text raw XML string
    */
   public parseXml(text: string): RuntimeXmlDocument {

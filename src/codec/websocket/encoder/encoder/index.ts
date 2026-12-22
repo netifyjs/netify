@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer'
+
 import { ByteBuf } from '../../../../buffer/index.ts'
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { MessageToByteEncoder } from '../../../encoder/index.ts'
@@ -249,7 +251,7 @@ export class WebSocketFrameEncoder extends MessageToByteEncoder<WebSocketFrame> 
 
     const plain = WebSocketFrameHeader.shared.size(length)
     const header = plain + (this.maskPayload ? 4 : 0)
-    const bytes = new Uint8Array(header + length)
+    const bytes = Buffer.allocUnsafe(header + length)
 
     WebSocketFrameHeader.shared.write(
       bytes,

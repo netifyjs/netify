@@ -387,7 +387,8 @@ export abstract class HttpObjectDecoder extends ByteToMessageDecoder<HttpObject>
           this.state === 'chunkSize' ||
           this.state === 'chunkData' ||
           this.state === 'chunkEnd' ||
-          this.state === 'trailers')
+          this.state === 'trailers' ||
+          this.state === 'untilClose')
       ) {
         this.deadline?.startBody(context)
       }

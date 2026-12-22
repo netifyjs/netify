@@ -39,12 +39,12 @@ describe('PacketCipher', (): void => {
     const overflow = fresh.slice()
     overflow[13] = 0x20
     expect<Uint8Array | null>(receiver.open(overflow)).toBeNull()
-    expect<number>(receiver.replays).toBe(replaysBefore + 1)
+    expect<number>(receiver.replays).toBe(replaysBefore)
 
     const highOverflow = fresh.slice()
     highOverflow[16] = 1
     expect<Uint8Array | null>(receiver.open(highOverflow)).toBeNull()
-    expect<number>(receiver.replays).toBe(replaysBefore + 2)
+    expect<number>(receiver.replays).toBe(replaysBefore)
 
     const lowLimit = fresh.slice()
     lowLimit[13] = 0
@@ -56,7 +56,7 @@ describe('PacketCipher', (): void => {
     lowLimit[19] = 0xff
     lowLimit[20] = 0xff
     expect<Uint8Array | null>(receiver.open(lowLimit)).toBeNull()
-    expect<number>(receiver.replays).toBe(replaysBefore + 3)
+    expect<number>(receiver.replays).toBe(replaysBefore)
 
     expect<number>(PacketCipher.maxCounter).toBe(0xffff_ffff)
     const ceiling = client.derive(server.publicKey, salt, true)

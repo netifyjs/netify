@@ -6,6 +6,7 @@ import { Gateway, ShardLink } from '../../../src/shard/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 import { MemoryLogger } from '../../fixtures/logger/index.ts'
 import { FakeTransport } from '../../fixtures/transport/index.ts'
+import { TestPorts } from '../../fixtures/ports/index.ts'
 
 /**
  * Active channel with optional water marks for backpressure tests
@@ -80,7 +81,7 @@ const listen = async (
 
 describe('Gateway', (): void => {
   test('reaches subscribers on another shard and skips shards with none', async (): Promise<void> => {
-    const base = 23000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -182,7 +183,7 @@ describe('Gateway', (): void => {
   })
 
   test('applies drop and close slow consumer policies on local and relayed publishes', async (): Promise<void> => {
-    const base = 24000 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },
@@ -306,7 +307,7 @@ describe('Gateway', (): void => {
   })
 
   test('enforces topic limits, validates remote payloads and removes empty unsubscribed channels', async (): Promise<void> => {
-    const base = 24500 + Math.floor(Math.random() * 1000)
+    const base = await new TestPorts().take()
     const peers = [
       { hostname: '127.0.0.1', port: base },
       { hostname: '127.0.0.1', port: base + 1 },

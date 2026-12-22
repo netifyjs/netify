@@ -1294,4 +1294,71 @@ describe('NodeWebSocketServer security and correctness', (): void => {
     expect(frames[1]?.opcode).toBe(0x2)
     expect(frames[1]?.payload).toEqual(new Uint8Array([1, 2, 3]))
   })
+
+  test('gives each fragmented binary message its own backing buffer and copying slice', async (): Promise<void> => {
+    const received: Uint8Array[] = []
+    const done = Promise.withResolvers<undefined>()
+    const server = await startTestServer({
+      websocket: {
+        message: (
+          _ws: RuntimeWebSocket<Record<string, unknown>>,
+          message: string | Uint8Array,
+        ): void => {
+          if (message instanceof Uint8Array) {
+            received.push(message)
+            if (received.length === 2) done.resolve(undefined)
+          }
+        },
+      },
+    })
+
+    const maskedPart = (firstByte: number, payload: Uint8Array): Uint8Array => {
+      const key = new Uint8Array([0x11, 0x22, 0x33, 0x44])
+      const frame = new Uint8Array(6 + payload.byteLength)
+      frame[0] = firstByte
+      frame[1] = 0x80 | payload.byteLength
+      frame.set(key, 2)
+      for (let index = 0; index < payload.byteLength; index++) {
+        frame[6 + index] = (payload[index] ?? 0) ^ (key[index & 3] ?? 0)
+      }
+
+      return frame
+    }
+
+    const firstClient = await openRawWebSocket(server.port)
+    const secondClient = await openRawWebSocket(server.port)
+
+    firstClient.socket.write(
+      Buffer.concat([
+        Buffer.from(maskedPart(0x02, new Uint8Array([1, 2]))),
+        Buffer.from(maskedPart(0x80, new Uint8Array([3, 4]))),
+      ]),
+    )
+    secondClient.socket.write(
+      Buffer.concat([
+        Buffer.from(maskedPart(0x02, new Uint8Array([5, 6]))),
+        Buffer.from(maskedPart(0x80, new Uint8Array([7, 8]))),
+      ]),
+    )
+
+    await done.promise
+    firstClient.socket.destroy()
+    secondClient.socket.destroy()
+
+    const first = received[0]
+    const second = received[1]
+    if (first === undefined || second === undefined) {
+      throw new Error('Missing fragmented messages')
+    }
+
+    expect(first.buffer === second.buffer).toBe(false)
+    expect(first.byteOffset).toBe(0)
+    expect(first.buffer.byteLength).toBe(first.byteLength)
+    expect(second.byteOffset).toBe(0)
+    expect(second.buffer.byteLength).toBe(second.byteLength)
+
+    const copy = first.slice()
+    copy[0] = 99
+    expect(first[0]).not.toBe(99)
+  })
 })

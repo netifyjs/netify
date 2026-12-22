@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test'
+import { Worker } from 'node:worker_threads'
 
 import { SharedRingBuffer } from '../../../src/worker/ring/index.ts'
 
 const workerScript = new URL('../../fixtures/ring/index.ts', import.meta.url)
-  .href
 
 /**
  * Report returned by the ring consumer fixture
@@ -108,12 +108,8 @@ describe('SharedRingBuffer', (): void => {
     const worker = new Worker(workerScript)
     const done = Promise.withResolvers<RingReport>()
 
-    worker.onmessage = (event: MessageEvent<RingReport>): void => {
-      done.resolve(event.data)
-    }
-    worker.onerror = (event: ErrorEvent): void => {
-      done.reject(new Error(event.message))
-    }
+    worker.once('message', done.resolve)
+    worker.once('error', done.reject)
 
     worker.postMessage({
       /**
@@ -149,7 +145,7 @@ describe('SharedRingBuffer', (): void => {
     }
 
     const report = await done.promise
-    worker.terminate()
+    await worker.terminate()
 
     expect<RingReport>(report).toEqual({ received: count, valid: true })
     expect<number>(ring.readableBytes).toBe(0)

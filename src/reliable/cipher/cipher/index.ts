@@ -5,6 +5,7 @@ import {
   createSecretKey,
 } from 'node:crypto'
 
+import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { dataHeaderSize } from '../../packet/index.ts'
 import { ReplayWindow } from '../../replay/index.ts'
 
@@ -165,8 +166,9 @@ export class PacketCipher {
         : null
     const final = cipher.final()
 
-    const sealed = new Uint8Array(length + PacketCipher.overhead)
-    sealed.set(aad, 0)
+    const raw = Buffer.allocUnsafe(length + PacketCipher.overhead)
+    const sealed = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    ByteBuf.copyBytes(aad, 0, sealed, 0, dataHeaderSize)
     sealed[dataHeaderSize] = b0
     sealed[dataHeaderSize + 1] = b1
     sealed[dataHeaderSize + 2] = b2
@@ -180,7 +182,13 @@ export class PacketCipher {
       sealed.set(final, dataHeaderSize + counterSize + (body?.length ?? 0))
     }
 
-    sealed.set(cipher.getAuthTag(), sealed.length - tagSize)
+    ByteBuf.copyBytes(
+      cipher.getAuthTag(),
+      0,
+      sealed,
+      sealed.length - tagSize,
+      tagSize,
+    )
     return sealed
   }
 
@@ -196,20 +204,14 @@ export class PacketCipher {
     const b2 = packet[dataHeaderSize + 2] ?? 0
     const b3 = packet[dataHeaderSize + 3] ?? 0
     const high = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0
-    if (high !== 0) {
-      this.refusals += 1
-      return null
-    }
+    if (high !== 0) return null
 
     const b4 = packet[dataHeaderSize + 4] ?? 0
     const b5 = packet[dataHeaderSize + 5] ?? 0
     const b6 = packet[dataHeaderSize + 6] ?? 0
     const b7 = packet[dataHeaderSize + 7] ?? 0
     const low = ((b4 << 24) | (b5 << 16) | (b6 << 8) | b7) >>> 0
-    if (low >= PacketCipher.maxCounter) {
-      this.refusals += 1
-      return null
-    }
+    if (low >= PacketCipher.maxCounter) return null
 
     const counter = low
     if (this.opened.refuses(counter)) {

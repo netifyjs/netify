@@ -68,6 +68,44 @@ export class AsyncOutbound extends OutboundQueue {
   }
 
   /**
+   * Sends a single gathered slice without corking
+   */
+  protected override pushQueue(): void {
+    if (this.count > 1 && this.size <= BumpSlab.size) {
+      const gathered = this.gather()
+      if (gathered !== null && gathered.length === this.size) {
+        const taken = this.attemptOwned(this.owned, gathered)
+        if (taken < 0) return
+
+        this.consume(taken)
+        if (taken < gathered.length) this.block()
+        return
+      }
+    }
+
+    super.pushQueue()
+  }
+
+  /**
+   * Copies a small borrowed run into the shared slab
+   * @param bytes array the run points into
+   */
+  protected override pushBorrowed(bytes: Uint8Array): void {
+    const from = this.borrowedFrom
+    const length = this.borrowedTo - from
+    if (length >= OutboundQueue.stagingLimit) {
+      super.pushBorrowed(bytes)
+      return
+    }
+
+    const slice = BumpSlab.shared.take(length)
+    ByteBuf.copyBytes(bytes, from, slice, 0, length)
+    this.dropBorrowed()
+    this.sharedBytes = slice
+    this.pushShared(slice)
+  }
+
+  /**
    * Gathers small pieces into a slice the socket can keep
    * @param head first piece waiting
    */
@@ -175,12 +213,15 @@ export class AsyncOutbound extends OutboundQueue {
     }
 
     const slice = BumpSlab.shared.take(total)
+    const entryHolds = this.entryHolds
+    let allShared = true
     let offset = 0
     slot = head
     for (let seen = 0; seen < count; seen++) {
       const bytes = entryBytes[slot]
       if (bytes === undefined) break
 
+      if (entryHolds[slot] !== 'shared') allShared = false
       if (bytes.length >= 24) {
         slice.set(bytes, offset)
       } else {
@@ -191,7 +232,7 @@ export class AsyncOutbound extends OutboundQueue {
       slot = (slot + 1) & mask
     }
 
-    JoinedRun.shared.note(entryBytes, head, mask, count, slice)
+    if (allShared) JoinedRun.shared.note(entryBytes, head, mask, count, slice)
     return slice
   }
 
@@ -200,7 +241,7 @@ export class AsyncOutbound extends OutboundQueue {
    * @param head first piece waiting
    */
   private kept(head: Uint8Array): Uint8Array | null {
-    if (this.entryLent[this.head] !== true) return head
+    if (this.entryHolds[this.head] === 'shared') return head
 
     const length = head.length
     if (length > BumpSlab.size) return null

@@ -168,7 +168,10 @@ export class RemoteDirectory {
     link
       .onRelay(onRelay)
       .on(this.topicsTopic, (data: unknown, from: number): void => {
-        const topics = RemoteDirectory.readTopics(data)
+        const topics = RemoteDirectory.readTopics(
+          data,
+          this.maxRemoteTopicsPerShard,
+        )
         if (topics !== null) this.setRemoteTopics(from, topics)
       })
       .on(this.changeTopic, (data: unknown, from: number): void => {
@@ -178,11 +181,17 @@ export class RemoteDirectory {
       .handle(this.syncTopic, (data: unknown, from: number): boolean => {
         if (this.closed) return false
 
-        const topics = RemoteDirectory.readTopics(data)
+        const topics = RemoteDirectory.readTopics(
+          data,
+          this.maxRemoteTopicsPerShard,
+        )
         if (topics === null) return false
 
         this.setRemoteTopics(from, topics)
-        link.send(from, this.topicsTopic, this.localTopics())
+        if (!link.send(from, this.topicsTopic, this.localTopics())) {
+          this.owe(from)
+        }
+
         return true
       })
       .watch(this.lost)
@@ -301,13 +310,16 @@ export class RemoteDirectory {
   /**
    * Replaces a remote shard's topic set and reverse index entries
    * @param shard the remote shard
-   * @param topics validated topics it currently subscribes to
+   * @param topics validated topics it currently subscribes to, or overflow
    */
-  private setRemoteTopics(shard: number, topics: Set<string>): void {
+  private setRemoteTopics(
+    shard: number,
+    topics: Set<string> | 'overflow',
+  ): void {
     if (shard === this.link.id || !this.link.has(shard)) return
 
     this.clearRemote(shard)
-    if (this.isOver(topics.size)) {
+    if (topics === 'overflow' || this.isOver(topics.size)) {
       this.overflow(shard)
       return
     }
@@ -412,8 +424,12 @@ export class RemoteDirectory {
   /**
    * Validates an incoming topic list, or null
    * @param data raw payload received from another shard
+   * @param limit maximum unique topics kept, 0 for unlimited
    */
-  private static readTopics(data: unknown): Set<string> | null {
+  private static readTopics(
+    data: unknown,
+    limit: number,
+  ): Set<string> | 'overflow' | null {
     if (!Array.isArray(data)) return null
 
     const topics = new Set<string>()
@@ -421,6 +437,7 @@ export class RemoteDirectory {
       if (typeof item !== 'string' || item.length === 0) return null
 
       topics.add(item)
+      if (limit > 0 && topics.size > limit) return 'overflow'
     }
 
     return topics

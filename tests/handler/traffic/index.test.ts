@@ -55,7 +55,8 @@ describe('ChannelTrafficShapingHandler', (): void => {
       new EchoHandler(),
     )
 
-    await harness.feed(new Uint8Array(1000).fill(1), Uint8Array.of(2, 3))
+    const last = new Uint8Array(100).fill(2).with(-1, 3)
+    await harness.feed(new Uint8Array(1000).fill(1), last)
     await Bun.sleep(0)
     const early = harness.transport.written().length
     await harness.channel.flushed()

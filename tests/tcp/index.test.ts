@@ -275,7 +275,7 @@ describe('Bootstrap', (): void => {
 
     const received = await collector.waitFor(payload.length)
 
-    expect<boolean>(Bun.deepEquals(received, payload)).toBe(true)
+    expect<number>(Buffer.compare(received, payload)).toBe(0)
     expect<boolean[]>(writable.slice(0, 2)).toEqual([false, true])
   })
 
@@ -309,7 +309,7 @@ describe('Bootstrap', (): void => {
     channel.writeAndFlush(payload)
     const bytes = await received.waitFor(payload.length)
 
-    expect<boolean>(Bun.deepEquals(bytes, payload)).toBe(true)
+    expect<number>(Buffer.compare(bytes, payload)).toBe(0)
   })
 
   test('turns away extra connections and closes quiet ones', async (): Promise<void> => {

@@ -319,6 +319,7 @@ export class NodeStreamTransport {
                 port: options.port,
               })
         const adapter = new NodeSocketAdapter<T>(raw)
+        NodeStreamTransport.abandon(raw, options.signal)
         let settled = false
 
         const onConnectError = (error: Error): void => {
@@ -404,6 +405,7 @@ export class NodeStreamTransport {
                   : { servername: defaultServerName }),
               })
         const adapter = new NodeSocketAdapter<T>(raw)
+        NodeStreamTransport.abandon(raw, options.signal)
         let tcpConnected = false
         let settled = false
 
@@ -454,6 +456,23 @@ export class NodeStreamTransport {
         raw.once('secureConnect', onSecureConnect)
       },
     )
+  }
+
+  /**
+   * Drops a socket once its connect is called off
+   * @param raw Node socket
+   * @param signal gives up on the connection
+   */
+  private static abandon(
+    raw: net.Socket,
+    signal: AbortSignal | undefined,
+  ): void {
+    const drop = (): void => {
+      raw.destroy()
+    }
+
+    if (signal?.aborted === true) drop()
+    else signal?.addEventListener('abort', drop, { once: true })
   }
 
   /**

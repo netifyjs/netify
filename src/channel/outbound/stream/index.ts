@@ -169,9 +169,7 @@ export class StreamOutbound extends OutboundQueue implements Tidy {
     const taken =
       gathered > 0
         ? this.attempt(StreamOutbound.scratch, 0, gathered)
-        : ownedTransport !== null &&
-            this.entryArenas[this.head] === null &&
-            this.entryLent[this.head] !== true
+        : ownedTransport !== null && this.entryHolds[this.head] === 'shared'
           ? this.attemptOwned(ownedTransport, head)
           : this.attempt(head, 0, attempted)
     if (taken < 0) return false
@@ -337,6 +335,7 @@ export class StreamOutbound extends OutboundQueue implements Tidy {
       if (bytes !== undefined && arena?.isShared === true) {
         this.entryBytes[slot] = bytes.slice()
         this.entryArenas[slot] = null
+        this.entryHolds[slot] = 'shared'
         arena.release()
       }
 

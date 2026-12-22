@@ -15,6 +15,11 @@ export class NodeTopicBatch<T> implements Flushable {
   public static readonly limit: number = 16 * 1024
 
   /**
+   * Byte capacity of each forward-only encoding slab
+   */
+  private static readonly slabCapacity: number = 64 * 1024
+
+  /**
    * Who the batch goes to, or null
    */
   private audience: readonly NodeWebSocketAdapter<T>[] | null
@@ -27,12 +32,17 @@ export class NodeTopicBatch<T> implements Flushable {
   /**
    * Members the batch reaches
    */
-  private reached: number
+  private reachedCount: number
 
   /**
-   * Frames waiting, oldest first
+   * Forward-only slab receiving reserved frames
    */
-  private frames: Uint8Array[]
+  private buffer: Buffer
+
+  /**
+   * Starting offset of the current batch within the slab
+   */
+  private slabStart: number
 
   /**
    * Framed bytes waiting
@@ -55,8 +65,9 @@ export class NodeTopicBatch<T> implements Flushable {
   public constructor() {
     this.audience = null
     this.excluded = null
-    this.reached = 0
-    this.frames = []
+    this.reachedCount = 0
+    this.buffer = Buffer.allocUnsafe(NodeTopicBatch.slabCapacity)
+    this.slabStart = 0
     this.size = 0
     this.payloadBytes = 0
     this.booked = false
@@ -67,6 +78,20 @@ export class NodeTopicBatch<T> implements Flushable {
    */
   public get isOpen(): boolean {
     return this.audience !== null
+  }
+
+  /**
+   * Active slab backing the current reservation
+   */
+  public get slab(): Buffer {
+    return this.buffer
+  }
+
+  /**
+   * Members the current batch reaches
+   */
+  public get reached(): number {
+    return this.reachedCount
   }
 
   /**
@@ -82,34 +107,42 @@ export class NodeTopicBatch<T> implements Flushable {
   ): void {
     this.audience = audience
     this.excluded = excluded
-    this.reached = reached
+    this.reachedCount = reached
   }
 
   /**
-   * Takes a frame for the same audience and counts who it reaches, or -1
+   * Reserves space in the slab for one frame, or -1
    * @param audience every member on the topic
    * @param excluded member to leave out, or null
-   * @param frame whole frame to send
+   * @param frameSize encoded frame bytes
    * @param payloadBytes bytes of payload in it
    */
-  public add(
+  public reserve(
     audience: readonly NodeWebSocketAdapter<T>[],
     excluded: NodeWebSocketAdapter<T> | null,
-    frame: Uint8Array,
+    frameSize: number,
     payloadBytes: number,
   ): number {
     if (
       this.audience !== audience ||
       this.excluded !== excluded ||
-      this.size + frame.length > NodeTopicBatch.limit
+      this.size + frameSize > NodeTopicBatch.limit
     ) {
       return -1
     }
 
-    this.frames.push(frame)
-    this.size += frame.length
+    if (
+      this.size === 0 &&
+      this.slabStart + NodeTopicBatch.limit > this.buffer.length
+    ) {
+      this.buffer = Buffer.allocUnsafe(NodeTopicBatch.slabCapacity)
+      this.slabStart = 0
+    }
+
+    const offset = this.slabStart + this.size
+    this.size += frameSize
     this.payloadBytes += payloadBytes
-    return this.reached
+    return offset
   }
 
   /**
@@ -137,18 +170,22 @@ export class NodeTopicBatch<T> implements Flushable {
     const audience = this.audience
     if (audience === null) return
 
-    const { excluded, frames, size, payloadBytes } = this
+    const { excluded, size, payloadBytes } = this
     this.audience = null
     this.excluded = null
-    if (frames.length === 0) return
+    if (size === 0) return
 
-    this.frames = []
+    const joined = this.buffer.subarray(this.slabStart, this.slabStart + size)
+    this.slabStart += size
     this.size = 0
     this.payloadBytes = 0
 
-    const joined = Buffer.concat(frames, size)
-    for (const member of audience) {
-      if (member !== excluded) member.sendBatch(joined, payloadBytes)
+    const total = audience.length
+    for (let index = 0; index < total; index++) {
+      const member = audience[index]
+      if (member !== undefined && member !== excluded) {
+        member.sendBatch(joined, payloadBytes)
+      }
     }
   }
 }

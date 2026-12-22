@@ -10,6 +10,7 @@ import {
 } from '../../src/worker/index.ts'
 import { MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
+import { TestPorts } from '../fixtures/ports/index.ts'
 
 const square = new URL('../fixtures/square/index.ts', import.meta.url).href
 const thread = new URL('../fixtures/thread/index.ts', import.meta.url).href
@@ -153,16 +154,16 @@ describe('WorkerPool', (): void => {
       /**
        * Longer than one job, shorter than three combined
        */
-      jobTimeout: 150,
+      jobTimeout: 500,
     })
     pools.push(timed)
 
     const slept = await Promise.all([
-      timed.run(60),
-      timed.run(60),
-      timed.run(60),
+      timed.run(200),
+      timed.run(200),
+      timed.run(200),
     ])
-    expect<number[]>(slept).toEqual([60, 60, 60])
+    expect<number[]>(slept).toEqual([200, 200, 200])
 
     const recovering = new WorkerPool<number, number>({
       /**
@@ -217,7 +218,7 @@ describe('WorkerPool', (): void => {
 
 describe('WorkerGroup', (): void => {
   test('shares a port and memory, links its threads and brings a dead thread back', async (): Promise<void> => {
-    const port = 21000 + Math.floor(Math.random() * 1000)
+    const port = await new TestPorts().take()
     const shared = new SharedArrayBuffer(4)
     const journal = join(tmpdir(), `netify-journal-${crypto.randomUUID()}`)
     const logger = new MemoryLogger()

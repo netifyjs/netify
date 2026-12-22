@@ -194,13 +194,56 @@ export class LinkRpc {
 
     switch (message.kind) {
       case 'send':
-        this.hear(message)
+        this.hear(message.topic, message.data, message.from)
         return
       case 'request':
-        void this.answer(message)
+        void this.answer(message.from, message.topic, message.id, message.data)
         return
       case 'reply':
         this.settle(message.id, message.data, LinkRpc.refusal(message.error))
+    }
+  }
+
+  /**
+   * Reads a validated flat batch out of a frame, or null
+   * @param body the frame without its kind
+   */
+  public flatOf(body: Uint8Array): readonly unknown[] | null {
+    let batch: unknown
+    try {
+      batch = Runtime.current.deserialize(body)
+    } catch (error) {
+      this.context.logger.warn({ err: error }, 'Shard batch is invalid')
+      return null
+    }
+
+    if (LinkBatch.isValid(batch)) return batch
+
+    this.context.logger.warn({}, 'Shard batch is invalid')
+    return null
+  }
+
+  /**
+   * Delivers every entry in a validated flat batch
+   * @param flat validated flat message list
+   */
+  public deliverFlat(flat: readonly unknown[]): void {
+    const from = flat[0] as number
+    for (let at = LinkBatch.lead; at < flat.length; at += LinkBatch.stride) {
+      if (this.context.isClosed) return
+
+      this.tally.received += 1
+      const kind = flat[at] as number
+      const topic = flat[at + 1] as string
+      const id = flat[at + 2] as number
+      const data = flat[at + 3]
+      if (kind === 0) {
+        this.hear(topic, data, from)
+      } else if (kind === 2) {
+        this.settle(id, data, LinkRpc.refusal(flat[at + 4] as string | null))
+      } else {
+        void this.answer(from, topic, id, data)
+      }
     }
   }
 
@@ -306,14 +349,16 @@ export class LinkRpc {
 
   /**
    * Runs a topic's listener, logging whatever it throws
-   * @param message what came in
+   * @param topic the topic
+   * @param data payload received
+   * @param from sending shard
    */
-  private hear(message: ShardMessage): void {
+  private hear(topic: string, data: unknown, from: number): void {
     try {
-      this.listeners.get(message.topic)?.(message.data, message.from)
+      this.listeners.get(topic)?.(data, from)
     } catch (error) {
       this.context.logger.warn(
-        { err: error, topic: message.topic, from: message.from },
+        { err: error, topic, from },
         'Shard listener failed',
       )
     }
@@ -357,21 +402,31 @@ export class LinkRpc {
 
   /**
    * Runs the responder for a request and sends the reply back
-   * @param request the request
+   * @param from requesting shard
+   * @param topic the topic
+   * @param id request id
+   * @param payload request data
    */
-  private async answer(request: ShardMessage): Promise<void> {
-    const responder = this.responders.get(request.topic)
+  private async answer(
+    from: number,
+    topic: string,
+    id: number,
+    payload: unknown,
+  ): Promise<void> {
+    const responder = this.responders.get(topic)
     if (responder === undefined) {
-      this.reply(request, null, NoHandlerError.text)
+      this.reply(from, topic, id, null, NoHandlerError.text)
       return
     }
 
     try {
-      const data: unknown = await responder(request.data, request.from)
-      this.reply(request, data, null)
+      const data: unknown = await responder(payload, from)
+      this.reply(from, topic, id, data, null)
     } catch (cause) {
       this.reply(
-        request,
+        from,
+        topic,
+        id,
         null,
         cause instanceof Error ? cause.message : 'Request failed',
       )
@@ -380,12 +435,16 @@ export class LinkRpc {
 
   /**
    * Sends a reply unless the link closed meanwhile
-   * @param request what it answers
+   * @param to requesting shard
+   * @param topic the topic
+   * @param id request id
    * @param data the reply
    * @param error why it failed, or null
    */
   private reply(
-    request: ShardMessage,
+    to: number,
+    topic: string,
+    id: number,
     data: unknown,
     error: string | null,
   ): void {
@@ -394,9 +453,9 @@ export class LinkRpc {
     this.post({
       kind: 'reply',
       from: this.context.id,
-      to: request.from,
-      topic: request.topic,
-      id: request.id,
+      to,
+      topic,
+      id,
       data,
       error,
     })

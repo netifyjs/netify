@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer'
+
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { WebSocketOpcode } from '../../../codec/websocket/frame/opcode/index.ts'
 import { WebSocketFrameHeader } from '../../../codec/websocket/header/index.ts'
@@ -82,7 +84,7 @@ export class NodeWebSocketWire {
    */
   public encodeBinary(bytes: Uint8Array): Uint8Array {
     const payloadBytes = bytes.byteLength
-    const frame = new Uint8Array(this.frameSize(payloadBytes))
+    const frame = Buffer.allocUnsafe(this.frameSize(payloadBytes))
     this.writeBinaryInto(frame, 0, bytes)
     return frame
   }
@@ -93,7 +95,7 @@ export class NodeWebSocketWire {
    * @param payloadBytes precomputed UTF-8 byte length
    */
   public encodeText(text: string, payloadBytes: number): Uint8Array {
-    const frame = new Uint8Array(this.frameSize(payloadBytes))
+    const frame = Buffer.allocUnsafe(this.frameSize(payloadBytes))
     this.writeTextInto(frame, 0, text, payloadBytes)
     return frame
   }

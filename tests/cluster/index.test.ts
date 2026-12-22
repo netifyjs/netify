@@ -11,6 +11,7 @@ import { join } from 'node:path'
 
 import { Cluster } from '../../src/cluster/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
+import { TestPorts } from '../fixtures/ports/index.ts'
 
 const clusters: Cluster[] = []
 
@@ -47,9 +48,9 @@ afterEach(async (): Promise<void> => {
 
 describe('Cluster', (): void => {
   test('shares one port between workers', async (): Promise<void> => {
-    const port = 22000 + Math.floor(Math.random() * 1000)
+    const port = await new TestPorts().take()
     const cluster = new Cluster({
-      script: `${import.meta.dir}/../fixtures/worker/index.ts`,
+      script: `${import.meta.dirname}/../fixtures/worker/index.ts`,
       workers: 2,
       env: { PORT: String(port) },
     }).start()
@@ -68,7 +69,7 @@ describe('Cluster', (): void => {
 
   test('keeps a worker going through Ctrl+C and stops it once the parent goes', async (): Promise<void> => {
     const worker = Bun.spawn({
-      cmd: ['bun', `${import.meta.dir}/../fixtures/interrupt/index.ts`],
+      cmd: ['bun', `${import.meta.dirname}/../fixtures/interrupt/index.ts`],
       stdout: 'pipe',
       stderr: 'pipe',
       /**
@@ -101,12 +102,12 @@ describe('Cluster', (): void => {
   test('backs off a crashing worker and fails a broken stop', async (): Promise<void> => {
     const starts = join(tmpdir(), `netify-starts-${crypto.randomUUID()}`)
     const stopping = Bun.spawn({
-      cmd: ['bun', `${import.meta.dir}/../fixtures/stop/index.ts`],
+      cmd: ['bun', `${import.meta.dirname}/../fixtures/stop/index.ts`],
       stdout: 'pipe',
       stderr: 'pipe',
     })
     const cluster = new Cluster({
-      script: `${import.meta.dir}/../fixtures/crash/index.ts`,
+      script: `${import.meta.dirname}/../fixtures/crash/index.ts`,
       workers: 1,
       env: { STARTS: starts },
     }).start()
@@ -134,7 +135,7 @@ describe('Cluster', (): void => {
   test('keeps the old worker if its replacement never gets ready', async (): Promise<void> => {
     const folder = mkdtempSync(join(tmpdir(), 'netify-reload-'))
     const cluster = new Cluster({
-      script: `${import.meta.dir}/../fixtures/reload/index.ts`,
+      script: `${import.meta.dirname}/../fixtures/reload/index.ts`,
       workers: 1,
       env: { FOLDER: folder },
     }).start()
@@ -168,7 +169,7 @@ describe('Cluster', (): void => {
     const folder = mkdtempSync(join(tmpdir(), 'netify-tardy-'))
     const open = (crashes: number, readyTimeout: number): Cluster => {
       const cluster = new Cluster({
-        script: `${import.meta.dir}/../fixtures/tardy/index.ts`,
+        script: `${import.meta.dirname}/../fixtures/tardy/index.ts`,
         workers: 1,
         readyTimeout,
         env: {

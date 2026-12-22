@@ -930,14 +930,15 @@ export class Channel {
       this.transport.pause()
     }
 
-    if (this.backlogBytes + size > this.maxBacklogBytes) {
+    const accounted = size > 0 ? size : 1
+    if (this.backlogBytes + accounted > this.maxBacklogBytes) {
       this.overflow()
       return
     }
 
     this.backlog ??= new RingQueue<Held>()
-    this.backlog.push({ message, size, resume: null })
-    this.backlogBytes += size
+    this.backlog.push({ message, size: accounted, resume: null })
+    this.backlogBytes += accounted
   }
 
   /**

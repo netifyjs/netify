@@ -39,6 +39,11 @@ export type RangeTransport = Transport & {
 }
 
 /**
+ * Who else can touch a queued piece
+ */
+export type PieceHold = 'plain' | 'lent' | 'shared'
+
+/**
  * Bytes waiting for a stream socket, in order
  * @class
  */
@@ -69,9 +74,9 @@ export abstract class OutboundQueue implements Outbound, Flushable {
   private static readonly noArenas: (StagingArena | null)[] = []
 
   /**
-   * Lent column every outbound starts on
+   * Hold column every outbound starts on
    */
-  private static readonly noLent: boolean[] = []
+  private static readonly noHolds: PieceHold[] = []
 
   /**
    * Staging before any write
@@ -104,9 +109,9 @@ export abstract class OutboundQueue implements Outbound, Flushable {
   protected entryArenas: (StagingArena | null)[]
 
   /**
-   * Whether each queued piece is lent for the read
+   * Holds lined up with entryBytes
    */
-  protected entryLent: boolean[]
+  protected entryHolds: PieceHold[]
 
   /**
    * Ring index of the oldest waiting piece
@@ -270,7 +275,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
     this.events = events
     this.entryBytes = OutboundQueue.noBytes
     this.entryArenas = OutboundQueue.noArenas
-    this.entryLent = OutboundQueue.noLent
+    this.entryHolds = OutboundQueue.noHolds
     this.head = 0
     this.count = 0
     this.mask = 0
@@ -419,7 +424,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
     }
 
     this.seal()
-    this.enqueue(bytes, null, false)
+    this.enqueue(bytes, null, 'shared')
     this.resize(length)
   }
 
@@ -541,7 +546,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
 
     this.entryBytes = OutboundQueue.noBytes
     this.entryArenas = OutboundQueue.noArenas
-    this.entryLent = OutboundQueue.noLent
+    this.entryHolds = OutboundQueue.noHolds
     this.head = 0
     this.count = 0
     this.mask = 0
@@ -595,7 +600,12 @@ export abstract class OutboundQueue implements Outbound, Flushable {
       start === 0 && length === source.length
         ? source
         : source.subarray(start, start + length)
-    this.enqueue(borrowed ? view.slice() : view, null, false)
+    this.enqueue(
+      borrowed ? view.slice() : view,
+      null,
+      borrowed ? 'shared' : 'plain',
+    )
+
     this.resize(length)
   }
 
@@ -649,6 +659,13 @@ export abstract class OutboundQueue implements Outbound, Flushable {
     }
 
     this.seal()
+    this.pushQueue()
+  }
+
+  /**
+   * Sends sealed ring entries
+   */
+  protected pushQueue(): void {
     const corkTransport = this.corkTransport
     if (this.count > 1 && corkTransport !== null) {
       corkTransport.cork()
@@ -693,7 +710,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
       return
     }
 
-    this.enqueue(taken === 0 ? bytes : bytes.subarray(taken), null, false)
+    this.enqueue(taken === 0 ? bytes : bytes.subarray(taken), null, 'shared')
     this.advance(taken)
     this.block()
   }
@@ -802,7 +819,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
   protected consume(taken: number): void {
     const entryBytes = this.entryBytes
     const entryArenas = this.entryArenas
-    const entryLent = this.entryLent
+    const entryHolds = this.entryHolds
     const mask = this.mask
     let remaining = taken
 
@@ -816,11 +833,11 @@ export abstract class OutboundQueue implements Outbound, Flushable {
       }
 
       remaining -= bytes.length
-      if (entryLent[slot] === true) this.lending -= 1
+      if (entryHolds[slot] === 'lent') this.lending -= 1
       entryArenas[slot]?.release()
       entryBytes[slot] = OutboundQueue.unstaged
       entryArenas[slot] = null
-      entryLent[slot] = false
+      entryHolds[slot] = 'plain'
       this.head = (slot + 1) & mask
       this.count -= 1
     }
@@ -834,19 +851,19 @@ export abstract class OutboundQueue implements Outbound, Flushable {
    * Appends one queued piece into the parallel ring arrays
    * @param bytes slice waiting for the socket
    * @param arena slab holding the slice, or null
-   * @param lent whether the slice belongs to the running read
+   * @param hold who else can touch the slice
    */
   protected enqueue(
     bytes: Uint8Array,
     arena: StagingArena | null,
-    lent: boolean,
+    hold: PieceHold,
   ): void {
     if (this.count === this.entryBytes.length) this.growEntries()
 
     const slot = (this.head + this.count) & this.mask
     this.entryBytes[slot] = bytes
     this.entryArenas[slot] = arena
-    this.entryLent[slot] = lent
+    this.entryHolds[slot] = hold
     this.count += 1
   }
 
@@ -856,7 +873,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
   private growEntries(): void {
     const oldBytes = this.entryBytes
     const oldArenas = this.entryArenas
-    const oldLent = this.entryLent
+    const oldHolds = this.entryHolds
     const oldLength = oldBytes.length
     const nextLength =
       oldLength === 0 ? OutboundQueue.initialCapacity : oldLength * 2
@@ -864,25 +881,25 @@ export abstract class OutboundQueue implements Outbound, Flushable {
       OutboundQueue.unstaged,
     )
     const nextArenas = new Array<StagingArena | null>(nextLength).fill(null)
-    const nextLent = new Array<boolean>(nextLength).fill(false)
+    const nextHolds = new Array<PieceHold>(nextLength).fill('plain')
     const head = this.head
     const tail = oldLength - head
 
     for (let index = 0; index < tail; index++) {
       nextBytes[index] = oldBytes[head + index] ?? OutboundQueue.unstaged
       nextArenas[index] = oldArenas[head + index] ?? null
-      nextLent[index] = oldLent[head + index] ?? false
+      nextHolds[index] = oldHolds[head + index] ?? 'plain'
     }
 
     for (let index = 0; index < head; index++) {
       nextBytes[tail + index] = oldBytes[index] ?? OutboundQueue.unstaged
       nextArenas[tail + index] = oldArenas[index] ?? null
-      nextLent[tail + index] = oldLent[index] ?? false
+      nextHolds[tail + index] = oldHolds[index] ?? 'plain'
     }
 
     this.entryBytes = nextBytes
     this.entryArenas = nextArenas
-    this.entryLent = nextLent
+    this.entryHolds = nextHolds
     this.head = 0
     this.mask = nextLength - 1
   }
@@ -911,9 +928,9 @@ export abstract class OutboundQueue implements Outbound, Flushable {
     let slot = this.head
     for (let seen = 0; seen < this.count; seen++) {
       const bytes = this.entryBytes[slot]
-      if (this.entryLent[slot] === true && bytes !== undefined) {
+      if (this.entryHolds[slot] === 'lent' && bytes !== undefined) {
         this.entryBytes[slot] = bytes.slice()
-        this.entryLent[slot] = false
+        this.entryHolds[slot] = 'shared'
       }
 
       slot = (slot + 1) & mask
@@ -928,7 +945,11 @@ export abstract class OutboundQueue implements Outbound, Flushable {
   protected lend(): void {
     const prefix = this.prefixBytes
     if (prefix !== null) {
-      this.enqueue(prefix.subarray(this.prefixFrom, this.prefixTo), null, true)
+      this.enqueue(
+        prefix.subarray(this.prefixFrom, this.prefixTo),
+        null,
+        'lent',
+      )
       this.lending += 1
       this.dropPrefix()
     }
@@ -936,7 +957,11 @@ export abstract class OutboundQueue implements Outbound, Flushable {
     const bytes = this.borrowedBytes
     if (bytes === null) return
 
-    this.enqueue(bytes.subarray(this.borrowedFrom, this.borrowedTo), null, true)
+    this.enqueue(
+      bytes.subarray(this.borrowedFrom, this.borrowedTo),
+      null,
+      'lent',
+    )
     this.lending += 1
     this.dropBorrowed()
   }
@@ -955,7 +980,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
   protected seal(): void {
     const shared = this.sharedBytes
     if (shared !== null) {
-      this.enqueue(shared, null, false)
+      this.enqueue(shared, null, 'shared')
       this.sharedBytes = null
     }
 
@@ -965,7 +990,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
       this.enqueue(
         this.staging.subarray(this.stagedFrom, this.stagedTo),
         this.arena,
-        false,
+        this.arena === null ? 'shared' : 'plain',
       )
       this.arena = null
       this.staging = OutboundQueue.unstaged
