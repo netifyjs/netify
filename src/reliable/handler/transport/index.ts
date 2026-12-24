@@ -8,7 +8,7 @@ import { Runtime } from '../../../runtime/index.ts'
 import type { CookieJar } from '../../cookie/index.ts'
 import { disconnectPacket, writeUint32 } from '../../handshake/index.ts'
 import { PacketKind, challengeSize, protocolMagic } from '../../packet/index.ts'
-import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerEngine } from '../../peer/index.ts'
 import type { SimulateOptions } from '../simulate/index.ts'
 
 /**
@@ -122,19 +122,19 @@ export class PacketTransport {
   /**
    * Packs a peer's packets and writes them, returning whether there were any
    * @param context pipeline slot to reply from
-   * @param peer the peer
+   * @param engine the peer
    * @param now current time in ms
    * @param force send a lone ack if one is owed
    */
   public sendPeer(
     context: HandlerContext,
-    peer: ReliablePeer,
+    engine: PeerEngine,
     now: number,
     force: boolean,
   ): boolean {
     const outbox = this.outbox
     try {
-      peer.pack(now, outbox, force)
+      engine.pack(now, outbox, force)
     } catch (cause) {
       outbox.length = 0
       throw new Error('Packet was not built', { cause })
@@ -142,7 +142,7 @@ export class PacketTransport {
 
     if (outbox.length === 0) return false
 
-    for (const bytes of outbox) this.emit(context, bytes, peer.address, true)
+    for (const bytes of outbox) this.emit(context, bytes, engine.address, true)
 
     outbox.length = 0
     return true
@@ -212,18 +212,18 @@ export class PacketTransport {
   /**
    * Sends a hang up packet to a peer
    * @param context pipeline slot to reply from
-   * @param peer the peer
+   * @param engine the peer
    */
-  public sendDisconnect(context: HandlerContext, peer: ReliablePeer): void {
-    const bytes = disconnectPacket(peer.session)
-    if (peer.cipher === null) {
-      this.writePacket(context, bytes, peer.address, true)
+  public sendDisconnect(context: HandlerContext, engine: PeerEngine): void {
+    const bytes = disconnectPacket(engine.session)
+    if (engine.cipher === null) {
+      this.writePacket(context, bytes, engine.address, true)
       return
     }
 
     let sealed: Uint8Array
     try {
-      sealed = peer.cipher.seal(bytes)
+      sealed = engine.cipher.seal(bytes)
     } catch (cause) {
       context.fireExceptionCaught(
         new Error('Disconnect was not sent', { cause }),
@@ -231,7 +231,7 @@ export class PacketTransport {
       return
     }
 
-    this.writePacket(context, sealed, peer.address, true)
+    this.writePacket(context, sealed, engine.address, true)
   }
 
   /**

@@ -82,7 +82,7 @@ export class WebSocketTransport implements Transport {
    * Peer IP
    */
   public get remoteAddress(): string {
-    return this.socket.remoteAddress
+    return this.socket.data.address
   }
 
   /**

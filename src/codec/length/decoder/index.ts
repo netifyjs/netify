@@ -1,7 +1,7 @@
 import type { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { ByteToMessageDecoder } from '../../decoder/base/index.ts'
-import { DecoderError } from '../../error/index.ts'
+import { DecoderError } from '../../../error/index.ts'
 import { LengthFieldReader, type LengthFieldOptions } from '../field/index.ts'
 
 /**

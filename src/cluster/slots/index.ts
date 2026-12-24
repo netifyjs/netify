@@ -4,6 +4,31 @@ import type { ClusterOptions } from '../manager/index.ts'
 import { RestartPolicy } from '../restart/index.ts'
 
 /**
+ * One slot of a cluster
+ */
+export type ClusterWorker = {
+  /**
+   * Its place in the cluster
+   */
+  readonly index: number
+
+  /**
+   * Process in it, or null
+   */
+  readonly pid: number | null
+
+  /**
+   * Whether it said it's ready
+   */
+  readonly isReady: boolean
+
+  /**
+   * Milliseconds since it started
+   */
+  readonly age: number
+}
+
+/**
  * Manages live worker slots, readiness, retirement and rolling replacement
  * @class
  */
@@ -108,6 +133,22 @@ export class WorkerSlots {
    */
   public get alive(): number {
     return this.readiness.size
+  }
+
+  /**
+   * The worker in each slot
+   */
+  public get workers(): readonly ClusterWorker[] {
+    const now = performance.now()
+
+    return this.processes.map(
+      (child: RuntimeProcess | null, index: number): ClusterWorker => ({
+        index,
+        pid: child?.pid ?? null,
+        isReady: child !== null && this.readied.has(child),
+        age: child === null ? 0 : now - (this.births.get(child) ?? now),
+      }),
+    )
   }
 
   /**

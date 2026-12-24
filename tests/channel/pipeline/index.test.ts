@@ -7,7 +7,7 @@ import {
   type HandlerContext,
   type OutboundHandler,
 } from '../../../src/channel/index.ts'
-import { DecoderError } from '../../../src/codec/index.ts'
+import { DecoderError } from '../../../src/error/index.ts'
 import {
   AsyncFaultyHandler,
   EchoHandler,

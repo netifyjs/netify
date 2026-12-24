@@ -5,13 +5,14 @@ import { LengthFieldPrepender } from '../../../codec/prepender/index.ts'
 import { LinkHandshake } from '../../handshake/index.ts'
 import type { ShardPeer } from '../../member/index.ts'
 import type { LinkAgreement } from '../agreement/index.ts'
+import type { ShardConnection } from '../connection/index.ts'
 import type { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import { ShardDialler } from '../dialler/index.ts'
 import { LinkGate } from '../gate/index.ts'
 import type { LinkPeer } from '../peer/index.ts'
-import { LinkRpc } from '../rpc/index.ts'
 import type { ShardWatcher } from '../watcher/index.ts'
+import { LinkRpc } from '../rpc/index.ts'
 
 /**
  * How a shard that keeps failing is held off
@@ -109,11 +110,6 @@ export class PeerTransport {
   private readonly foreign: Set<number>
 
   /**
-   * Told about each lost connection
-   */
-  private readonly watchers: Set<ShardWatcher>
-
-  /**
    * Bound flush for the microtask
    */
   private readonly flusher: () => void
@@ -148,7 +144,6 @@ export class PeerTransport {
     this.flushing = new Set<LinkPeer>()
     this.retries = new Map<number, Retry>()
     this.foreign = new Set<number>()
-    this.watchers = new Set<ShardWatcher>()
     this.flusher = (): void => {
       const peers = this.dirty
       if (peers.size === 0) return
@@ -161,22 +156,6 @@ export class PeerTransport {
   }
 
   /**
-   * Calls back each time a connection to another shard is lost
-   * @param watcher told which shard
-   */
-  public watch(watcher: ShardWatcher): void {
-    this.watchers.add(watcher)
-  }
-
-  /**
-   * Stops calling a watcher
-   * @param watcher one given to watch
-   */
-  public unwatch(watcher: ShardWatcher): void {
-    this.watchers.delete(watcher)
-  }
-
-  /**
    * Link protocol agreed with a shard, or null
    * @param shard the id
    */
@@ -185,6 +164,24 @@ export class PeerTransport {
     if (peer?.channel === undefined || peer.channel === null) return null
 
     return peer.version
+  }
+
+  /**
+   * How a shard is connected
+   * @param shard the id
+   */
+  public view(shard: number): ShardConnection {
+    const address = this.addressOf(shard)
+    const channel = this.connections.get(shard)?.channel ?? null
+
+    return {
+      shard,
+      address: address === undefined ? '' : PeerTransport.write(address),
+      isConnected: channel !== null,
+      failures: this.retries.get(shard)?.failures ?? 0,
+      bytes: channel?.bytesWritten ?? 0,
+      pending: channel?.pendingBytes ?? 0,
+    }
   }
 
   /**
@@ -355,7 +352,7 @@ export class PeerTransport {
    * Aborts pending dials and closes every active outgoing channel
    */
   public async close(): Promise<void> {
-    this.watchers.clear()
+    this.context.listeners.lost.clear()
 
     const peers = [...this.connections.values()]
     const channels = peers
@@ -504,7 +501,19 @@ export class PeerTransport {
       PeerTransport.firstRetryDelay * 2 ** (failures - 1),
     )
     this.retries.set(shard, { failures, until: performance.now() + delay })
-    for (const watcher of this.watchers) watcher(shard)
+    this.context.tell<'lost'>('lost', (listener: ShardWatcher): void => {
+      listener(shard)
+    })
+  }
+
+  /**
+   * Writes an address down
+   * @param address where a shard listens
+   */
+  private static write(address: ShardPeer): string {
+    return 'unix' in address
+      ? address.unix
+      : `${address.hostname}:${String(address.port)}`
   }
 
   /**

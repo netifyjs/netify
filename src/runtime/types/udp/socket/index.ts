@@ -22,6 +22,11 @@ export type RuntimeUdpSocket = {
   readonly closed: boolean
 
   /**
+   * Settles once a closed socket has let go of its port, or null if it has already
+   */
+  readonly released?: Promise<void> | null
+
+  /**
    * Connected peer address, or null
    */
   readonly remoteAddress: RuntimeUdpRemoteAddress | null

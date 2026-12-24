@@ -43,19 +43,19 @@ describe.skipIf(redis === null)('RedisDiscovery', (): void => {
     const first = await open(client, 'a')
     const second = await open(client, 'b')
     await Bun.sleep(150)
-    const both = [...second.members]
+    const both = [...second.members.ids]
 
     await second.close()
     const third = await open(client, 'c')
     await client.send('HDEL', [`netify:{${cluster}}:leases`, String(third.id)])
-    for (let attempt = 0; attempt < 100 && !third.isFenced; attempt++) {
+    for (let attempt = 0; attempt < 100 && !third.members.isFenced; attempt++) {
       await Bun.sleep(10)
     }
 
     expect<number[]>([first.id, second.id, third.id]).toEqual([0, 1, 1])
     expect<number[]>(both).toEqual([0, 1])
-    expect<boolean>(third.isFenced).toBe(true)
-    expect<boolean>(first.isFenced).toBe(false)
+    expect<boolean>(third.members.isFenced).toBe(true)
+    expect<boolean>(first.members.isFenced).toBe(false)
     await first.close()
     await third.close()
   })

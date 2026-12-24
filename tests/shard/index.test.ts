@@ -15,6 +15,7 @@ import {
   ShardMap,
   ShardStoppedError,
 } from '../../src/shard/index.ts'
+import { LinkHandoff } from '../../src/shard/link/handoff/index.ts'
 import { type LogEntry, MemoryLogger } from '../fixtures/logger/index.ts'
 import { caught } from '../fixtures/rejection/index.ts'
 import { TestPorts } from '../fixtures/ports/index.ts'
@@ -166,22 +167,23 @@ describe('ShardLink', (): void => {
     const second = await ShardLink.open({ id: 1, peers })
     const heard: string[] = []
     const lost: number[] = []
-    second
-      .on('note', (data: unknown): void => {
-        heard.push(String(data))
-      })
-      .onRelay((topic: string, bytes: Uint8Array, from: number): void => {
+    second.on('note', (data: unknown): void => {
+      heard.push(String(data))
+    })
+    second.bytes.onRelay(
+      (topic: string, bytes: Uint8Array, from: number): void => {
         heard.push(
           `${topic} ${new TextDecoder().decode(bytes)} ${String(from)}`,
         )
-      })
-    first.watch((shard: number): void => {
+      },
+    )
+    first.events.on('lost', (shard: number): void => {
       lost.push(shard)
     })
 
     const sent = first.send(1, 'note', 'one')
-    first.relay([1], 'forest', new TextEncoder().encode('two'))
-    first.relay([1], 'forest', new Uint8Array(2000).fill(51))
+    first.bytes.relay([1], 'forest', new TextEncoder().encode('two'))
+    first.bytes.relay([1], 'forest', new Uint8Array(2000).fill(51))
     first.send(1, 'note', 'four')
     while (heard.length < 4) await Bun.sleep(5)
 
@@ -219,41 +221,40 @@ describe('ShardLink', (): void => {
     const heard: string[] = []
     const lost: number[] = []
     const text = (bytes: Uint8Array): string => new TextDecoder().decode(bytes)
-    second
-      .on('note', (data: unknown): void => {
-        heard.push(String(data))
-      })
-      .onRelay((topic: string, bytes: Uint8Array): void => {
-        heard.push(`relay ${topic} ${text(bytes)}`)
-      })
-      .onBytes('up', (bytes: Uint8Array, from: number): void => {
-        heard.push(`up ${text(bytes)} ${String(from)}`)
-      })
-      .onBytes('down', (bytes: Uint8Array, from: number): void => {
-        heard.push(`down ${text(bytes)} ${String(from)}`)
-      })
-    first.watch((shard: number): void => {
+    second.on('note', (data: unknown): void => {
+      heard.push(String(data))
+    })
+    second.bytes.onRelay((topic: string, bytes: Uint8Array): void => {
+      heard.push(`relay ${topic} ${text(bytes)}`)
+    })
+    second.bytes.on('up', (bytes: Uint8Array, from: number): void => {
+      heard.push(`up ${text(bytes)} ${String(from)}`)
+    })
+    second.bytes.on('down', (bytes: Uint8Array, from: number): void => {
+      heard.push(`down ${text(bytes)} ${String(from)}`)
+    })
+    first.events.on('lost', (shard: number): void => {
       lost.push(shard)
     })
 
     const sent = [
       first.send(1, 'note', 'one'),
-      first.sendBytes(1, 'up', new TextEncoder().encode('two')),
-      first.sendBytes(1, 'down', new Uint8Array(3000).fill(51)),
+      first.bytes.send(1, 'up', new TextEncoder().encode('two')),
+      first.bytes.send(1, 'down', new Uint8Array(3000).fill(51)),
     ]
-    first.relay([1], 'up?', new TextEncoder().encode('four'))
+    first.bytes.relay([1], 'up?', new TextEncoder().encode('four'))
     first.send(1, 'note', 'five')
-    second.sendBytes(1, 'up', new TextEncoder().encode('six'))
+    second.bytes.send(1, 'up', new TextEncoder().encode('six'))
     while (heard.length < 6) await Bun.sleep(5)
 
-    second.offBytes('up')
-    first.sendBytes(1, 'up', new TextEncoder().encode('seven'))
+    second.bytes.off('up')
+    first.bytes.send(1, 'up', new TextEncoder().encode('seven'))
     first.send(1, 'note', 'eight')
     while (heard.length < 8) await Bun.sleep(5)
 
     await second.close()
     while (lost.length === 0) await Bun.sleep(5)
-    const dropped = first.sendBytes(1, 'up', new Uint8Array(1))
+    const dropped = first.bytes.send(1, 'up', new Uint8Array(1))
 
     expect<string[]>(heard).toEqual([
       'up six 1',
@@ -268,7 +269,7 @@ describe('ShardLink', (): void => {
     expect<boolean[]>([...sent, dropped]).toEqual([true, true, true, false])
     expect<number>(first.stats.shed).toBe(1)
     expect<() => boolean>((): boolean =>
-      first.sendBytes(1, 'up', new Uint8Array(64 * 1024 * 1024)),
+      first.bytes.send(1, 'up', new Uint8Array(64 * 1024 * 1024)),
     ).toThrow('Message is too large')
     await first.close()
   })
@@ -310,28 +311,57 @@ describe('ShardLink', (): void => {
     const player = { name: 'ana', level: 7 }
     const sent = { name: 'ana', level: 7 }
 
-    const claimed = old.handoff(1, player)
-    const waiting = old.handoff(1, player)
-    const orphan = orphaned.handoff(1, player)
-    const drained = old.drain()
+    const claimed = old.handoffs.start(1, player)
+    const waiting = old.handoffs.start(1, player)
+    const orphan = orphaned.handoffs.start(1, player)
+    const drained = old.handoffs.drain()
     player.level = 8
 
-    expect<typeof player | null>(await orphaned.claim(claimed)).toBeNull()
+    expect<typeof player | null>(
+      await orphaned.handoffs.claim(claimed),
+    ).toBeNull()
     await orphaned.close()
-    expect<typeof player | null>(await fresh.claim(claimed)).toEqual(sent)
-    expect<typeof player | null>(await fresh.claim(claimed)).toBeNull()
-    expect<typeof player | null>(await old.recall(claimed)).toBeNull()
-    expect<typeof player | null>(await old.recall(waiting)).toEqual(sent)
-    expect<typeof player | null>(await fresh.claim(waiting)).toBeNull()
-    expect<string>((await caught(fresh.claim(orphan))).message).toBe(
+    expect<typeof player | null>(await fresh.handoffs.claim(claimed)).toEqual(
+      sent,
+    )
+    expect<typeof player | null>(await fresh.handoffs.claim(claimed)).toBeNull()
+    expect<typeof player | null>(await old.handoffs.recall(claimed)).toBeNull()
+    expect<typeof player | null>(await old.handoffs.recall(waiting)).toEqual(
+      sent,
+    )
+    expect<typeof player | null>(await fresh.handoffs.claim(waiting)).toBeNull()
+    expect<string>((await caught(fresh.handoffs.claim(orphan))).message).toBe(
       'Shard is down',
     )
-    expect<() => string>(() => old.handoff(1, Symbol('ana'))).toThrow(
+    expect<() => string>(() => old.handoffs.start(1, Symbol('ana'))).toThrow(
       'State is invalid',
     )
     await drained
     await old.close()
     await fresh.close()
+  })
+
+  test('finds sessions on other shards', async (): Promise<void> => {
+    const base = await new TestPorts().take()
+    const peers = [
+      { hostname: '127.0.0.1', port: base },
+      { hostname: '127.0.0.1', port: base + 1 },
+    ]
+    const owner = await ShardLink.open({ id: 0, peers })
+    const other = await ShardLink.open({ id: 1, peers })
+
+    owner.sessions.add('0.ana')
+    expect<boolean>(await other.sessions.isOn(0, '0.ana')).toBe(true)
+    expect<boolean>(await other.sessions.isOn(0, '0.bob')).toBe(false)
+
+    expect<boolean>(owner.sessions.delete('0.ana')).toBe(true)
+    expect<boolean>(await other.sessions.isOn(0, '0.ana')).toBe(false)
+
+    await owner.close()
+    expect<string>(
+      (await caught(other.sessions.isOn(0, '0.ana'))).message,
+    ).toBe('Shard is down')
+    await other.close()
   })
 
   test('takes a player back once the shard that took them is replaced', async (): Promise<void> => {
@@ -344,27 +374,24 @@ describe('ShardLink', (): void => {
     const taker = await ShardLink.open({ id: 1, peers })
     const player = { name: 'ana', level: 7 }
 
-    const kept = old.handoff(1, player)
-    const lost = old.handoff(1, player)
-    const stuck = old.handoff(1, player)
-    await taker.claim<typeof player>(kept)
+    const kept = old.handoffs.start(1, player)
+    const lost = old.handoffs.start(1, player)
+    const stuck = old.handoffs.start(1, player)
+    await taker.handoffs.claim<typeof player>(kept)
     for (const token of [lost, stuck]) {
-      old.deliver({
-        kind: 'request',
-        from: 1,
-        to: 0,
-        topic: ShardLink.claimTopic,
-        id: 0,
-        data: { token, instance: 'dead' },
-        error: null,
+      await taker.request<unknown>(0, LinkHandoff.claimTopic, {
+        token,
+        instance: 'dead',
       })
     }
 
-    expect<typeof player | null>(await old.recall(kept)).toBeNull()
-    expect<typeof player | null>(await old.recall(lost)).toEqual(player)
-    expect<typeof player | null>(await old.recall(lost)).toBeNull()
+    expect<typeof player | null>(await old.handoffs.recall(kept)).toBeNull()
+    expect<typeof player | null>(await old.handoffs.recall(lost)).toEqual(
+      player,
+    )
+    expect<typeof player | null>(await old.handoffs.recall(lost)).toBeNull()
     await taker.close()
-    expect<string>((await caught(old.recall(stuck))).message).toBe(
+    expect<string>((await caught(old.handoffs.recall(stuck))).message).toBe(
       'Shard is down',
     )
     await old.close()
@@ -411,9 +438,9 @@ describe('ShardLink', (): void => {
     const forged = await caught(wrong.request<number>(0, 'add', 1))
     const blank = await caught(ShardLink.open({ secret: '' }))
     const bare = await caught(open.request<number>(0, 'add', 1))
-    const token = second.handoff(0, { name: 'ana' })
-    await first.claim<object>(token)
-    await second.drain()
+    const token = second.handoffs.start(0, { name: 'ana' })
+    await first.handoffs.claim<object>(token)
+    await second.handoffs.drain()
 
     expect<number>(answer).toBe(2)
     expect<string>(forged.message).toBe('Secret does not match')
@@ -523,7 +550,7 @@ describe('ShardLink', (): void => {
       const first = await ShardLink.open({ id: 0, peers, ...options })
       const second = await ShardLink.open({ id: 1, peers, ...options })
       const heard: number[] = []
-      second.onBytes('blob', (bytes: Uint8Array): void => {
+      second.bytes.on('blob', (bytes: Uint8Array): void => {
         heard.push(
           bytes.every((value: number): boolean => value === 7)
             ? bytes.length
@@ -532,7 +559,7 @@ describe('ShardLink', (): void => {
       })
 
       for (const size of sizes) {
-        first.sendBytes(1, 'blob', new Uint8Array(size).fill(7))
+        first.bytes.send(1, 'blob', new Uint8Array(size).fill(7))
       }
 
       while (heard.length < sizes.length) await Bun.sleep(5)
@@ -589,7 +616,7 @@ describe('ShardLink', (): void => {
     await first.request<number>(1, 'missing', null).catch((): null => null)
 
     first.send(1, 'note', 'last')
-    first.sendBytes(1, 'blob', new Uint8Array(4))
+    first.bytes.send(1, 'blob', new Uint8Array(4))
     await first.close()
     while (heard.length === 0) await Bun.sleep(5)
 

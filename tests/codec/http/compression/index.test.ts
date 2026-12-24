@@ -5,7 +5,7 @@ import {
   OutboundHandlerAdapter,
   type HandlerContext,
 } from '../../../../src/channel/index.ts'
-import { DecoderError } from '../../../../src/codec/error/index.ts'
+import { DecoderError } from '../../../../src/error/index.ts'
 import {
   FullHttpRequest,
   FullHttpResponse,

@@ -1,7 +1,7 @@
 import { isIPv4, isIPv6 } from 'node:net'
 
 import type { ByteBuf } from '../../../buffer/index.ts'
-import { DecoderError } from '../../error/index.ts'
+import { DecoderError } from '../../../error/index.ts'
 import type { ParsedProxyHeader } from '../parsed/index.ts'
 
 /**

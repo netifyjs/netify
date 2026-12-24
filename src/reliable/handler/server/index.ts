@@ -19,7 +19,7 @@ import {
   keySize,
   protocolVersion,
 } from '../../packet/index.ts'
-import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerEngine, ReliablePeer } from '../../peer/index.ts'
 import type { PeerRegistry } from '../../registry/index.ts'
 import { Terms } from '../../terms/index.ts'
 import type { HandlerCounters } from '../counters/index.ts'
@@ -277,14 +277,14 @@ export class ServerHandshake implements Handshake {
       return
     }
 
-    const peer = this.factory.create(
+    const engine = this.factory.create(
       sender,
       session,
       salt,
       this.terms.meet(theirs),
       cipher,
     )
-    this.admit(context, peer, existing, now)
+    this.admit(context, engine, existing, now)
   }
 
   /**
@@ -319,7 +319,7 @@ export class ServerHandshake implements Handshake {
     bytes: Uint8Array,
     sender: PacketAddress,
     theirs: Terms,
-    existing: ReliablePeer | undefined,
+    existing: PeerEngine | undefined,
   ): number {
     const settings = this.settings
     const encrypted = ((bytes[ConnectField.flags] ?? 0) & encryptFlag) !== 0
@@ -374,34 +374,34 @@ export class ServerHandshake implements Handshake {
   /**
    * Lets a checked client in, replacing an old session from the same address
    * @param context pipeline slot to reply from
-   * @param peer the new peer
+   * @param engine the new peer
    * @param existing the old peer at that address, or undefined
    * @param now current time in ms
    */
   private admit(
     context: HandlerContext,
-    peer: ReliablePeer,
-    existing: ReliablePeer | undefined,
+    engine: PeerEngine,
+    existing: PeerEngine | undefined,
     now: number,
   ): void {
     if (existing !== undefined) this.lifecycle.drop(context, existing, 'closed')
-    this.lifecycle.open(peer, now)
-    this.sendAccept(context, peer)
-    this.lifecycle.announce(context, peer)
+    this.lifecycle.open(engine, now)
+    this.sendAccept(context, engine)
+    this.lifecycle.announce(context, engine)
   }
 
   /**
    * Sends the server's accept packet
    * @param context pipeline slot to reply from
-   * @param peer the new peer
+   * @param engine the new peer
    */
-  private sendAccept(context: HandlerContext, peer: ReliablePeer): void {
+  private sendAccept(context: HandlerContext, engine: PeerEngine): void {
     const publicKey = this.settings.encryption?.exchange.publicKey ?? null
 
     this.transport.emit(
       context,
-      acceptPacket(peer.salt, peer.session, publicKey, this.terms),
-      peer.address,
+      acceptPacket(engine.salt, engine.session, publicKey, this.terms),
+      engine.address,
     )
     context.flush()
   }

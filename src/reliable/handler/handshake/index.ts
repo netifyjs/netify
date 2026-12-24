@@ -1,6 +1,6 @@
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import type { PacketAddress } from '../../../udp/packet/index.ts'
-import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerEngine, ReliablePeer } from '../../peer/index.ts'
 
 /**
  * One role's side of getting connected
@@ -9,7 +9,7 @@ export type Handshake = {
   /**
    * The only peer to listen to, or null
    */
-  readonly server: ReliablePeer | null
+  readonly server: PeerEngine | null
 
   /**
    * Settles once connected to a server

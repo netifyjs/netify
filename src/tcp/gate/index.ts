@@ -1,4 +1,4 @@
-import { Admission } from '../admission/index.ts'
+import { Admission } from '../../admission/index.ts'
 import type { DispatcherEvents } from '../dispatcher/index.ts'
 import type { ServerOptions } from '../server/bootstrap/index.ts'
 

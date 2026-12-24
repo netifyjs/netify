@@ -4,11 +4,11 @@ import { ByteBuf } from '../../../src/buffer/index.ts'
 import type { HandlerContext } from '../../../src/channel/index.ts'
 import {
   BinaryCodec,
-  EncoderError,
   MessageToMessageDecoder,
   MessageToMessageEncoder,
   StringEncoder,
 } from '../../../src/codec/index.ts'
+import { EncoderError } from '../../../src/error/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 /**

@@ -1,7 +1,7 @@
 import type { ByteBuf } from '../../../../buffer/index.ts'
 import { RuntimeBytesHelper } from '../../../../runtime/bytes/index.ts'
 import type { RuntimeBytes } from '../../../../runtime/types/index.ts'
-import { DecoderError } from '../../../error/index.ts'
+import { DecoderError } from '../../../../error/index.ts'
 import { HttpHeaders } from '../../headers/index.ts'
 import { HttpResponseStatus } from '../../status/index.ts'
 import { HttpDecoderError } from '../error/index.ts'

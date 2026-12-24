@@ -4,7 +4,7 @@ import {
   KeyExchange,
   Lane,
   Receipt,
-  ReliablePeer,
+  PeerEngine,
   SendQueueFullError,
   type PeerOptions,
   type ReliableMessage,
@@ -19,8 +19,8 @@ type Loss = (bytes: Uint8Array) => boolean
  * A connected peer with the handler's defaults
  * @param options settings to change
  */
-const peerOf = (options: Partial<PeerOptions> = {}): ReliablePeer => {
-  const peer = new ReliablePeer(
+const peerOf = (options: Partial<PeerOptions> = {}): PeerEngine => {
+  const peer = new PeerEngine(
     {
       address: { hostname: '127.0.0.1', port: 1 },
       session: 1,
@@ -52,8 +52,8 @@ const peerOf = (options: Partial<PeerOptions> = {}): ReliablePeer => {
  * @param lost what the network drops
  */
 const transfer = (
-  sender: ReliablePeer,
-  receiver: ReliablePeer,
+  sender: PeerEngine,
+  receiver: PeerEngine,
   lost: Loss,
 ): ReliableMessage[] => {
   const delivered: ReliableMessage[] = []
@@ -143,8 +143,8 @@ type Crossing = {
  * @param link what's in between
  */
 const cross = (
-  sender: ReliablePeer,
-  receiver: ReliablePeer,
+  sender: PeerEngine,
+  receiver: PeerEngine,
   link: Link,
 ): Crossing => {
   const delivered: ReliableMessage[] = []
@@ -201,7 +201,7 @@ const cross = (
   }
 }
 
-describe('ReliablePeer', (): void => {
+describe('PeerEngine', (): void => {
   test('never acks a turned away message and backs off on a dark path', (): void => {
     const sender = peerOf()
     let drops = 0

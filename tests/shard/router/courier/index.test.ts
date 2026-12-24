@@ -7,6 +7,7 @@ import {
 } from '../../../../src/index.ts'
 import { RouteCourier } from '../../../../src/shard/router/courier/index.ts'
 import type { RouteOwners } from '../../../../src/shard/router/owners/index.ts'
+import type { RouteTally } from '../../../../src/shard/router/tally/index.ts'
 import { RouteWire } from '../../../../src/shard/router/wire/index.ts'
 import { MemoryLogger } from '../../../fixtures/logger/index.ts'
 import { LocalShards } from '../../../fixtures/shards/index.ts'
@@ -102,15 +103,11 @@ describe('RouteCourier', (): void => {
       /**
        * Claims peer 1 is connected
        */
-      has: (): boolean => true,
+      members: { has: (): boolean => true },
       /**
        * Succeeds on normal forward
        */
       send: (): boolean => true,
-      /**
-       * Succeeds on local redelivery
-       */
-      deliver: (): void => undefined,
     } as unknown as ShardLink
 
     const fakeOwners = {
@@ -132,10 +129,22 @@ describe('RouteCourier', (): void => {
       },
     } as unknown as RouteOwners
 
+    const tally: RouteTally = {
+      asked: 0,
+      answered: 0,
+      retries: 0,
+      failures: 0,
+      sent: 0,
+      received: 0,
+      dropped: 0,
+      scattered: 0,
+    }
+
     const courier = new RouteCourier(
       fakeLink,
       new RouteWire('netify:route:'),
       fakeOwners,
+      tally,
       logger,
     )
     courier.register('note', (): void => undefined)
@@ -153,6 +162,8 @@ describe('RouteCourier', (): void => {
     )
     expect<unknown>(logger.entries[0]?.fields['topic']).toBe('note')
     expect<unknown>(logger.entries[0]?.fields['from']).toBe(2)
+    expect<number>(courier.waiting).toBe(4096)
+    expect<number>(tally.dropped).toBe(4)
 
     gate.resolve(undefined)
     await Bun.sleep(10)

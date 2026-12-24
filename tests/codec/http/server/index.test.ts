@@ -98,7 +98,7 @@ describe('HttpServerCodec', (): void => {
         /**
          * Short enough to wait out
          */
-        headerTimeout: 50,
+        headerTimeout: 200,
       })
     const slow = new Harness(quick())
     const slowChunk = new Harness(quick())
@@ -115,7 +115,7 @@ describe('HttpServerCodec', (): void => {
     await prompt.feed('GET /one HTTP/1.1\r\nHo')
     await Bun.sleep(5)
     await prompt.feed('st: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n')
-    await Bun.sleep(150)
+    await Bun.sleep(450)
 
     expect<string>(slow.transport.text()).toBe(refusal('408 Request Timeout'))
     expect<boolean>(slow.transport.ended).toBe(true)

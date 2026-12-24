@@ -1,4 +1,7 @@
 import type { Channel } from '../../../channel/index.ts'
+import { ChannelProbe } from '../../../inspection/channel/index.ts'
+import type { ConnectionTransport } from '../../../inspection/connection/index.ts'
+import { ListenerProbe } from '../../../inspection/listener/index.ts'
 import { ShutdownEvent } from '../../../channel/shutdown/index.ts'
 import type { RuntimeTlsOptions } from '../../../runtime/types/index.ts'
 import type { DrainOptions } from '../drain/index.ts'
@@ -33,6 +36,16 @@ export type ServerChannelOptions = {
    * Swaps TLS settings for future connections
    */
   readonly reloadTls?: (tls: RuntimeTlsOptions) => void | Promise<void>
+
+  /**
+   * What to call a connection, or null for its address
+   */
+  readonly nameOf?: (channel: Channel) => string | null
+
+  /**
+   * How clients connect to it, tcp by default
+   */
+  readonly transport?: 'tcp' | 'websocket'
 }
 
 /**
@@ -70,6 +83,16 @@ export class ServerChannel {
    * Connections still open
    */
   private readonly children: ReadonlySet<Channel>
+
+  /**
+   * What to call a connection, or null
+   */
+  private readonly namer: ((channel: Channel) => string | null) | null
+
+  /**
+   * How clients connect to it
+   */
+  private readonly transport: 'tcp' | 'websocket'
 
   /**
    * Resolves closed
@@ -112,6 +135,8 @@ export class ServerChannel {
     this.children = children
     this.stop = stop
     this.tlsReloader = options.reloadTls ?? null
+    this.namer = options.nameOf ?? null
+    this.transport = options.transport ?? 'tcp'
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
     this.stopped = false
@@ -171,6 +196,41 @@ export class ServerChannel {
    */
   public get channels(): readonly Channel[] {
     return [...this.children]
+  }
+
+  /**
+   * Looks at every connection up close
+   */
+  public probe(): ListenerProbe<Channel> {
+    const { bound, namer } = this
+    const transport = 'unix' in bound ? 'unix' : this.transport
+
+    return new ListenerProbe<Channel>({
+      transport,
+      address:
+        'unix' in bound
+          ? bound.unix
+          : ListenerProbe.join(bound.hostname, bound.port),
+      list: (): Iterable<Channel> => this.children,
+      build: (channel: Channel, isNew: boolean): ChannelProbe =>
+        this.examine(channel, transport, namer, isNew),
+    })
+  }
+
+  /**
+   * Puts a connection under the glass
+   * @param channel the connection
+   * @param transport how it gets here
+   * @param namer what to call it, or null
+   * @param isNew whether it connected since the last look
+   */
+  protected examine(
+    channel: Channel,
+    transport: ConnectionTransport,
+    namer: ((channel: Channel) => string | null) | null,
+    isNew: boolean,
+  ): ChannelProbe {
+    return new ChannelProbe(channel, transport, namer, isNew)
   }
 
   /**

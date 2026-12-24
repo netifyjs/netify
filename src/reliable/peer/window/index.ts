@@ -1,4 +1,4 @@
-import type { PeerOptions } from '../peer/index.ts'
+import type { PeerOptions } from '../engine/index.ts'
 import type { PeerRtt } from '../rtt/index.ts'
 
 /**

@@ -3,7 +3,7 @@ import { BufferText } from '../../../buffer/text/index.ts'
 import { SendQueueFullError } from '../../full/index.ts'
 import { Lane, type LaneLimits, type LaneOptions } from '../../lane/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
-import type { PeerOptions } from '../peer/index.ts'
+import type { PeerOptions } from '../engine/index.ts'
 
 /**
  * Lane collection, send priority ordering and outbound fragmentation for one peer

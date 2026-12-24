@@ -21,6 +21,11 @@ export type NativeBunServer<T> = {
   stop(closeActiveConnections?: boolean): void
 
   /**
+   * Lets the process exit while the server is still open
+   */
+  unref(): void
+
+  /**
    * Publishes to all subscribers of a topic
    * @param topic topic name
    * @param message payload to publish

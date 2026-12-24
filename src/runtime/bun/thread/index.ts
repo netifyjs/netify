@@ -1,3 +1,4 @@
+import { RuntimePreload } from '../../preload/index.ts'
 import type { RuntimeThreadOptions } from '../../types/process/options/index.ts'
 import type { RuntimeThread } from '../../types/process/thread/index.ts'
 import type { BunWorkerErrorEvent } from '../native/error/index.ts'
@@ -33,7 +34,9 @@ export class BunThreadAdapter implements RuntimeThread {
       throw new Error('Worker threads are not available')
     }
 
+    const preload = RuntimePreload.shared.path
     const workerOptions: Record<string, unknown> = {}
+    if (preload !== null) workerOptions['preload'] = [preload]
     if (options.env !== undefined) workerOptions['env'] = options.env
     if (options.argv !== undefined) workerOptions['argv'] = [...options.argv]
 

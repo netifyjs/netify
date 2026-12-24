@@ -1,6 +1,7 @@
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import type { RouteOwners } from '../owners/index.ts'
+import type { RouteTally } from '../tally/index.ts'
 import { RouteWire } from '../wire/index.ts'
 
 /**
@@ -41,6 +42,11 @@ export class RouteCourier {
   private readonly owners: RouteOwners
 
   /**
+   * Keeps count of what goes through
+   */
+  private readonly tally: RouteTally
+
+  /**
    * Hears about dropped or failed routed messages
    */
   private readonly logger: Logger
@@ -69,22 +75,32 @@ export class RouteCourier {
    * @param link inter-shard transport link
    * @param wire topic formatting and wire envelope helper
    * @param owners looks up who owns a key
+   * @param tally keeps count of what goes through
    * @param logger hears about dropped or failed routed messages
    */
   public constructor(
     link: ShardLink,
     wire: RouteWire,
     owners: RouteOwners,
+    tally: RouteTally,
     logger: Logger = new ConsoleLogger(),
   ) {
     this.link = link
     this.wire = wire
     this.owners = owners
+    this.tally = tally
     this.logger = logger
     this.listeners = new Map<string, RouteListener>()
     this.held = 0
     this.full = false
     this.closed = false
+  }
+
+  /**
+   * Messages waiting for moving slots
+   */
+  public get waiting(): number {
+    return this.held
   }
 
   /**
@@ -110,6 +126,8 @@ export class RouteCourier {
               this.logger.warn({ topic, from }, 'Routed hold queue is full')
             }
 
+            this.tally.dropped += 1
+
             return
           }
 
@@ -118,6 +136,7 @@ export class RouteCourier {
           return
         }
 
+        this.tally.received += 1
         listener(data, RouteWire.senderOf(payload) ?? from, String(key))
       },
     )
@@ -144,11 +163,11 @@ export class RouteCourier {
         return true
       }
 
-      this.listeners.get(topic)?.(data, this.link.id, String(key))
+      this.deliver(topic, data, this.link.id, key)
       return true
     }
 
-    if (!this.link.has(owner)) return false
+    if (!this.link.members.has(owner)) return false
 
     return this.link.send(owner, this.wire.sendTopic(topic), [key, data])
   }
@@ -167,6 +186,26 @@ export class RouteCourier {
   }
 
   /**
+   * Hands a message to its listener here
+   * @param topic routed topic name
+   * @param data message payload
+   * @param from the shard it came from
+   * @param key routing key
+   */
+  private deliver(
+    topic: string,
+    data: unknown,
+    from: number,
+    key: string | number,
+  ): void {
+    const listener = this.listeners.get(topic)
+    if (listener === undefined) return
+
+    this.tally.received += 1
+    listener(data, from, String(key))
+  }
+
+  /**
    * Delivers a message whose slot is moving, or passes it on once
    * @param topic routed topic name
    * @param payload what came in
@@ -182,28 +221,19 @@ export class RouteCourier {
       await this.owners.settled(key, null)
       if (this.closed || !this.link.isOpen) return
 
-      const name = this.wire.sendTopic(topic)
       const owner = this.owners.ownerOf(key)
-      if (owner === null) return
-
-      if (owner === this.link.id) {
-        if (this.owners.isAway(key)) return
-
-        this.link.deliver({
-          kind: 'send',
-          from,
-          to: owner,
-          topic: name,
-          id: 0,
-          data: payload,
-          error: null,
-        })
+      if (owner === this.link.id && !this.owners.isAway(key)) {
+        this.deliver(topic, data, RouteWire.senderOf(payload) ?? from, key)
         return
       }
 
-      if (RouteWire.senderOf(payload) === null && this.link.has(owner)) {
-        this.link.send(owner, name, [key, data, from])
-      }
+      const isPassed =
+        owner !== null &&
+        owner !== this.link.id &&
+        RouteWire.senderOf(payload) === null &&
+        this.link.members.has(owner) &&
+        this.link.send(owner, this.wire.sendTopic(topic), [key, data, from])
+      if (!isPassed) this.tally.dropped += 1
     } catch (err) {
       this.logger.warn({ err, topic, from }, 'Routed redirect failed')
     } finally {

@@ -5,6 +5,7 @@ import {
   SlowConsumerGuard,
   type SlowConsumerOptions,
 } from '../../../channel/group/slow/index.ts'
+import { News } from '../../../news/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import { LocalSubscriptions } from '../local/index.ts'
 import { RemoteDirectory } from '../remote/index.ts'
@@ -140,7 +141,7 @@ export class Gateway {
    * @param options gateway settings
    */
   public constructor(link: ShardLink, options: GatewayOptions = {}) {
-    if (link.relays) throw new Error('Link already has a gateway')
+    if (link.bytes.relays) throw new Error('Link already has a gateway')
 
     const reason = Gateway.refusal(options)
     if (reason !== null) throw new RangeError(reason)
@@ -177,6 +178,8 @@ export class Gateway {
         this.deliver(topic, bytes)
       },
     )
+
+    News.shared.gateway(this)
   }
 
   /**
@@ -252,12 +255,12 @@ export class Gateway {
 
     if (targets.length > 0) {
       if (members === null) {
-        this.link.relay(targets, topic, Gateway.viewOf(bytes))
+        this.link.bytes.relay(targets, topic, Gateway.viewOf(bytes))
         return 0
       }
 
       const payload = Gateway.copyOf(bytes)
-      this.link.relay(targets, topic, payload)
+      this.link.bytes.relay(targets, topic, payload)
       return this.deliverTo(members, payload)
     }
 

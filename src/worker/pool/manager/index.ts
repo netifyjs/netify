@@ -2,6 +2,7 @@ import type { Transferable } from 'node:worker_threads'
 
 import { RestartPolicy } from '../../../cluster/restart/index.ts'
 import { RingQueue } from '../../../buffer/queue/index.ts'
+import { News } from '../../../news/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeThread,
@@ -84,6 +85,11 @@ export type WorkerPoolStats = {
    * Jobs a thread is working on
    */
   readonly running: number
+
+  /**
+   * Threads up right now
+   */
+  readonly threads: number
 
   /**
    * Jobs still waiting for a thread
@@ -229,6 +235,8 @@ export class WorkerPool<I, O> {
       { length: count },
       (_: unknown, index: number): RuntimeThread => this.spawn(index),
     )
+
+    News.shared.pool<I, O>(this)
   }
 
   /**
@@ -280,6 +288,9 @@ export class WorkerPool<I, O> {
   public get stats(): WorkerPoolStats {
     return {
       running: this.jobs.size,
+      threads: this.workers.filter(
+        (worker: RuntimeThread | null): boolean => worker !== null,
+      ).length,
       queued: this.backlog.length,
       completed: this.completed,
       failed: this.failed,

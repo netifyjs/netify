@@ -4,7 +4,7 @@ import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
-import { DecoderError, EncoderError } from '../../error/index.ts'
+import { DecoderError, EncoderError } from '../../../error/index.ts'
 import type { CompressionAlgorithm } from '../algorithm/index.ts'
 import { ZstdFrameInspector } from '../zstd/index.ts'
 

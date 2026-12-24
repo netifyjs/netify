@@ -17,7 +17,7 @@ import {
   keySize,
   refuseSize,
 } from '../../packet/index.ts'
-import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerEngine, ReliablePeer } from '../../peer/index.ts'
 import type { PeerRegistry } from '../../registry/index.ts'
 import { Terms } from '../../terms/index.ts'
 import type { HandlerCounters } from '../counters/index.ts'
@@ -41,7 +41,7 @@ export class ClientHandshake implements Handshake {
   /**
    * The client's peer for the server, or null
    */
-  public server: ReliablePeer | null
+  public server: PeerEngine | null
 
   /**
    * Resolved handler settings
@@ -169,17 +169,17 @@ export class ClientHandshake implements Handshake {
     const server = this.settings.server
     if (server === null) return
 
-    const peer = this.factory.create(
+    const engine = this.factory.create(
       server,
       0,
       PeerFactory.random(),
       this.terms,
       null,
     )
-    this.server = peer
-    this.registry.add(peer)
+    this.server = engine
+    this.registry.add(engine)
     this.connectStartedAt = performance.now()
-    this.sendConnect(context, peer, this.connectStartedAt)
+    this.sendConnect(context, engine, this.connectStartedAt)
   }
 
   /**
@@ -233,10 +233,10 @@ export class ClientHandshake implements Handshake {
    * @param error what the socket reported
    */
   public interrupt(error: unknown): void {
-    const peer = this.server
-    if (peer?.state !== 'connecting') return
+    const engine = this.server
+    if (engine?.state !== 'connecting') return
 
-    this.fail(peer, new Error('Connect was not sent', { cause: error }))
+    this.fail(engine, new Error('Connect was not sent', { cause: error }))
   }
 
   /**
@@ -250,15 +250,15 @@ export class ClientHandshake implements Handshake {
     bytes: Uint8Array,
     now: number,
   ): void {
-    const peer = this.server
-    if (peer?.state !== 'connecting' || bytes.length < challengeSize) return
-    if (!isOurs(bytes) || readUint32(bytes, 5) !== peer.salt) {
+    const engine = this.server
+    if (engine?.state !== 'connecting' || bytes.length < challengeSize) return
+    if (!isOurs(bytes) || readUint32(bytes, 5) !== engine.salt) {
       return
     }
 
     this.cookieTime = readUint32(bytes, 9)
     this.cookie = bytes.slice(13, 13 + cookieSize)
-    this.sendConnect(context, peer, now)
+    this.sendConnect(context, engine, now)
   }
 
   /**
@@ -309,7 +309,7 @@ export class ClientHandshake implements Handshake {
       }
     }
 
-    const peer = this.factory.create(
+    const engine = this.factory.create(
       old.address,
       session,
       old.salt,
@@ -317,11 +317,11 @@ export class ClientHandshake implements Handshake {
       cipher,
     )
     this.lifecycle.forget(old)
-    this.lifecycle.open(peer, now)
-    this.server = peer
-    this.connecting.resolve(peer)
-    this.scheduler.schedule(peer)
-    this.lifecycle.announce(context, peer)
+    this.lifecycle.open(engine, now)
+    this.server = engine
+    this.connecting.resolve(engine.peer)
+    this.scheduler.schedule(engine)
+    this.lifecycle.announce(context, engine)
   }
 
   /**
@@ -329,37 +329,37 @@ export class ClientHandshake implements Handshake {
    * @param bytes the packet
    */
   private refused(bytes: Uint8Array): void {
-    const peer = this.server
-    if (peer?.state !== 'connecting') return
+    const engine = this.server
+    if (engine?.state !== 'connecting') return
     if (bytes.length < refuseSize || !isOurs(bytes)) {
       this.counters.malformed += 1
       return
     }
 
-    if (readUint32(bytes, 5) !== peer.salt) return
+    if (readUint32(bytes, 5) !== engine.salt) return
 
-    this.fail(peer, new Error(refusalMessage(bytes[9] ?? 0)))
+    this.fail(engine, new Error(refusalMessage(bytes[9] ?? 0)))
   }
 
   /**
    * Gives up on connecting, with the reason
-   * @param peer the client's peer for the server
+   * @param engine the client's peer for the server
    * @param error why it can't connect
    */
-  private fail(peer: ReliablePeer, error: Error): void {
-    this.lifecycle.forget(peer)
+  private fail(engine: PeerEngine, error: Error): void {
+    this.lifecycle.forget(engine)
     this.connecting.reject(error)
   }
 
   /**
    * Sends the padded connect packet
    * @param context pipeline slot to reply from
-   * @param peer the client's peer for the server
+   * @param engine the client's peer for the server
    * @param now current time in ms
    */
   private sendConnect(
     context: HandlerContext,
-    peer: ReliablePeer,
+    engine: PeerEngine,
     now: number,
   ): void {
     const publicKey = this.settings.encryption?.exchange.publicKey ?? null
@@ -368,13 +368,13 @@ export class ClientHandshake implements Handshake {
     this.transport.emit(
       context,
       connectPacket(
-        peer.salt,
+        engine.salt,
         this.cookieTime,
         this.cookie,
         publicKey,
         this.terms,
       ),
-      peer.address,
+      engine.address,
     )
     context.flush()
   }

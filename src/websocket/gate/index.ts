@@ -1,4 +1,4 @@
-import { Admission } from '../../tcp/admission/index.ts'
+import { Admission } from '../../admission/index.ts'
 import type {
   RuntimeHeadersInit,
   RuntimeWebSocketServer,

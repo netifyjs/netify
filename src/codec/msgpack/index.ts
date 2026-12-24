@@ -1,5 +1,5 @@
 import { BinaryCodec } from '../binary/index.ts'
-import { DecoderError } from '../error/decoder/index.ts'
+import { DecoderError } from '../../error/decoder/index.ts'
 
 /**
  * Packer shape needed by MessagePackCodec

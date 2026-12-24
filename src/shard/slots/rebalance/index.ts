@@ -157,7 +157,7 @@ export class SlotRebalance {
     }
 
     const loads = new Map<number, SlotLoad>()
-    for (const shard of this.state.link.members) {
+    for (const shard of this.state.link.members.ids) {
       if (this.state.draining.has(shard)) continue
 
       const at = this.reportedAt.get(shard)
@@ -171,7 +171,7 @@ export class SlotRebalance {
     const shifts = balancer.plan(loads, SlotRebalance.planLimit)
     if (shifts.length === 0) return
 
-    const staying = this.state.link.members.filter(
+    const staying = this.state.link.members.ids.filter(
       (shard: number): boolean => !this.state.draining.has(shard),
     )
     const pairs: number[] = []

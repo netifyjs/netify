@@ -186,7 +186,7 @@ export class LinkServer {
       })
     }
 
-    this.server = await bootstrap.childHandler(onChannel).bind(own)
+    this.server = await bootstrap.childHandler(onChannel).bindSilently(own)
     if ('unix' in own) chmodSync(own.unix, 0o600)
     this.socket = this.socketIdentity()
   }

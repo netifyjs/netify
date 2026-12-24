@@ -1,4 +1,4 @@
-import { DecoderError } from '../../../error/index.ts'
+import { DecoderError } from '../../../../error/index.ts'
 import type { HttpResponseStatus } from '../../status/index.ts'
 
 /**

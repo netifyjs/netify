@@ -1,5 +1,5 @@
 import type { PacketAddress } from '../../udp/packet/index.ts'
-import type { ReliablePeer } from '../peer/index.ts'
+import type { PeerEngine, ReliablePeer } from '../peer/index.ts'
 import { SubnetTally } from '../subnet/index.ts'
 
 /**
@@ -10,12 +10,17 @@ export class PeerRegistry {
   /**
    * Ports by host, then peers by port
    */
-  private readonly hosts: Map<string, Map<number, ReliablePeer>>
+  private readonly hosts: Map<string, Map<number, PeerEngine>>
 
   /**
    * Every peer, for walking them all
    */
-  private readonly all: Set<ReliablePeer>
+  private readonly all: Set<PeerEngine>
+
+  /**
+   * The same peers as users see them
+   */
+  private readonly known: Set<ReliablePeer>
 
   /**
    * Peer counts by host, or by /64 for IPv6
@@ -25,14 +30,15 @@ export class PeerRegistry {
   /**
    * The last peer found, packets tend to come in runs
    */
-  private last: ReliablePeer | null
+  private last: PeerEngine | null
 
   /**
    * Starts empty
    */
   public constructor() {
-    this.hosts = new Map<string, Map<number, ReliablePeer>>()
-    this.all = new Set<ReliablePeer>()
+    this.hosts = new Map<string, Map<number, PeerEngine>>()
+    this.all = new Set<PeerEngine>()
+    this.known = new Set<ReliablePeer>()
     this.subnets = new SubnetTally()
     this.last = null
   }
@@ -45,9 +51,16 @@ export class PeerRegistry {
   }
 
   /**
-   * Every peer
+   * Everyone known, as users see them
    */
   public get peers(): ReadonlySet<ReliablePeer> {
+    return this.known
+  }
+
+  /**
+   * Everyone known, for the handler
+   */
+  public get engines(): ReadonlySet<PeerEngine> {
     return this.all
   }
 
@@ -55,7 +68,7 @@ export class PeerRegistry {
    * The peer at an address, or undefined
    * @param address host and port
    */
-  public find(address: PacketAddress): ReliablePeer | undefined {
+  public find(address: PacketAddress): PeerEngine | undefined {
     const last = this.last
     if (
       last !== null &&
@@ -65,9 +78,9 @@ export class PeerRegistry {
       return last
     }
 
-    const peer = this.hosts.get(address.hostname)?.get(address.port)
-    if (peer !== undefined) this.last = peer
-    return peer
+    const engine = this.hosts.get(address.hostname)?.get(address.port)
+    if (engine !== undefined) this.last = engine
+    return engine
   }
 
   /**
@@ -80,36 +93,37 @@ export class PeerRegistry {
 
   /**
    * Adds a peer, replacing any at the same address
-   * @param peer the peer
+   * @param engine the peer
    */
-  public add(peer: ReliablePeer): void {
-    const { hostname, port } = peer.address
+  public add(engine: PeerEngine): void {
+    const { hostname, port } = engine.address
     let ports = this.hosts.get(hostname)
     if (ports === undefined) {
-      ports = new Map<number, ReliablePeer>()
+      ports = new Map<number, PeerEngine>()
       this.hosts.set(hostname, ports)
     }
 
     const old = ports.get(port)
     if (old !== undefined) this.forget(old)
-    ports.set(port, peer)
-    if (!this.all.has(peer)) this.subnets.add(hostname, 1)
-    this.all.add(peer)
-    this.last = peer
+    ports.set(port, engine)
+    if (!this.all.has(engine)) this.subnets.add(hostname, 1)
+    this.all.add(engine)
+    this.known.add(engine.peer)
+    this.last = engine
   }
 
   /**
    * Removes a peer if it's still the one at its address
-   * @param peer the peer
+   * @param engine the peer
    */
-  public remove(peer: ReliablePeer): void {
-    this.forget(peer)
-    if (this.last === peer) this.last = null
+  public remove(engine: PeerEngine): void {
+    this.forget(engine)
+    if (this.last === engine) this.last = null
 
-    const ports = this.hosts.get(peer.address.hostname)
-    if (ports?.get(peer.address.port) !== peer) return
-    ports.delete(peer.address.port)
-    if (ports.size === 0) this.hosts.delete(peer.address.hostname)
+    const ports = this.hosts.get(engine.address.hostname)
+    if (ports?.get(engine.address.port) !== engine) return
+    ports.delete(engine.address.port)
+    if (ports.size === 0) this.hosts.delete(engine.address.hostname)
   }
 
   /**
@@ -118,15 +132,19 @@ export class PeerRegistry {
   public clear(): void {
     this.hosts.clear()
     this.all.clear()
+    this.known.clear()
     this.subnets.clear()
     this.last = null
   }
 
   /**
    * Drops a peer from the walk and its subnet's count
-   * @param peer the peer
+   * @param engine the peer
    */
-  private forget(peer: ReliablePeer): void {
-    if (this.all.delete(peer)) this.subnets.add(peer.address.hostname, -1)
+  private forget(engine: PeerEngine): void {
+    if (!this.all.delete(engine)) return
+
+    this.known.delete(engine.peer)
+    this.subnets.add(engine.address.hostname, -1)
   }
 }

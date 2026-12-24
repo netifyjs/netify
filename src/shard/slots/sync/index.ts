@@ -70,7 +70,7 @@ export class SlotSync {
    * @param shard one that missed a message
    */
   public owe(shard: number): void {
-    if (!this.state.link.has(shard)) return
+    if (!this.state.link.members.has(shard)) return
     if ((this.owed.get(shard) ?? 0) > performance.now()) return
 
     this.owed.set(shard, performance.now() + SlotSync.retryDelay)

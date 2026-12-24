@@ -158,7 +158,7 @@ class RoomHandler extends InboundHandlerAdapter {
       message instanceof TextWebSocketFrame &&
       message.text() === 'flood'
     ) {
-      for (const index of range(50)) context.write(numbered(index, 65536))
+      for (const index of range(50)) context.write(numbered(index, LARGE))
       context.flush()
     } else if (message instanceof TextWebSocketFrame) {
       this.texts.push(message.text())
@@ -320,6 +320,16 @@ const peerFingerprint = (port: number): Promise<string> =>
   )
 
 /**
+ * Enough that fifty of them fill any socket
+ */
+const LARGE = 256 * 1024
+
+/**
+ * Lets a channel queue all fifty
+ */
+const ROOMY: ChannelOptions = { maxPendingBytes: 32 * 1024 * 1024 }
+
+/**
  * A message with its number in the first byte
  * @param index goes in the first byte
  * @param size bytes in the message
@@ -413,6 +423,17 @@ describe('WebSocketBootstrap', (): void => {
     ]).toEqual([1, 2, 3])
     expect<(string | ArrayBuffer)[]>(second.received).toEqual(['tick'])
     expect<string[]>(handler.uris).toEqual(['/game?id=1', '/game?id=1'])
+  })
+
+  test('knows who was connected after they left', async (): Promise<void> => {
+    const server = await start(new RoomHandler())
+    const { socket } = await connect(server.port)
+    await until((): boolean => server.connections === 1)
+    const [channel] = server.channels
+    socket.close()
+    await channel?.closed
+
+    expect(channel?.remoteAddress).toMatch(/127\.0\.0\.1|::1/)
   })
 
   test('checks the path, the upgrade hook and the connection limit', async (): Promise<void> => {
@@ -532,7 +553,8 @@ describe('WebSocketBootstrap', (): void => {
 
   test('queues in order instead of dropping when Bun backs up', async (): Promise<void> => {
     const handler = new RoomHandler()
-    const server = await start(handler, { backpressureLimit: 1024 })
+    const limits = { backpressureLimit: 1024 }
+    const server = await start(handler, limits, new MemoryLogger(), ROOMY)
     const { socket, received } = await connect(server.port)
 
     socket.send('flood')
@@ -542,14 +564,14 @@ describe('WebSocketBootstrap', (): void => {
     expect<number[]>(firstBytes(received)).toEqual(range(50))
     expect<boolean[]>(handler.writability).toEqual([false, true])
 
-    const lined = await start(new RoomHandler())
+    const lined = await start(new RoomHandler(), {}, new MemoryLogger(), ROOMY)
     const other = await connect(lined.port)
     await until((): boolean => lined.connections === 1)
     const [channel] = lined.channels
     if (channel === undefined) throw new Error('No channel')
     const group = new ChannelGroup().add(channel)
 
-    for (const index of range(50)) channel.write(numbered(index, 65536))
+    for (const index of range(50)) channel.write(numbered(index, LARGE))
     channel.flush()
     group.broadcast(new Uint8Array(0))
     group.broadcast(numbered(200, 1))
@@ -572,13 +594,18 @@ describe('WebSocketBootstrap', (): void => {
     ]
 
     for (const options of limits) {
-      const server = await start(new RoomHandler(), options)
+      const server = await start(
+        new RoomHandler(),
+        options,
+        new MemoryLogger(),
+        ROOMY,
+      )
       const { received } = await connect(server.port)
       await until((): boolean => server.subscriberCount('room') === 1)
       const [channel] = server.channels
       if (channel === undefined) throw new Error('No channel')
 
-      for (const index of range(50)) channel.write(numbered(index, 65536))
+      for (const index of range(50)) channel.write(numbered(index, LARGE))
       channel.flush()
       server.publish('room', numbered(100, 1))
       const writable = channel.isWritable
@@ -620,6 +647,51 @@ describe('WebSocketBootstrap', (): void => {
     expect<number>(channel.pendingBytes).toBe(0)
   })
 
+  test('holds publishes for the flush delay, in order with writes, joins and leaves', async (): Promise<void> => {
+    const server = await start(new RoomHandler(), {}, new MemoryLogger(), {
+      flushDelay: 40,
+    })
+    const first = await connect(server.port)
+    const second = await connect(server.port)
+    await until((): boolean => server.subscriberCount('room') === 2)
+    const [one, two] = server.channels
+    if (one === undefined || two === undefined) throw new Error('No channel')
+
+    const bytes = Uint8Array.of(1)
+    server.publish('room', bytes)
+    bytes[0] = 9
+    one.publish('room', Uint8Array.of(2))
+    two.unsubscribe('room')
+    one.writeAndFlush(Uint8Array.of(3))
+    server.publish('room', Uint8Array.of(4))
+    two.subscribe('room')
+    const subscribers = server.subscriberCount('room')
+    server.publish('room', Uint8Array.of(5))
+    await Bun.sleep(10)
+    const early = first.received.length + second.received.length
+    await until((): boolean => first.received.length === 4)
+    await until((): boolean => second.received.length === 3)
+
+    expect<number>(early).toBe(0)
+    expect<number>(subscribers).toBe(2)
+    expect<number[]>(firstBytes(first.received)).toEqual([1, 3, 4, 5])
+    expect<number[]>(firstBytes(second.received)).toEqual([1, 2, 5])
+  })
+
+  test('sends held publishes before a close', async (): Promise<void> => {
+    const server = await start(new RoomHandler(), {}, new MemoryLogger(), {
+      flushDelay: 1000,
+    })
+    const { received } = await connect(server.port)
+    await until((): boolean => server.subscriberCount('room') === 1)
+
+    server.publish('room', Uint8Array.of(1))
+    await server.channels[0]?.close()
+    await until((): boolean => received.length === 1)
+
+    expect<number[]>(firstBytes(received)).toEqual([1])
+  })
+
   test('pauses the socket while reads are paused', async (): Promise<void> => {
     const handler = new RoomHandler()
     handler.stalls = true
@@ -649,7 +721,7 @@ describe('WebSocketBootstrap', (): void => {
   })
 
   test('sends what is queued before closing and cuts a stalled socket', async (): Promise<void> => {
-    const server = await start(new RoomHandler())
+    const server = await start(new RoomHandler(), {}, new MemoryLogger(), ROOMY)
     const { socket, received } = await connect(server.port)
     await until((): boolean => server.connections === 1)
     const [channel] = server.channels
@@ -659,7 +731,7 @@ describe('WebSocketBootstrap', (): void => {
       code = event.code
     }
 
-    for (const index of range(50)) channel.write(numbered(index, 65536))
+    for (const index of range(50)) channel.write(numbered(index, LARGE))
     channel.flush()
     const queued = channel.pendingBytes
     await server.close()

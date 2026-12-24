@@ -3,10 +3,10 @@ import { describe, expect, test } from 'bun:test'
 import { ByteBuf } from '../../../src/buffer/index.ts'
 import {
   CompressionCodec,
-  DecoderError,
   LengthFieldBasedFrameDecoder,
   LengthFieldPrepender,
 } from '../../../src/codec/index.ts'
+import { DecoderError } from '../../../src/error/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 describe('CompressionCodec', (): void => {

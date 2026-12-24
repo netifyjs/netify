@@ -10,7 +10,7 @@ import {
   FileDiscovery,
   ShardLink,
 } from '../../../src/shard/index.ts'
-import { MemoryLogger } from '../../fixtures/logger/index.ts'
+import { MemoryLogger, type LogEntry } from '../../fixtures/logger/index.ts'
 import { caught } from '../../fixtures/rejection/index.ts'
 
 const folders: string[] = []
@@ -81,6 +81,10 @@ describe('Discovery', (): void => {
           })),
         ),
       )
+    const logger = new MemoryLogger()
+    const fail = (): void => {
+      throw new Error('Listener broke')
+    }
     const open = (id: number): Promise<ShardLink> =>
       ShardLink.open({
         id,
@@ -88,16 +92,19 @@ describe('Discovery', (): void => {
         address: { unix: sockets[id] ?? '' },
         secret: 'forest',
         refresh: 50,
-        logger: new MemoryLogger(),
+        logger,
       })
     await write(1)
     const first = await open(0)
     const joined: number[] = []
     const left: number[] = []
-    first.onJoin((shard: number): void => {
+    first.events.on('join', fail)
+    first.events.on('leave', fail)
+    first.events.on('close', fail)
+    first.events.on('join', (shard: number): void => {
       joined.push(shard)
     })
-    first.onLeave((shard: number): void => {
+    first.events.on('leave', (shard: number): void => {
       left.push(shard)
     })
     first.handle('name', (): string => 'first')
@@ -108,7 +115,7 @@ describe('Discovery', (): void => {
     await write(1)
     for (
       let attempt = 0;
-      attempt < 100 && (left.length === 0 || !second.isFenced);
+      attempt < 100 && (left.length === 0 || !second.members.isFenced);
       attempt++
     ) {
       await Bun.sleep(10)
@@ -117,9 +124,18 @@ describe('Discovery', (): void => {
     expect<string>(name).toBe('first')
     expect<number[]>(joined).toEqual([1])
     expect<number[]>(left).toEqual([1])
-    expect<readonly number[]>(first.members).toEqual([0])
-    expect<boolean>(second.isFenced).toBe(true)
+    expect<readonly number[]>(first.members.ids).toEqual([0])
+    expect<boolean>(second.members.isFenced).toBe(true)
+    first.sessions.add('a')
     await first.close()
     await second.close()
+
+    const failed = logger.entries.filter(
+      (entry: LogEntry): boolean => entry.message === 'Shard listener failed',
+    )
+    expect<number>(failed.length).toBe(3)
+    expect<number>(first.sessions.size).toBe(0)
+    const again = await open(0)
+    await again.close()
   })
 })

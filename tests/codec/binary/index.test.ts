@@ -3,11 +3,8 @@ import { describe, expect, test } from 'bun:test'
 import { Packr } from 'msgpackr'
 
 import { ByteBuf } from '../../../src/buffer/index.ts'
-import {
-  DecoderError,
-  MessagePackCodec,
-  ProtobufCodec,
-} from '../../../src/codec/index.ts'
+import { MessagePackCodec, ProtobufCodec } from '../../../src/codec/index.ts'
+import { DecoderError } from '../../../src/error/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 /**

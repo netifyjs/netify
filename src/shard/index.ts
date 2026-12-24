@@ -6,11 +6,20 @@ export { NoHandlerError } from './link/error/absent/index.ts'
 export { ShardDownError } from './link/error/down/index.ts'
 export { ShardStoppedError } from './link/error/stopped/index.ts'
 export type {
+  ShardConnection,
   ShardLinkOptions,
   ShardLinkStats,
+  ShardBytes,
   ShardBytesListener,
+  ShardEvents,
+  ShardHandoffs,
+  ShardMembers,
+  ShardSessions,
+  ShardRelay,
+  ShardWatcher,
   ShardListener,
   ShardClosed,
+  ShardEventMap,
   ShardFence,
   ShardMembership,
   ShardResponder,
@@ -43,6 +52,7 @@ export type {
   ScatterResult,
   ShardRouteOptions,
   ShardRouterOptions,
+  ShardRouterStats,
 } from './router/index.ts'
 export { ShardSlots, SlotBalancer, SlotTable } from './slots/index.ts'
 export type {

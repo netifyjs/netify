@@ -1,3 +1,4 @@
+import type { Channel } from '../../../channel/connection/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../../channel/handler/duplex/index.ts'
 import type { Outcome } from '../../../channel/handler/index.ts'
@@ -5,13 +6,20 @@ import {
   DatagramPacket,
   type PacketAddress,
 } from '../../../udp/packet/index.ts'
+import { ListenerProbe } from '../../../inspection/listener/index.ts'
+import type { ConnectionSplitter } from '../../../inspection/splitter/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { type KeyPair, KeyExchange } from '../../cipher/index.ts'
 import { readUint32 } from '../../handshake/index.ts'
 import type { LaneOptions } from '../../lane/index.ts'
 import { ReliableMessage } from '../../message/index.ts'
 import { PacketKind, dataHeaderSize } from '../../packet/index.ts'
-import { Receipt, type ReliablePeer } from '../../peer/index.ts'
+import {
+  Receipt,
+  type PeerEngine,
+  type ReliablePeer,
+} from '../../peer/index.ts'
+import { PeerProbe } from '../../probe/peer/index.ts'
 import { PeerRegistry } from '../../registry/index.ts'
 import { Terms } from '../../terms/index.ts'
 import { ClientHandshake } from '../client/index.ts'
@@ -133,6 +141,11 @@ export type ReliableOptions = {
   readonly admit?: (address: string) => boolean
 
   /**
+   * What to call a peer, or null for its address
+   */
+  readonly nameOf?: (peer: ReliablePeer) => string | null
+
+  /**
    * Inbound data packets per second allowed per peer, 0 for unlimited
    */
   readonly maxPacketsPerSecond?: number
@@ -152,7 +165,10 @@ export type ReliableOptions = {
  * Reliable UDP on a DatagramChannel, turns packets into ReliableMessages and back
  * @class
  */
-export class ReliableHandler extends DuplexHandlerAdapter {
+export class ReliableHandler
+  extends DuplexHandlerAdapter
+  implements ConnectionSplitter
+{
   /**
    * Reliable ordered on lane 0, unreliable on lane 1
    */
@@ -179,6 +195,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    * Drop and refusal counters
    */
   private readonly counters: HandlerCounters
+
+  /**
+   * What to call a peer, or null
+   */
+  private readonly namer: ((peer: ReliablePeer) => string | null) | null
 
   /**
    * Peers by address
@@ -237,6 +258,7 @@ export class ReliableHandler extends DuplexHandlerAdapter {
 
     this.settings = settings
     this.counters = new HandlerCounters()
+    this.namer = options.nameOf ?? null
     this.registry = new PeerRegistry()
     this.transport = new PacketTransport(settings.simulate)
     const wheel = new RestingWheel()
@@ -307,6 +329,30 @@ export class ReliableHandler extends DuplexHandlerAdapter {
    */
   public snapshot(): HandlerSnapshot {
     return this.counters.snapshot(this.registry.size)
+  }
+
+  /**
+   * Looks at every peer up close
+   * @param channel the channel it's on
+   * @param address where the channel listens
+   */
+  public probe(channel: Channel, address: string): ListenerProbe<ReliablePeer> {
+    const { namer, registry } = this
+    const handler =
+      channel.pipeline
+        .names()
+        .find((name): boolean => channel.pipeline.get(name) === this) ?? ''
+
+    return new ListenerProbe<ReliablePeer>({
+      transport: 'udp',
+      address,
+      list: (): Iterable<ReliablePeer> =>
+        [...registry.peers].filter(
+          ({ state }: ReliablePeer): boolean => state === 'connected',
+        ),
+      build: (peer: ReliablePeer, isNew: boolean): PeerProbe =>
+        new PeerProbe(peer, { channel, handler, namer, isNew }),
+    })
   }
 
   /**
@@ -438,11 +484,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
   public override close(context: HandlerContext): void {
     const now = performance.now()
 
-    for (const peer of this.registry.peers) {
-      if (peer.state !== 'connected') continue
+    for (const engine of this.registry.engines) {
+      if (engine.state !== 'connected') continue
 
-      peer.close()
-      this.scheduler.hangUp(context, peer, now)
+      engine.close()
+      this.scheduler.hangUp(context, engine, now)
     }
 
     context.flush()
@@ -499,8 +545,11 @@ export class ReliableHandler extends DuplexHandlerAdapter {
       return
     }
 
-    const peer = this.handshake.server ?? this.registry.find(sender)
-    if (peer?.state !== 'connected' || peer.session !== readUint32(bytes, 1)) {
+    const engine = this.handshake.server ?? this.registry.find(sender)
+    if (
+      engine?.state !== 'connected' ||
+      engine.session !== readUint32(bytes, 1)
+    ) {
       this.counters.stale += 1
       return
     }
@@ -508,15 +557,15 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     const messages: ReliableMessage[] =
       this.arrivals.length === 0 ? this.arrivals : []
     try {
-      const receipt = peer.receive(bytes, now, messages)
+      const receipt = engine.receive(bytes, now, messages)
       if (receipt !== Receipt.taken) this.counters.count(receipt)
-      if (peer.authFailed) {
-        this.expel(context, peer)
+      if (engine.authFailed) {
+        this.expel(context, engine)
         return
       }
 
-      if (peer.hasWork) this.scheduler.schedule(peer)
-      else if (peer.owesAck) this.scheduler.delayAck(peer)
+      if (engine.hasWork) this.scheduler.schedule(engine)
+      else if (engine.owesAck) this.scheduler.delayAck(engine)
 
       for (const received of messages) context.fireChannelRead(received)
     } finally {
@@ -535,32 +584,32 @@ export class ReliableHandler extends DuplexHandlerAdapter {
     bytes: Uint8Array,
     sender: PacketAddress,
   ): void {
-    const peer = this.handshake.server ?? this.registry.find(sender)
+    const engine = this.handshake.server ?? this.registry.find(sender)
     if (
       bytes.length < dataHeaderSize ||
-      peer?.state !== 'connected' ||
-      peer.session !== readUint32(bytes, 1)
+      engine?.state !== 'connected' ||
+      engine.session !== readUint32(bytes, 1)
     ) {
       this.counters.stale += 1
       return
     }
 
-    const receipt = peer.authenticate(bytes)
+    const receipt = engine.authenticate(bytes)
     if (receipt !== Receipt.taken) {
       this.counters.count(receipt)
-      if (peer.authFailed) this.expel(context, peer)
+      if (engine.authFailed) this.expel(context, engine)
       return
     }
 
-    this.lifecycle.drop(context, peer, 'closed')
+    this.lifecycle.drop(context, engine, 'closed')
   }
 
   /**
    * Drops a peer whose session keeps getting forged packets
    * @param context pipeline slot to reply from
-   * @param peer the peer
+   * @param engine the peer
    */
-  private expel(context: HandlerContext, peer: ReliablePeer): void {
-    this.scheduler.fail(context, peer, new Error('Too many forged packets'))
+  private expel(context: HandlerContext, engine: PeerEngine): void {
+    this.scheduler.fail(context, engine, new Error('Too many forged packets'))
   }
 }

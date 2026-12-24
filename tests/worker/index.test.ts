@@ -107,6 +107,7 @@ describe('WorkerPool', (): void => {
     expect<number>(single.size).toBe(0)
     expect<WorkerPoolStats>(single.stats).toEqual({
       running: 0,
+      threads: 1,
       queued: 0,
       completed: 5,
       failed: 1,
@@ -134,6 +135,7 @@ describe('WorkerPool', (): void => {
     expect<number | undefined>(doubled[4999]).toBe(9998)
     expect<WorkerPoolStats>(pool.stats).toEqual({
       running: 0,
+      threads: 1,
       queued: 0,
       completed: 5000,
       failed: 1,
@@ -241,7 +243,9 @@ describe('WorkerGroup', (): void => {
 
     const seen = new Set<string>()
     let connections = 0
-    for (let attempt = 0; attempt < 200 && seen.size < 2; attempt++) {
+    const deadline = Date.now() + 10000
+
+    while (seen.size < 2 && Date.now() < deadline) {
       const line = await greet(port)
       if (line === '') await Bun.sleep(20)
       else {

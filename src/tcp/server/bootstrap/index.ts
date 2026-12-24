@@ -1,6 +1,7 @@
 import type { Channel } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
 import { ConsoleLogger } from '../../../logger/index.ts'
+import { News } from '../../../news/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeListenOptions,
@@ -15,7 +16,10 @@ import {
   type SocketOptions,
 } from '../../dispatcher/index.ts'
 import { AdmissionGate } from '../../gate/index.ts'
-import { ServerChannel } from '../../listener/channel/index.ts'
+import {
+  ServerChannel,
+  type ServerChannelOptions,
+} from '../../listener/channel/index.ts'
 import { SecureDispatcher } from '../../secure/index.ts'
 import { ListenerSlot } from '../slot/index.ts'
 import type { TcpBindOptions } from '../tcp/index.ts'
@@ -59,6 +63,11 @@ export type ServerOptions = {
    * Decides whether to accept a socket before allocating a channel
    */
   readonly admit?: (address: string) => boolean
+
+  /**
+   * What to call a connection, or null for its address
+   */
+  readonly nameOf?: (channel: Channel) => string | null
 }
 
 /**
@@ -166,6 +175,16 @@ export class ServerBootstrap {
    * @param address TCP host and port, or a Unix socket path
    */
   public async bind(address: BindOptions): Promise<ServerChannel> {
+    const server = await this.bindSilently(address)
+    News.shared.listener(server)
+    return server
+  }
+
+  /**
+   * Starts listening without telling tools
+   * @param address TCP host and port, or a Unix socket path
+   */
+  public async bindSilently(address: BindOptions): Promise<ServerChannel> {
     const initializer = this.initializer
     if (initializer === null) throw new Error('Handler is not set')
 
@@ -285,6 +304,14 @@ export class ServerBootstrap {
   }
 
   /**
+   * How the server names its connections
+   */
+  private naming(): Pick<ServerChannelOptions, 'nameOf'> {
+    const { nameOf } = this.serverSettings
+    return nameOf === undefined ? {} : { nameOf }
+  }
+
+  /**
    * Logs listener faults where the channels log theirs
    */
   private faults(): (error: Error) => void {
@@ -326,9 +353,14 @@ export class ServerBootstrap {
          */
         onError,
       })
-      return new ServerChannel({ unix: address.unix }, children, (): void => {
-        listener.stop(false)
-      })
+      return new ServerChannel(
+        { unix: address.unix },
+        children,
+        (): void => {
+          listener.stop(false)
+        },
+        this.naming(),
+      )
     }
 
     const openUnix = (tls: RuntimeTlsOptions): Promise<RuntimeListener> =>
@@ -360,6 +392,7 @@ export class ServerBootstrap {
         slot.stop()
       },
       {
+        ...this.naming(),
         /**
          * Swaps the Unix listener with new certificates
          * @param tls replacement certificates
@@ -421,6 +454,7 @@ export class ServerBootstrap {
         (): void => {
           listener.stop(false)
         },
+        this.naming(),
       )
     }
 
@@ -464,6 +498,7 @@ export class ServerBootstrap {
         slot.stop()
       },
       {
+        ...this.naming(),
         /**
          * Swaps the TCP listener with new certificates
          * @param tls replacement certificates

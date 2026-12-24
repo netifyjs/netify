@@ -1,7 +1,7 @@
 import { ByteBuf } from '../../../../buffer/index.ts'
 import type { HandlerContext } from '../../../../channel/context/index.ts'
 import { MessageToByteEncoder } from '../../../encoder/index.ts'
-import { EncoderError } from '../../../error/index.ts'
+import { EncoderError } from '../../../../error/index.ts'
 import type { HttpHeaders } from '../../headers/index.ts'
 import { HttpContent } from '../../message/content/index.ts'
 import { FullHttpRequest } from '../../message/full/request/index.ts'

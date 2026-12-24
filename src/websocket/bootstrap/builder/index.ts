@@ -6,6 +6,7 @@ import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts
 import { PongWebSocketFrame } from '../../../codec/websocket/frame/pong/index.ts'
 import { WebSocketHandshakeComplete } from '../../../codec/websocket/handshake/index.ts'
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
+import { News } from '../../../news/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeTlsOptions,
@@ -112,6 +113,11 @@ export type WebSocketBootstrapOptions = {
    * Reuses each channel's binary frame once channelRead returns, true by default
    */
   readonly pooled?: boolean
+
+  /**
+   * What to call a connection, or null for its address
+   */
+  readonly nameOf?: (channel: WebSocketChannel) => string | null
 }
 
 /**
@@ -190,6 +196,16 @@ export class WebSocketBootstrap {
    * @param address host and port
    */
   public async bind(address: WebSocketBindOptions): Promise<WebSocketServer> {
+    const server = await this.start(address)
+    News.shared.listener(server)
+    return server
+  }
+
+  /**
+   * Starts the server
+   * @param address host and port
+   */
+  private async start(address: WebSocketBindOptions): Promise<WebSocketServer> {
     const initializer = this.initializer
     if (initializer === null) throw new Error('Handler is not set')
 
@@ -236,6 +252,7 @@ export class WebSocketBootstrap {
       ),
       WebSocketOutbound.settle,
       ceiling,
+      childSettings.flushDelay ?? 0,
     )
     let server: RuntimeWebSocketServer<WebSocketState>
     try {
@@ -262,6 +279,10 @@ export class WebSocketBootstrap {
          * Stops pending upgrades on shutdown
          */
         onStop,
+        /**
+         * What to call each connection
+         */
+        nameOf: settings.nameOf,
       })
     }
 
@@ -305,6 +326,10 @@ export class WebSocketBootstrap {
        * Stops pending upgrades on shutdown
        */
       onStop,
+      /**
+       * What to call each connection
+       */
+      nameOf: settings.nameOf,
     })
   }
 

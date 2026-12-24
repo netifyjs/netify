@@ -305,12 +305,12 @@ describe('ShardSlots', (): void => {
 
     await leaving?.slots.drain()
     await list(path, [everyone[0] ?? [0, ''], everyone[2] ?? [2, '']])
-    await until(nodes, (): boolean => kept?.link.members.length === 2)
+    await until(nodes, (): boolean => kept?.link.members.count === 2)
     await list(path, [everyone[0] ?? [0, '']])
-    await until(nodes, (): boolean => fenced?.link.isFenced === true)
+    await until(nodes, (): boolean => fenced?.link.members.isFenced === true)
 
     expect<number | undefined>(leaving?.slots.stats.held).toBe(0)
-    expect<boolean | undefined>(fenced?.link.isFenced).toBe(true)
+    expect<boolean | undefined>(fenced?.link.members.isFenced).toBe(true)
     expect<number | undefined>(fenced?.slots.stats.held).toBe(0)
     expect<number>(fenced?.mover.dropped.length ?? 0).toBeGreaterThan(1000)
   })
@@ -358,7 +358,7 @@ describe('ShardSlots', (): void => {
     )
 
     expect<number>(twice).toBe(0)
-    expect<boolean | undefined>(cut?.link.isFenced).toBe(true)
+    expect<boolean | undefined>(cut?.link.members.isFenced).toBe(true)
     expect<number | undefined>(kept?.slots.stats.held).toBe(SlotTable.size)
   })
 })

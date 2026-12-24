@@ -1,4 +1,4 @@
-import { DecoderError } from '../../../error/index.ts'
+import { DecoderError } from '../../../../error/index.ts'
 import { HttpHeaders } from '../../headers/index.ts'
 import { HttpMethod } from '../../method/index.ts'
 import { HttpRequest } from '../../message/request/index.ts'

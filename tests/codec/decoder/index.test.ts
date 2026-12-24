@@ -7,10 +7,10 @@ import {
 } from '../../../src/channel/index.ts'
 import {
   ByteToMessageDecoder,
-  DecoderError,
   LengthFieldBasedFrameDecoder,
   LineBasedFrameDecoder,
 } from '../../../src/codec/index.ts'
+import { DecoderError } from '../../../src/error/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 /**

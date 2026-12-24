@@ -302,10 +302,10 @@ describe('ProbeServer', (): void => {
     const url = `http://127.0.0.1:${String(probe.port)}/readyz`
     const before = await fetch(url)
     roster.listed = []
-    await LocalShards.until((): boolean => link.isFenced)
+    await LocalShards.until((): boolean => link.members.isFenced)
     const after = await fetch(url)
 
-    expect<boolean>(link.isFenced).toBe(true)
+    expect<boolean>(link.members.isFenced).toBe(true)
     expect<number[]>([before.status, after.status]).toEqual([200, 503])
   })
 

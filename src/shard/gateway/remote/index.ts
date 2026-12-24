@@ -145,7 +145,7 @@ export class RemoteDirectory {
     this.closed = false
     this.lost = (shard: number): void => {
       this.clearRemote(shard)
-      if (shard !== this.link.id && this.link.has(shard)) {
+      if (shard !== this.link.id && this.link.members.has(shard)) {
         this.unsyncedShards.add(shard)
       }
 
@@ -165,8 +165,8 @@ export class RemoteDirectory {
       this.owed.delete(shard)
     }
 
+    link.bytes.onRelay(onRelay)
     link
-      .onRelay(onRelay)
       .on(this.topicsTopic, (data: unknown, from: number): void => {
         const topics = RemoteDirectory.readTopics(
           data,
@@ -194,11 +194,11 @@ export class RemoteDirectory {
 
         return true
       })
-      .watch(this.lost)
-      .onJoin(this.joined)
-      .onLeave(this.left)
+    link.events.on('lost', this.lost)
+    link.events.on('join', this.joined)
+    link.events.on('leave', this.left)
 
-    for (const shard of link.members) {
+    for (const shard of link.members.ids) {
       if (shard !== link.id) {
         this.unsyncedShards.add(shard)
         this.sync(shard)
@@ -233,9 +233,9 @@ export class RemoteDirectory {
    * @param joined whether it has subscribers now
    */
   public announce(topic: string, joined: boolean): void {
-    if (this.closed || !this.link.isOpen || this.link.members.length < 2) return
+    if (this.closed || !this.link.isOpen || this.link.members.count < 2) return
 
-    for (const shard of this.link.members) {
+    for (const shard of this.link.members.ids) {
       if (shard === this.link.id) continue
       if (this.link.send(shard, this.changeTopic, [topic, joined])) continue
 
@@ -252,14 +252,14 @@ export class RemoteDirectory {
 
     if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
+    this.link.bytes.offRelay()
     this.link
-      .offRelay()
       .off(this.topicsTopic)
       .off(this.changeTopic)
       .unhandle(this.syncTopic)
-      .unwatch(this.lost)
-      .offJoin(this.joined)
-      .offLeave(this.left)
+    this.link.events.off('lost', this.lost)
+    this.link.events.off('join', this.joined)
+    this.link.events.off('leave', this.left)
     this.remote.clear()
     this.remoteByTopic.clear()
     this.unsyncedShards.clear()
@@ -284,7 +284,8 @@ export class RemoteDirectory {
    * @param shard who didn't get the list
    */
   private owe(shard: number): void {
-    if (this.closed || !this.link.isOpen || !this.link.has(shard)) return
+    if (this.closed || !this.link.isOpen || !this.link.members.has(shard))
+      return
 
     this.owed.add(shard)
     if (this.timer !== null) return
@@ -316,7 +317,7 @@ export class RemoteDirectory {
     shard: number,
     topics: Set<string> | 'overflow',
   ): void {
-    if (shard === this.link.id || !this.link.has(shard)) return
+    if (shard === this.link.id || !this.link.members.has(shard)) return
 
     this.clearRemote(shard)
     if (topics === 'overflow' || this.isOver(topics.size)) {

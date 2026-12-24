@@ -162,7 +162,7 @@ export class ProbeRouter {
 
     if (this.links.length > 0) {
       const ok = this.links.every(
-        (link: ShardLink): boolean => link.isOpen && !link.isFenced,
+        (link: ShardLink): boolean => link.isOpen && !link.members.isFenced,
       )
       results['links'] = ok
       if (!ok) ready = false

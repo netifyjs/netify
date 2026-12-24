@@ -188,6 +188,13 @@ export class BunWebSocketServerAdapter<T> implements RuntimeWebSocketServer<T> {
   }
 
   /**
+   * Lets the process exit with sockets still connected
+   */
+  public unref(): void {
+    this.raw.unref()
+  }
+
+  /**
    * Publishes a message to all topic subscribers
    * @param topic topic name
    * @param message payload to publish

@@ -131,7 +131,7 @@ export class ReliableBootstrap {
       role: 'client',
       server: { hostname, port: server.port },
     })
-    const channel = await this.datagram(handler).bind({
+    const channel = await this.datagram(handler).bindSilently({
       hostname: DatagramBootstrap.localFor(hostname),
       port: 0,
       pooled: true,

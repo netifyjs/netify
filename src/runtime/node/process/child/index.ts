@@ -1,5 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 
+import { RuntimePreload } from '../../../preload/index.ts'
 import type {
   RuntimeProcess,
   RuntimeSpawnOptions,
@@ -24,9 +26,14 @@ export class NodeProcessAdapter implements RuntimeProcess {
    * @param options script, args, env and callbacks
    */
   public constructor(options: RuntimeSpawnOptions) {
+    const preload = RuntimePreload.shared.path
     const child = spawn(
       process.execPath,
-      [options.script, ...(options.argv ?? [])],
+      [
+        ...(preload === null ? [] : ['--import', pathToFileURL(preload).href]),
+        options.script,
+        ...(options.argv ?? []),
+      ],
       {
         /**
          * Inherit output and open IPC

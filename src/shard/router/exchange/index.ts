@@ -6,6 +6,7 @@ import type {
 } from '../dispatch/index.ts'
 import type { RouteOwners } from '../owners/index.ts'
 import type { RouteReply } from '../reply/index.ts'
+import type { RouteTally } from '../tally/index.ts'
 import { RouteWire } from '../wire/index.ts'
 
 /**
@@ -41,6 +42,11 @@ export class RouteExchange {
   private readonly wire: RouteWire
 
   /**
+   * Keeps count of what goes through
+   */
+  private readonly tally: RouteTally
+
+  /**
    * Default retry count for ask
    */
   private readonly retries: number
@@ -69,6 +75,7 @@ export class RouteExchange {
    * @param options validated router configuration
    * @param wire topic formatting and wire envelope helper
    * @param owners looks up who owns a key
+   * @param tally keeps count of what goes through
    * @param retries default retry count on slot migration
    * @param retryDelay milliseconds waited before retrying without a hint
    */
@@ -76,12 +83,14 @@ export class RouteExchange {
     options: ShardRouterOptions,
     wire: RouteWire,
     owners: RouteOwners,
+    tally: RouteTally,
     retries: number,
     retryDelay: number,
   ) {
     this.link = options.link
     this.wire = wire
     this.owners = owners
+    this.tally = tally
     this.retries = retries
     this.retryDelay = retryDelay
     this.timeout = options.timeout ?? null
@@ -110,6 +119,7 @@ export class RouteExchange {
           if (this.owners.isAway(key)) return RouteWire.movedReply(owner)
         }
 
+        this.tally.answered += 1
         const value = await typed(data, from, String(key))
         return RouteWire.handledReply<unknown>(value)
       },
@@ -152,6 +162,7 @@ export class RouteExchange {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       this.ensureOpen()
+      if (attempt > 0) this.tally.retries += 1
       if (this.owners.isAway(key)) {
         await this.owners.settled(key, RouteWire.remainingMs(deadline))
         this.ensureOpen()
@@ -183,6 +194,7 @@ export class RouteExchange {
         const handler = this.handlers.get(topic)
         if (handler === undefined) throw new NoHandlerError()
 
+        this.tally.answered += 1
         const pending = Promise.resolve<R>(
           handler(data, this.link.id, keyText) as R | Promise<R>,
         )
@@ -207,7 +219,7 @@ export class RouteExchange {
       if (
         reply.owner !== null &&
         reply.owner !== owner &&
-        this.link.has(reply.owner)
+        this.link.members.has(reply.owner)
       ) {
         hintedOwner = reply.owner
         continue

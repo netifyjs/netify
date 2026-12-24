@@ -22,6 +22,11 @@ export type RuntimeWebSocketServer<T = unknown> = {
   stop(closeActiveConnections?: boolean): void
 
   /**
+   * Lets the process exit while the server is still open
+   */
+  unref(): void
+
+  /**
    * Publishes a message to all topic subscribers
    * @param topic topic name
    * @param message binary or text payload

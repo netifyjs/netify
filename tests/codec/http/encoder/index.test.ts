@@ -14,7 +14,7 @@ import {
   HttpResponseStatus,
   LastHttpContent,
 } from '../../../../src/codec/http/index.ts'
-import { EncoderError } from '../../../../src/codec/index.ts'
+import { EncoderError } from '../../../../src/error/index.ts'
 import { Harness } from '../../../fixtures/harness/index.ts'
 
 describe('HttpRequestEncoder', (): void => {

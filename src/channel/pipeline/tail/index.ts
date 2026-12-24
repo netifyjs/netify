@@ -1,4 +1,4 @@
-import { DecoderError } from '../../../codec/error/index.ts'
+import { DecoderError } from '../../../error/index.ts'
 import type { Logger } from '../../../logger/index.ts'
 import type { HandlerContext } from '../../context/slot/index.ts'
 import type { InboundHandler } from '../../handler/contracts/inbound/index.ts'

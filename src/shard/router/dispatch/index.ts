@@ -1,4 +1,5 @@
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
+import { News } from '../../../news/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import {
   type ScatterHandler,
@@ -9,6 +10,7 @@ import {
 import { RouteCourier, type RouteListener } from '../courier/index.ts'
 import { RouteExchange, type RouteHandler } from '../exchange/index.ts'
 import { RouteOwners } from '../owners/index.ts'
+import type { RouteTally } from '../tally/index.ts'
 import { RouteWire } from '../wire/index.ts'
 import type { ShardMap } from '../../map/index.ts'
 import type { ShardSlots } from '../../slots/index.ts'
@@ -74,6 +76,56 @@ export type ShardRouterOptions = {
 }
 
 /**
+ * Counts since a router was made
+ */
+export type ShardRouterStats = {
+  /**
+   * Requests asked here
+   */
+  readonly asked: number
+
+  /**
+   * Requests handled here
+   */
+  readonly answered: number
+
+  /**
+   * Extra tries after a key moved or had no owner
+   */
+  readonly retries: number
+
+  /**
+   * Requests and scattered parts that failed
+   */
+  readonly failures: number
+
+  /**
+   * Messages sent towards their owner
+   */
+  readonly sent: number
+
+  /**
+   * Messages delivered to a listener here
+   */
+  readonly received: number
+
+  /**
+   * Messages with nowhere to go
+   */
+  readonly dropped: number
+
+  /**
+   * Messages waiting for a slot that's moving
+   */
+  readonly held: number
+
+  /**
+   * Calls that went out to every shard
+   */
+  readonly scattered: number
+}
+
+/**
  * Routes key-addressed RPC, fire-and-forget messages and scatter-gather calls across shards
  * @class
  */
@@ -124,6 +176,11 @@ export class ShardRouter {
   private readonly courier: RouteCourier
 
   /**
+   * Keeps count of what goes through
+   */
+  private readonly tally: RouteTally
+
+  /**
    * Whether the router has detached from the link
    */
   private closed: boolean
@@ -133,6 +190,17 @@ export class ShardRouter {
    */
   private constructor(options: ShardRouterOptions) {
     this.link = options.link
+    this.tally = {
+      asked: 0,
+      answered: 0,
+      retries: 0,
+      failures: 0,
+      sent: 0,
+      received: 0,
+      dropped: 0,
+      scattered: 0,
+    }
+
     this.wire = new RouteWire(
       options.topicPrefix ?? ShardRouter.defaultTopicPrefix,
     )
@@ -141,18 +209,21 @@ export class ShardRouter {
       options,
       this.wire,
       this.owners,
+      this.tally,
       options.retries ?? ShardRouter.defaultRetries,
       options.retryDelay ?? ShardRouter.defaultRetryDelay,
     )
     this.fanout = new ScatterFanout(
       this.link,
       this.wire,
+      this.tally,
       options.timeout ?? null,
     )
     this.courier = new RouteCourier(
       this.link,
       this.wire,
       this.owners,
+      this.tally,
       options.logger ?? new ConsoleLogger(),
     )
     this.closed = false
@@ -166,7 +237,23 @@ export class ShardRouter {
     const reason = ShardRouter.refusal(options)
     if (reason !== null) throw new RangeError(reason)
 
-    return new ShardRouter(options)
+    const router = new ShardRouter(options)
+    News.shared.router(router)
+    return router
+  }
+
+  /**
+   * Whether it still routes
+   */
+  public get isOpen(): boolean {
+    return !this.closed && this.link.isOpen
+  }
+
+  /**
+   * Counts since the router was made
+   */
+  public get stats(): ShardRouterStats {
+    return { ...this.tally, held: this.courier.waiting }
   }
 
   /**
@@ -243,7 +330,13 @@ export class ShardRouter {
     data: unknown,
     options?: ShardRouteOptions,
   ): Promise<R> {
-    return await this.exchange.ask<R>(key, topic, data, options)
+    this.tally.asked += 1
+    try {
+      return await this.exchange.ask<R>(key, topic, data, options)
+    } catch (error) {
+      this.tally.failures += 1
+      throw error
+    }
   }
 
   /**
@@ -255,7 +348,11 @@ export class ShardRouter {
   public send(key: string | number, topic: string, data: unknown): boolean {
     if (this.closed) throw new Error('Router is closed')
 
-    return this.courier.send(key, topic, data)
+    const isSent = this.courier.send(key, topic, data)
+    if (isSent) this.tally.sent += 1
+    else this.tally.dropped += 1
+
+    return isSent
   }
 
   /**
@@ -271,6 +368,7 @@ export class ShardRouter {
   ): Promise<readonly ScatterResult<R>[]> {
     if (this.closed) throw new Error('Router is closed')
 
+    this.tally.scattered += 1
     return await this.fanout.run<R>(topic, data, options)
   }
 

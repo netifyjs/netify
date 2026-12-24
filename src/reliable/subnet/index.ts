@@ -1,4 +1,4 @@
-import { Admission } from '../../tcp/admission/index.ts'
+import { Admission } from '../../admission/index.ts'
 
 /**
  * Running counts by host, with IPv6 hosts sharing their /64

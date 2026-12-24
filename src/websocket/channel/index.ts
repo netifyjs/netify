@@ -4,6 +4,7 @@ import { BinaryWebSocketFrame } from '../../codec/websocket/frame/binary/index.t
 import { TextWebSocketFrame } from '../../codec/websocket/frame/text/index.ts'
 import type { RuntimeWebSocket } from '../../runtime/types/index.ts'
 import { WebSocketOutbound } from '../outbound/index.ts'
+import { SocketProbe } from '../probe/index.ts'
 import type { TopicPublisher, WebSocketTopics } from '../topics/index.ts'
 import { WebSocketTransport, type WebSocketState } from '../transport/index.ts'
 
@@ -166,6 +167,19 @@ export class WebSocketChannel extends Channel {
       frame.content.clearBacking()
       this.spare = frame
     }
+  }
+
+  /**
+   * Looks at it up close
+   * @param namer what to call it, or null
+   * @param isNew whether it connected since the last look
+   */
+  public probe(
+    namer: ((channel: Channel) => string | null) | null,
+    isNew: boolean,
+  ): SocketProbe {
+    const { topics, sender: subscriber } = this
+    return new SocketProbe(this, { topics, subscriber, namer, isNew })
   }
 
   /**

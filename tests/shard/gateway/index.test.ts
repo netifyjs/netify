@@ -380,7 +380,7 @@ describe('Gateway', (): void => {
       logger: new MemoryLogger(),
     })
     const received: string[] = []
-    second.onRelay((topic: string): void => {
+    second.bytes.onRelay((topic: string): void => {
       received.push(topic)
     })
 
@@ -428,51 +428,11 @@ describe('Gateway', (): void => {
     gateway.subscribe(closedChannel, 'alpha')
     expect<boolean>(gateway.isSubscribed(closedChannel, 'alpha')).toBe(false)
 
-    first.deliver({
-      kind: 'send',
-      from: 1,
-      to: 0,
-      topic: Gateway.topicsTopic,
-      id: 0,
-      data: 'not-an-array',
-      error: null,
-    })
-    first.deliver({
-      kind: 'send',
-      from: 1,
-      to: 0,
-      topic: Gateway.topicsTopic,
-      id: 0,
-      data: ['ok', 42],
-      error: null,
-    })
-    first.deliver({
-      kind: 'send',
-      from: 1,
-      to: 0,
-      topic: Gateway.topicsTopic,
-      id: 0,
-      data: ['r1', 'r2', 'r3'],
-      error: null,
-    })
-    first.deliver({
-      kind: 'send',
-      from: 1,
-      to: 0,
-      topic: Gateway.changeTopic,
-      id: 0,
-      data: ['r4', 'yes'],
-      error: null,
-    })
-    first.deliver({
-      kind: 'send',
-      from: 1,
-      to: 0,
-      topic: Gateway.changeTopic,
-      id: 0,
-      data: ['r4', true],
-      error: null,
-    })
+    second.send(0, Gateway.topicsTopic, 'not-an-array')
+    second.send(0, Gateway.topicsTopic, ['ok', 42])
+    second.send(0, Gateway.topicsTopic, ['r1', 'r2', 'r3'])
+    second.send(0, Gateway.changeTopic, ['r4', 'yes'])
+    second.send(0, Gateway.changeTopic, ['r4', true])
 
     const badSync = await second.request<boolean>(0, Gateway.syncTopic, [
       '',

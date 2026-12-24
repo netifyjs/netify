@@ -3,10 +3,10 @@ import { describe, expect, test } from 'bun:test'
 import { ByteBuf } from '../../../src/buffer/index.ts'
 import { Channel } from '../../../src/channel/index.ts'
 import {
-  DecoderError,
   ProxyProtocolHandler,
   type ProxyAddress,
 } from '../../../src/codec/index.ts'
+import { DecoderError } from '../../../src/error/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 import { MemoryLogger } from '../../fixtures/logger/index.ts'
 import { Recorder } from '../../fixtures/recorder/index.ts'

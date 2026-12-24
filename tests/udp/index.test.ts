@@ -451,3 +451,26 @@ describe('DatagramBootstrap', (): void => {
     ).toEqual([['warn', 'send']])
   })
 })
+
+test('frees its port by the time it says it closed', async () => {
+  const bind = (port: number): Promise<DatagramChannel> =>
+    new DatagramBootstrap()
+      .handler((): void => undefined)
+      .bind({ hostname, port })
+  const target = await bind(0)
+  channels.push(target)
+
+  let port = 0
+  for (let round = 0; round < 5; round++) {
+    const channel = await bind(port)
+    channels.push(channel)
+    port = channel.localAddress.port
+    for (let count = 0; count < 50; count++) {
+      channel.writeAndFlush(new DatagramPacket('hi', target.localAddress))
+    }
+
+    const closed = channel.close()
+    expect(channel.isClosed).toBe(true)
+    await Promise.all([closed, channel.closed])
+  }
+})

@@ -4,8 +4,11 @@ import type {
   RuntimeTlsOptions,
   RuntimeWebSocketServer,
 } from '../../../runtime/types/index.ts'
-import type { WebSocketChannel } from '../../channel/index.ts'
-import { WebSocketTopics } from '../../topics/index.ts'
+import type { Channel } from '../../../channel/index.ts'
+import type { ChannelProbe } from '../../../inspection/channel/index.ts'
+import type { ConnectionTransport } from '../../../inspection/connection/index.ts'
+import { WebSocketChannel } from '../../channel/index.ts'
+import { type WebSocketTopics } from '../../topics/index.ts'
 import type { WebSocketState } from '../../transport/index.ts'
 
 /**
@@ -35,6 +38,11 @@ export type WebSocketReloadOptions = {
    * Invoked as the server stops accepting new upgrades
    */
   readonly onStop?: () => void
+
+  /**
+   * What to call a connection, or null for its address
+   */
+  readonly nameOf?: ((channel: WebSocketChannel) => string | null) | undefined
 }
 
 /**
@@ -125,6 +133,20 @@ export class WebSocketServer extends ServerChannel {
       children,
       (): void => {
         server.stop(false)
+      },
+      {
+        /**
+         * What to call each connection
+         * @param channel the connection
+         */
+        nameOf: (channel: Channel): string | null =>
+          channel instanceof WebSocketChannel
+            ? (options.nameOf?.(channel) ?? null)
+            : null,
+        /**
+         * How clients connect to it
+         */
+        transport: 'websocket',
       },
     )
 
@@ -253,15 +275,25 @@ export class WebSocketServer extends ServerChannel {
     const message =
       content instanceof ByteBuf ? content.toUint8Array() : content
 
-    let sent = this.topics.publish(this.server, topic, message, null)
-    for (const stale of this.retired) {
-      sent = WebSocketTopics.combine(
-        sent,
-        this.topics.publishExtra(stale, topic, message),
-      )
-    }
+    return this.topics.publish(this.server, topic, message, null, this.server)
+  }
 
-    return sent
+  /**
+   * Puts a connection under the glass
+   * @param channel the connection
+   * @param transport how it gets here
+   * @param namer what to call it, or null
+   * @param isNew whether it connected since the last look
+   */
+  protected override examine(
+    channel: Channel,
+    transport: ConnectionTransport,
+    namer: ((channel: Channel) => string | null) | null,
+    isNew: boolean,
+  ): ChannelProbe {
+    return channel instanceof WebSocketChannel
+      ? channel.probe(namer, isNew)
+      : super.examine(channel, transport, namer, isNew)
   }
 
   /**
@@ -269,6 +301,9 @@ export class WebSocketServer extends ServerChannel {
    * @param topic the topic
    */
   public subscriberCount(topic: string): number {
+    const expected = this.topics.expected(topic)
+    if (expected !== null) return expected
+
     let count = this.server.subscriberCount(topic) + this.topics.count(topic)
     for (const stale of this.retired) {
       count += stale.subscriberCount(topic)

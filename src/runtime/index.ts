@@ -35,3 +35,4 @@ export type {
   RuntimeXmlElement,
   RuntimeXmlValue,
 } from './types/index.ts'
+export { RuntimePreload } from './preload/index.ts'

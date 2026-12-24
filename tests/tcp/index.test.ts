@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import { connect as dialTls } from 'node:tls'
 
 import {
-  Admission,
   Bootstrap,
   Dispatcher,
   FirstReadHandler,
@@ -18,6 +17,7 @@ import {
   type ServerOptions,
   type SocketData,
 } from '../../src/tcp/index.ts'
+import { Admission } from '../../src/admission/index.ts'
 import {
   ShutdownEvent,
   type Channel,

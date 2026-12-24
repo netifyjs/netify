@@ -8,7 +8,7 @@ import {
   fragmentFlag,
   messageHeaderSize,
 } from '../../packet/index.ts'
-import type { PeerOptions } from '../peer/index.ts'
+import type { PeerOptions } from '../engine/index.ts'
 import type { PeerPacing } from '../pacing/index.ts'
 import type { PeerRtt } from '../rtt/index.ts'
 import type { PeerStats } from '../stats/index.ts'

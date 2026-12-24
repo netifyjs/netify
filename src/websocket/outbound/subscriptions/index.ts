@@ -88,7 +88,7 @@ export class OutboundSubscriptions {
     this.active.add(topic)
     this.topics.join(topic, this.owner)
     if (!this.parked) {
-      this.socket.subscribe(topic)
+      this.join(topic)
       return true
     }
 
@@ -104,7 +104,7 @@ export class OutboundSubscriptions {
     if (!(this.active?.delete(topic) ?? false)) return false
 
     this.topics.leave(topic, this.owner)
-    if (!this.parked) this.socket.unsubscribe(topic)
+    if (!this.parked) this.quit(topic)
     return true
   }
 
@@ -118,7 +118,7 @@ export class OutboundSubscriptions {
     if (this.active === null) return
 
     for (const topic of this.active) {
-      this.socket.unsubscribe(topic)
+      this.quit(topic)
       this.topics.park(topic, this.owner)
     }
   }
@@ -136,8 +136,15 @@ export class OutboundSubscriptions {
     const open = this.socket.readyState === 1
     for (const topic of this.active) {
       this.topics.unpark(topic, this.owner)
-      if (open) this.socket.subscribe(topic)
+      if (open) this.join(topic)
     }
+  }
+
+  /**
+   * Lets go of publishes held for the flush delay
+   */
+  public release(): void {
+    this.topics.send()
   }
 
   /**
@@ -150,5 +157,25 @@ export class OutboundSubscriptions {
     }
 
     this.parked = false
+  }
+
+  /**
+   * Has Bun send it a topic
+   * @param topic topic name
+   */
+  private join(topic: string): void {
+    this.topics.apply((): void => {
+      this.socket.subscribe(topic)
+    })
+  }
+
+  /**
+   * Has Bun stop sending it a topic
+   * @param topic topic name
+   */
+  private quit(topic: string): void {
+    this.topics.apply((): void => {
+      this.socket.unsubscribe(topic)
+    })
   }
 }

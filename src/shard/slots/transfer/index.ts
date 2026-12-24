@@ -202,7 +202,7 @@ export class SlotTransfer {
 
       const target = targets[slot] ?? SlotTable.nobody
       if (target === self || target === SlotTable.nobody) continue
-      if (!this.state.link.has(target)) continue
+      if (!this.state.link.members.has(target)) continue
 
       if (this.backoff.blocks(slot, target, now)) {
         waiting = true
@@ -480,7 +480,7 @@ export class SlotTransfer {
     const since = performance.now()
     for (let delay = 100; ; delay = Math.min(delay * 2, SlotTransfer.maxPoll)) {
       if (this.state.stopped) return 'abandoned'
-      if (!this.state.link.has(to)) return 'lost'
+      if (!this.state.link.members.has(to)) return 'lost'
 
       try {
         const answer = await this.state.link.request<SlotAnswer>(

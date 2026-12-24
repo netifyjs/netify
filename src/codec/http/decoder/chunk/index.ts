@@ -1,5 +1,5 @@
 import type { ByteBuf } from '../../../../buffer/index.ts'
-import { DecoderError } from '../../../error/index.ts'
+import { DecoderError } from '../../../../error/index.ts'
 import { HttpContent } from '../../message/content/index.ts'
 import type { HttpObject } from '../../message/index.ts'
 import { LastHttpContent } from '../../message/last/index.ts'

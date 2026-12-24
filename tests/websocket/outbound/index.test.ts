@@ -179,10 +179,12 @@ const limits: OutboundLimits = {
  * Builds an outbound on a scripted socket and records what it reports
  * @param socket the scripted socket
  * @param topics shared topic bookkeeping
+ * @param flushDelay milliseconds a flush waits
  */
 const build = (
   socket: ScriptedSocket,
   topics: WebSocketTopics = new WebSocketTopics(1024, WebSocketOutbound.settle),
+  flushDelay = 0,
 ): {
   outbound: WebSocketOutbound
   failures: Error[]
@@ -208,7 +210,12 @@ const build = (
   }
 
   return {
-    outbound: new WebSocketOutbound(socket, topics, limits, events),
+    outbound: new WebSocketOutbound(
+      socket,
+      topics,
+      { ...limits, flushDelay },
+      events,
+    ),
     failures,
     writability,
   }
@@ -298,6 +305,37 @@ describe('WebSocketOutbound', (): void => {
     expect<(Uint8Array | string)[]>(socket.sent).toEqual(['one', 'two'])
     expect<boolean>(outbound.isParked).toBe(false)
     expect<boolean>(socket.topics.has('room')).toBe(true)
+  })
+
+  test('keeps held publishes behind writes made after a drain', (): void => {
+    const socket = new ScriptedSocket()
+    const topics = new WebSocketTopics(
+      1024,
+      WebSocketOutbound.settle,
+      4096,
+      1000,
+    )
+    const { outbound } = build(socket, topics, 1000)
+    outbound.subscribe('room')
+    socket.script.push(-1)
+    outbound.write('one')
+    outbound.flush()
+    outbound.send()
+
+    topics.publish(socket, 'room', 'two', null)
+    outbound.drain()
+    outbound.write('three')
+    outbound.flush()
+    topics.publish(socket, 'room', 'four', null)
+    outbound.send()
+    outbound.fail(new Error('Channel is closed'))
+
+    expect<(Uint8Array | string)[]>(socket.sent).toEqual([
+      'one',
+      'two',
+      'three',
+      'four',
+    ])
   })
 
   test('checks a backed up topic once a tick unless Bun could reach its ceiling', async (): Promise<void> => {

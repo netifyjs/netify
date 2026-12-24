@@ -48,6 +48,11 @@ export type Transport = {
   uncork?(): void
 
   /**
+   * Settles once an ended socket is gone, or null if it is already
+   */
+  readonly released?: Promise<void> | null
+
+  /**
    * Shuts the socket down once what it holds is sent
    */
   end(): void

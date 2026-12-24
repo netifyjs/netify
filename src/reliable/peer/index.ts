@@ -1,5 +1,7 @@
 export type { ReceiptKind } from './kind/index.ts'
-export type { PeerOptions, PeerSnapshot, PeerState } from './peer/index.ts'
+export { PeerEngine } from './engine/index.ts'
+export type { PeerOptions } from './engine/index.ts'
+export type { PeerSnapshot, PeerState, PeerWatcher } from './peer/index.ts'
 export { ReliablePeer } from './peer/index.ts'
 export { Receipt } from './receipt/index.ts'
 export type { PeerStats } from './stats/index.ts'

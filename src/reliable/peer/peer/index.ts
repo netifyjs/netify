@@ -1,105 +1,8 @@
 import type { ByteBuf } from '../../../buffer/index.ts'
 import type { PacketAddress } from '../../../udp/packet/index.ts'
-import type { PacketCipher } from '../../cipher/index.ts'
-import { type DisconnectReason, ReliableMessage } from '../../message/index.ts'
-import { ackFlag, dataHeaderSize } from '../../packet/index.ts'
-import { PeerGuard } from '../guard/index.ts'
-import type { ReceiptKind } from '../kind/index.ts'
-import { LaneSet } from '../lanes/index.ts'
-import { PeerPacing } from '../pacing/index.ts'
-import { Receipt } from '../receipt/index.ts'
-import { PeerRtt } from '../rtt/index.ts'
-import { PacketScanner } from '../scanner/index.ts'
+import type { Delivery } from '../../lane/index.ts'
+import type { PeerEngine } from '../engine/index.ts'
 import type { PeerStats } from '../stats/index.ts'
-import { PacketTracker } from '../tracker/index.ts'
-import { CongestionWindow } from '../window/index.ts'
-import { PacketWire } from '../wire/index.ts'
-import type { LaneOptions } from '../../lane/index.ts'
-
-/**
- * Everything a peer needs to know, filled in by ReliableHandler
- */
-export type PeerOptions = {
-  /**
-   * Where its packets go
-   */
-  readonly address: PacketAddress
-
-  /**
-   * Session id, or 0
-   */
-  readonly session: number
-
-  /**
-   * Random number the client picked for the handshake
-   */
-  readonly salt: number
-
-  /**
-   * Seals and opens its packets, or null
-   */
-  readonly cipher: PacketCipher | null
-
-  /**
-   * Lane settings, the same on both ends
-   */
-  readonly lanes: readonly LaneOptions[]
-
-  /**
-   * Biggest packet it sends
-   */
-  readonly mtu: number
-
-  /**
-   * Reliable messages in flight per lane
-   */
-  readonly window: number
-
-  /**
-   * Send an empty packet after this long without sending anything
-   */
-  readonly keepalive: number
-
-  /**
-   * Biggest message after joining fragments
-   */
-  readonly maxMessageSize: number
-
-  /**
-   * Bytes waiting to go out before send starts throwing
-   */
-  readonly maxQueuedBytes: number
-
-  /**
-   * Sends of one message before giving up
-   */
-  readonly maxResends: number
-
-  /**
-   * Shrink the window on loss and grow it back on acks
-   */
-  readonly congestion: boolean
-
-  /**
-   * Most bytes per second sent to it, 0 for no limit
-   */
-  readonly maxSendRate: number
-
-  /**
-   * Paces new sends to the path
-   */
-  readonly pacing: boolean
-
-  /**
-   * Maximum inbound data packets per second from this peer, 0 for unlimited
-   */
-  readonly maxPacketsPerSecond?: number
-
-  /**
-   * Forged packets before this peer is dropped, 0 for no limit
-   */
-  readonly maxAuthFailures?: number
-}
 
 /**
  * Snapshot of one peer
@@ -132,12 +35,17 @@ export type PeerSnapshot = Readonly<PeerStats> & {
 }
 
 /**
+ * Hears about a message on its way out
+ */
+export type PeerWatcher = (content: ByteBuf | Uint8Array | string) => void
+
+/**
  * Where a peer is in its life
  */
 export type PeerState = 'connecting' | 'connected' | 'closed'
 
 /**
- * One connection over reliable UDP, owned by a ReliableHandler
+ * One connection over reliable UDP
  * @class
  */
 export class ReliablePeer {
@@ -147,7 +55,7 @@ export class ReliablePeer {
   public static readonly defaultFinishTimeout: number = 5000
 
   /**
-   * Where its packets go
+   * Where its packets come from
    */
   public readonly address: PacketAddress
 
@@ -157,39 +65,14 @@ export class ReliablePeer {
   public readonly salt: number
 
   /**
-   * Session id, every data packet has to carry it
+   * Session id both sides put on their packets
    */
   public readonly session: number
 
   /**
-   * Where it is in its life
-   */
-  public state: PeerState
-
-  /**
-   * Running counters
+   * Packet and resend counters
    */
   public readonly stats: PeerStats
-
-  /**
-   * Creation timestamp in ms
-   */
-  public readonly createdAt: number
-
-  /**
-   * Last time it was heard from
-   */
-  public lastReceivedAt: number
-
-  /**
-   * Slot the handler will wake it in, or -1
-   */
-  public restingIn: number
-
-  /**
-   * Whether this peer is already queued in the handler's dirty set
-   */
-  public dirty: boolean
 
   /**
    * Your own data, the handler never touches it
@@ -197,373 +80,129 @@ export class ReliablePeer {
   public data: unknown
 
   /**
-   * Seals and opens data packets, or null
+   * Does the work behind this peer
    */
-  public readonly cipher: PacketCipher | null
+  private readonly engine: PeerEngine
 
   /**
-   * Latest moment to hang up in ms, or null
+   * Hears about each message sent, or null
    */
-  private deadline: number | null
+  private watcher: PeerWatcher | null
 
   /**
-   * Where the packet being read puts its messages
+   * @param engine does the work behind this peer
    */
-  private arrivals: ReliableMessage[]
-
-  /**
-   * Keepalive interval in ms
-   */
-  private readonly keepalive: number
-
-  /**
-   * Tells the handler there's something to send
-   */
-  private readonly wake: (peer: ReliablePeer) => void
-
-  /**
-   * Lane collection and outbound fragmentation helper
-   */
-  private readonly lanes: LaneSet
-
-  /**
-   * Decryption budget and inbound rate guard
-   */
-  private readonly guard: PeerGuard
-
-  /**
-   * Round trip and retransmission timeout estimator
-   */
-  private readonly rttEstimator: PeerRtt
-
-  /**
-   * Congestion window and byte send rate limiter
-   */
-  private readonly window: CongestionWindow
-
-  /**
-   * Flight limit pacing controller
-   */
-  private readonly pacing: PeerPacing
-
-  /**
-   * Sequence, ack and packet loss tracker
-   */
-  private readonly tracker: PacketTracker
-
-  /**
-   * Inbound packet header scanner and lane dispatcher
-   */
-  private readonly scanner: PacketScanner
-
-  /**
-   * Outgoing datagram packer and sealer
-   */
-  private readonly wire: PacketWire
-
-  /**
-   * Usually built by ReliableHandler
-   * @param options settings from the handler
-   * @param wake called for newly queued sends
-   */
-  public constructor(options: PeerOptions, wake: (peer: ReliablePeer) => void) {
-    const now = performance.now()
-    const lanes = new LaneSet(options)
-
-    this.address = options.address
-    this.salt = options.salt
-    this.session = options.session
-    this.state = 'connecting'
-    this.stats = {
-      packetsSent: 0,
-      packetsReceived: 0,
-      resends: 0,
-      bytesSent: 0,
-      bytesReceived: 0,
-    }
-    this.createdAt = now
-    this.lastReceivedAt = now
-    this.deadline = null
-    this.arrivals = []
-    this.dirty = false
-    this.restingIn = -1
+  public constructor(engine: PeerEngine) {
+    this.address = engine.address
+    this.salt = engine.salt
+    this.session = engine.session
+    this.stats = engine.stats
     this.data = null
-    this.cipher = options.cipher
-    this.keepalive = options.keepalive
-    this.wake = wake
-    this.lanes = lanes
-    this.guard = new PeerGuard(options, now)
-    this.rttEstimator = new PeerRtt()
-    this.window = new CongestionWindow(options, this.rttEstimator, now)
-    this.pacing = new PeerPacing(options, this.rttEstimator)
-    this.tracker = new PacketTracker(lanes.maxInFlight)
-    this.scanner = new PacketScanner(
-      lanes.all,
-      options.maxMessageSize,
-      lanes.maxFragments,
-      (lane: number, content: ByteBuf): void => {
-        this.arrivals.push(new ReliableMessage(this, lane, content))
-      },
-    )
-    this.wire = new PacketWire(
-      options,
-      lanes.all,
-      lanes.sendOrder,
-      this.tracker,
-      this.pacing,
-      this.window,
-      this.rttEstimator,
-      this.stats,
-    )
+    this.engine = engine
+    this.watcher = null
   }
 
   /**
-   * Last time anything went to it
+   * Where it is in its life
+   */
+  public get state(): PeerState {
+    return this.engine.state
+  }
+
+  /**
+   * Time of the last packet in
+   */
+  public get lastReceivedAt(): number {
+    return this.engine.lastReceivedAt
+  }
+
+  /**
+   * Time of the last packet out
    */
   public get lastSentAt(): number {
-    return this.wire.lastSentAt
+    return this.engine.lastSentAt
   }
 
   /**
    * Whether a message ran out of resends
    */
   public get failed(): boolean {
-    return this.wire.failed
-  }
-
-  /**
-   * Whether forged packets went past the cap
-   */
-  public get authFailed(): boolean {
-    return this.guard.authFailed
-  }
-
-  /**
-   * Smoothed round trip in ms
-   */
-  public get rtt(): number {
-    return this.rttEstimator.smoothed
-  }
-
-  /**
-   * Whether it owes two acks, has a resend due or has messages it could send now
-   */
-  public get hasWork(): boolean {
-    if (
-      this.tracker.unacked >= 2 ||
-      this.tracker.urgent.length > 0 ||
-      this.rttEstimator.nextResendAt <= this.lastReceivedAt
-    ) {
-      return true
-    }
-
-    return this.lanes.hasReady(
-      this.window.limit,
-      this.pacing.flightBytes < this.pacing.flightLimit,
-    )
-  }
-
-  /**
-   * Next timestamp a tick has work for this peer, 0 for right now
-   */
-  public get quietUntil(): number {
-    if (
-      this.tracker.ackPending ||
-      this.wire.failed ||
-      this.closing ||
-      this.tracker.urgent.length > 0 ||
-      this.lanes.hasWaiting()
-    ) {
-      return 0
-    }
-
-    return Math.min(
-      this.rttEstimator.nextResendAt,
-      this.wire.lastSentAt + this.keepalive,
-    )
-  }
-
-  /**
-   * Whether it's owed an ack
-   */
-  public get owesAck(): boolean {
-    return this.tracker.ackPending
-  }
-
-  /**
-   * Queues a message, it goes out on the next flush or tick
-   * @param lane lane number
-   * @param content the bytes, don't change them afterwards
-   */
-  public send(lane: number, content: ByteBuf | Uint8Array | string): void {
-    this.lanes.enqueue(lane, content, this.state === 'closed' || this.closing)
-    this.wake(this)
+    return this.engine.failed
   }
 
   /**
    * Whether it's hanging up
    */
   public get closing(): boolean {
-    return this.deadline !== null
+    return this.engine.closing
+  }
+
+  /**
+   * Smoothed round trip in milliseconds
+   */
+  public get rtt(): number {
+    return this.engine.rtt
+  }
+
+  /**
+   * How many lanes there are
+   */
+  public get laneCount(): number {
+    return this.engine.laneCount
+  }
+
+  /**
+   * Most bytes a message holds in one packet
+   */
+  public get payloadSize(): number {
+    return this.engine.payloadSize
+  }
+
+  /**
+   * How messages on a lane get delivered
+   * @param lane lane number
+   */
+  public deliveryOf(lane: number): Delivery {
+    return this.engine.deliveryOf(lane)
+  }
+
+  /**
+   * Queues a message for the next flush or tick
+   * @param lane lane number
+   * @param content the bytes, don't change them afterwards
+   */
+  public send(lane: number, content: ByteBuf | Uint8Array | string): void {
+    if (this.watcher !== null) this.watcher(content)
+    this.engine.send(lane, content)
+  }
+
+  /**
+   * Hears about each message sent from now on
+   * @param watcher called with the bytes, or null to stop
+   */
+  public watch(watcher: PeerWatcher | null): void {
+    this.watcher = watcher
   }
 
   /**
    * Sends what's queued once and hangs up on the next pass
    */
   public close(): void {
-    if (this.state === 'closed') return
-
-    this.deadline = Number.NEGATIVE_INFINITY
-    this.pacing.lift()
-    this.wake(this)
+    this.engine.close()
   }
 
   /**
    * Hangs up once every reliable message is acked
-   * @param timeout longest it may take in ms, 5 seconds by default
+   * @param timeout longest it may take in ms
    */
   public finish(timeout: number = ReliablePeer.defaultFinishTimeout): void {
-    if (!Number.isFinite(timeout) || timeout < 0) {
-      throw new RangeError('Timeout is invalid')
-    }
-
-    if (this.state === 'closed' || this.closing) return
-
-    this.deadline = performance.now() + timeout
-    this.wake(this)
-  }
-
-  /**
-   * Why it should hang up now, or null
-   * @param now current time in ms
-   */
-  public ending(now: number): DisconnectReason | null {
-    if (this.wire.failed) return 'resends'
-    if (this.deadline === null) return null
-    if (this.deadline === Number.NEGATIVE_INFINITY) return 'local'
-    if (this.lanes.isIdle()) return 'local'
-
-    return now >= this.deadline ? 'timeout' : null
-  }
-
-  /**
-   * Reads a data packet whose kind and session already checked out
-   * @param bytes the whole packet
-   * @param now current time in ms
-   * @param out gets every message that's ready
-   */
-  public receive(
-    bytes: Uint8Array,
-    now: number,
-    out: ReliableMessage[],
-  ): ReceiptKind {
-    const cipher = this.cipher
-    let body: Uint8Array
-    if (cipher === null) {
-      body = bytes
-    } else {
-      const opened = this.guard.open(cipher, bytes)
-      if (opened === null) return this.guard.failureReceipt
-
-      body = opened
-    }
-
-    if (!this.guard.allowInbound(now)) return Receipt.refused
-
-    const sequence = ((bytes[5] ?? 0) << 8) | (bytes[6] ?? 0)
-    if (this.tracker.stale(sequence)) return Receipt.stale
-
-    const start = cipher === null ? dataHeaderSize : 0
-    const messageCount = this.scanner.scan(body, start)
-    if (messageCount < 0) return Receipt.malformed
-
-    this.lastReceivedAt = now
-    if (((bytes[0] ?? 0) & ackFlag) !== 0) {
-      const ack = ((bytes[7] ?? 0) << 8) | (bytes[8] ?? 0)
-      const bits =
-        ((bytes[9] ?? 0) << 24) |
-        ((bytes[10] ?? 0) << 16) |
-        ((bytes[11] ?? 0) << 8) |
-        (bytes[12] ?? 0)
-      this.tracker.acknowledgePackets(
-        ack,
-        bits,
-        now,
-        this.lanes.all,
-        this.rttEstimator,
-        this.pacing,
-        this.window,
-      )
-    }
-
-    this.arrivals = out
-    const receipt = this.scanner.read(body, messageCount)
-    if (receipt !== Receipt.taken) return receipt
-
-    this.tracker.track(sequence)
-    this.stats.packetsReceived += 1
-    this.stats.bytesReceived += bytes.length
-    if (body.length > start) this.tracker.notePayload()
-
-    return receipt
-  }
-
-  /**
-   * Checks a control packet really came from the other side
-   * @param bytes the control packet
-   */
-  public authenticate(bytes: Uint8Array): ReceiptKind {
-    const cipher = this.cipher
-    if (cipher === null) return Receipt.taken
-
-    return this.guard.open(cipher, bytes) === null
-      ? this.guard.failureReceipt
-      : Receipt.taken
+    this.engine.finish(timeout)
   }
 
   /**
    * Current counters and send state
    */
   public snapshot(): PeerSnapshot {
-    const snapshot: PeerSnapshot = {
-      ...this.stats,
-      queued: this.lanes.queued(),
-      inFlight: this.lanes.inFlight(),
-      rtt: this.rttEstimator.smoothed,
-      window: Math.floor(this.window.limit),
-      flightLimit: this.pacing.flightLimit,
-    }
-
-    return snapshot
-  }
-
-  /**
-   * Whether a tick has anything to do for it, checked before packing
-   * @param now current time in ms
-   */
-  public isDue(now: number): boolean {
-    if (
-      this.tracker.ackPending ||
-      this.tracker.urgent.length > 0 ||
-      now >= this.rttEstimator.nextResendAt
-    ) {
-      return true
-    }
-
-    if (now - this.wire.lastSentAt >= this.keepalive) return true
-
-    return this.lanes.hasWaiting()
-  }
-
-  /**
-   * Builds every packet that's due, resends first, then new messages, then acks and keep-alives
-   * @param now current time in ms
-   * @param out gets each finished packet
-   * @param force send a lone ack even for one packet
-   */
-  public pack(now: number, out: Uint8Array[], force: boolean): void {
-    if (this.state !== 'connected') return
-
-    this.wire.pack(now, out, force)
+    return this.engine.snapshot()
   }
 }

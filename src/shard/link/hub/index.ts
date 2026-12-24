@@ -1,4 +1,5 @@
 import type { Channel } from '../../../channel/index.ts'
+import { News } from '../../../news/index.ts'
 import { Cluster } from '../../../cluster/index.ts'
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import { LinkCipher } from '../../cipher/index.ts'
@@ -6,28 +7,26 @@ import type { ShardMessage } from '../../envelope/index.ts'
 import { LinkHandshake } from '../../handshake/index.ts'
 import type { Discovery, ShardPeer } from '../../member/index.ts'
 import { LinkBatch } from '../batch/index.ts'
-import type { ShardBytesListener } from '../bytes/index.ts'
+import type { ShardClosed } from '../closed/index.ts'
 import { LinkDiscovery } from '../cluster/index.ts'
-import type { ShardFence } from '../fence/index.ts'
 import { LinkContext } from '../context/index.ts'
 import { LinkFramer } from '../framer/index.ts'
 import { LinkGate } from '../gate/index.ts'
 import { LinkHandoff } from '../handoff/index.ts'
-import type { ShardMembership } from '../membership/index.ts'
 import { ShardReceiver } from '../receiver/index.ts'
-import type { ShardRelay } from '../relay/index.ts'
 import type { ShardResponder } from '../responder/index.ts'
 import { LinkRpc } from '../rpc/index.ts'
 import { LinkServer } from '../socket/index.ts'
 import type { LinkTally } from '../tally/index.ts'
 import { PeerTransport } from '../transport/index.ts'
-import type { ShardWatcher } from '../watcher/index.ts'
+import {
+  ShardBytes,
+  ShardEvents,
+  ShardHandoffs,
+  ShardSessions,
+  ShardMembers,
+} from '../view/index.ts'
 import { RelayWire } from '../wire/index.ts'
-
-/**
- * Hears that the link on this shard closed
- */
-export type ShardClosed = () => void
 
 /**
  * Called with a message from another shard
@@ -180,21 +179,6 @@ export type ShardLinkStats = {
  */
 export class ShardLink {
   /**
-   * Topic a new shard takes a handed off player on
-   */
-  public static readonly claimTopic: string = LinkHandoff.claimTopic
-
-  /**
-   * Topic a new shard confirms a player's arrival on
-   */
-  public static readonly settledTopic: string = LinkHandoff.settledTopic
-
-  /**
-   * Topic a shard names its process on
-   */
-  public static readonly instanceTopic: string = LinkHandoff.instanceTopic
-
-  /**
    * Ids run from 0 up to this
    */
   public static readonly maxShards: number = 1024
@@ -208,6 +192,31 @@ export class ShardLink {
    * This shard
    */
   public readonly id: number
+
+  /**
+   * Shards in the cluster right now
+   */
+  public readonly members: ShardMembers
+
+  /**
+   * What happens to the link and the shards around it
+   */
+  public readonly events: ShardEvents
+
+  /**
+   * Players on their way to another shard
+   */
+  public readonly handoffs: ShardHandoffs
+
+  /**
+   * Sessions players can come back to
+   */
+  public readonly sessions: ShardSessions
+
+  /**
+   * Raw bytes sent without a structured clone
+   */
+  public readonly bytes: ShardBytes
 
   /**
    * What every part of the link shares
@@ -277,12 +286,7 @@ export class ShardLink {
   /**
    * Player handoff, claim, recall and drain
    */
-  private readonly handoffs: LinkHandoff
-
-  /**
-   * Hears about the link closing
-   */
-  private readonly closers: Set<ShardClosed>
+  private readonly departures: LinkHandoff
 
   /**
    * Sets up a link, use open to start listening
@@ -336,7 +340,6 @@ export class ShardLink {
     this.handshake = handshake
     this.gate = gate
     this.insecure = options.insecure ?? false
-    this.closers = new Set<ShardClosed>()
 
     this.server = new LinkServer(own, localDirectory, instance)
     this.rpc = new LinkRpc(context, (message: ShardMessage): boolean =>
@@ -373,29 +376,47 @@ export class ShardLink {
         this.rpc.failShard(shard, reason)
       },
     )
-    this.handoffs = new LinkHandoff(
+    this.departures = new LinkHandoff(
       context,
       handoffTimeout,
-      (shard: number): boolean => this.has(shard),
+      (shard: number): boolean => this.cluster.has(shard),
       <T>(shard: number, topic: string, data: unknown): Promise<T> =>
         this.request<T>(shard, topic, data),
       (shard: number, topic: string, data: unknown): boolean =>
         this.send(shard, topic, data),
     )
 
+    this.members = new ShardMembers(id, this.cluster, this.transport)
+    this.events = new ShardEvents(context.listeners)
+    const check = (shard: number): void => {
+      this.check(shard)
+    }
+
+    this.handoffs = new ShardHandoffs(this.departures, check)
+    this.sessions = new ShardSessions(
+      (shard: number, token: string): Promise<boolean> =>
+        this.request<boolean>(shard, ShardSessions.topic, token),
+    )
+    this.bytes = new ShardBytes(context, this.wire, this.transport, check)
+
     this.rpc.handle(
-      ShardLink.claimTopic,
+      LinkHandoff.claimTopic,
       (claim: unknown, from: number): Uint8Array | null =>
-        this.handoffs.take(claim, from),
+        this.departures.take(claim, from),
     )
     this.rpc.handle(
-      ShardLink.instanceTopic,
+      LinkHandoff.instanceTopic,
       (): string => this.context.instance,
     )
+    this.rpc.handle(
+      ShardSessions.topic,
+      (token: unknown): boolean =>
+        typeof token === 'string' && this.sessions.has(token),
+    )
     this.rpc.on(
-      ShardLink.settledTopic,
+      LinkHandoff.settledTopic,
       (token: unknown, from: number): void => {
-        this.handoffs.settled(String(token), from)
+        if (typeof token === 'string') this.departures.settled(token, from)
       },
     )
   }
@@ -427,6 +448,7 @@ export class ShardLink {
       throw error
     }
 
+    News.shared.link(link)
     return link
   }
 
@@ -448,133 +470,10 @@ export class ShardLink {
   }
 
   /**
-   * Ids of every shard in order, this one included
-   */
-  public get members(): readonly number[] {
-    return this.cluster.members
-  }
-
-  /**
-   * How many shards there are right now, this one included
-   */
-  public get count(): number {
-    return this.cluster.count
-  }
-
-  /**
-   * Whether a shard is part of the cluster
-   * @param shard the id
-   */
-  public has(shard: number): boolean {
-    return this.cluster.has(shard)
-  }
-
-  /**
-   * Link protocol agreed with a shard, or null
-   * @param shard the id
-   */
-  public versionOf(shard: number): number | null {
-    return this.transport.versionOf(shard)
-  }
-
-  /**
-   * Whether shards come and go through discovery
-   */
-  public get isDynamic(): boolean {
-    return this.cluster.isDynamic
-  }
-
-  /**
-   * Milliseconds a shard that left may still serve, 0 without discovery
-   */
-  public get grace(): number {
-    return this.cluster.grace
-  }
-
-  /**
-   * Whether this shard lost its place in the cluster
-   */
-  public get isFenced(): boolean {
-    return this.cluster.isFenced
-  }
-
-  /**
-   * Calls back for each shard that joins
-   * @param listener told the new id
-   */
-  public onJoin(listener: ShardMembership): this {
-    this.cluster.onJoin(listener)
-    return this
-  }
-
-  /**
-   * Stops calling a join listener
-   * @param listener one given to onJoin
-   */
-  public offJoin(listener: ShardMembership): this {
-    this.cluster.offJoin(listener)
-    return this
-  }
-
-  /**
-   * Calls back for each shard that leaves
-   * @param listener told the id that left
-   */
-  public onLeave(listener: ShardMembership): this {
-    this.cluster.onLeave(listener)
-    return this
-  }
-
-  /**
-   * Stops calling a leave listener
-   * @param listener one given to onLeave
-   */
-  public offLeave(listener: ShardMembership): this {
-    this.cluster.offLeave(listener)
-    return this
-  }
-
-  /**
-   * Calls back if this shard loses its place and must stop serving
-   * @param listener told once
-   */
-  public onFence(listener: ShardFence): this {
-    this.cluster.onFence(listener)
-    return this
-  }
-
-  /**
-   * Stops calling a fence listener
-   * @param listener one given to onFence
-   */
-  public offFence(listener: ShardFence): this {
-    this.cluster.offFence(listener)
-    return this
-  }
-
-  /**
-   * Calls back once as the link closes
-   * @param listener called before connections drop
-   */
-  public onClose(listener: ShardClosed): this {
-    this.closers.add(listener)
-    return this
-  }
-
-  /**
-   * Stops telling a listener about the link closing
-   * @param listener one given to onClose
-   */
-  public offClose(listener: ShardClosed): this {
-    this.closers.delete(listener)
-    return this
-  }
-
-  /**
    * Counts since the link opened
    */
   public get stats(): ShardLinkStats {
-    return { ...this.tally, departing: this.handoffs.departingCount }
+    return { ...this.tally, departing: this.departures.departingCount }
   }
 
   /**
@@ -598,67 +497,6 @@ export class ShardLink {
    */
   public off(topic: string): this {
     this.rpc.off(topic)
-    return this
-  }
-
-  /**
-   * Hears everything other shards relay here, replacing any listener before it
-   * @param listener called once per record
-   */
-  public onRelay(listener: ShardRelay): this {
-    this.wire.onRelay(listener)
-    return this
-  }
-
-  /**
-   * Stops hearing relayed records
-   */
-  public offRelay(): this {
-    this.wire.offRelay()
-    return this
-  }
-
-  /**
-   * Whether something hears relayed records
-   */
-  public get relays(): boolean {
-    return this.wire.relays
-  }
-
-  /**
-   * Hears the raw bytes other shards send on one topic
-   * @param topic the topic
-   * @param listener gets each payload and the shard it came from
-   */
-  public onBytes(topic: string, listener: ShardBytesListener): this {
-    this.wire.onBytes(topic, listener)
-    return this
-  }
-
-  /**
-   * Stops hearing raw bytes on a topic
-   * @param topic the topic
-   */
-  public offBytes(topic: string): this {
-    this.wire.offBytes(topic)
-    return this
-  }
-
-  /**
-   * Calls back each time a connection to another shard is lost
-   * @param watcher told which shard
-   */
-  public watch(watcher: ShardWatcher): this {
-    this.transport.watch(watcher)
-    return this
-  }
-
-  /**
-   * Stops calling a watcher
-   * @param watcher one given to watch
-   */
-  public unwatch(watcher: ShardWatcher): this {
-    this.transport.unwatch(watcher)
     return this
   }
 
@@ -729,74 +567,6 @@ export class ShardLink {
   }
 
   /**
-   * Sends raw bytes to several shards, encoded once
-   * @param shards who gets them
-   * @param topic the topic
-   * @param bytes the payload
-   */
-  public relay(
-    shards: readonly number[],
-    topic: string,
-    bytes: Uint8Array,
-  ): void {
-    if (this.context.isClosed) throw new Error('Link is closed')
-
-    const head = this.wire.headFor(topic, bytes.length)
-    const size = head.length + bytes.length
-    if (size + 2 > this.context.maxMessageSize) {
-      throw new RangeError('Message is too large')
-    }
-
-    for (const shard of shards) {
-      if (shard === this.id) continue
-      const peer = this.transport.connect(shard)
-      if (peer === null || this.transport.isBacked(peer, size)) {
-        this.tally.shed += 1
-        continue
-      }
-
-      this.tally.sent += 1
-      this.wire.append(peer, head, bytes, size)
-      this.transport.mark(peer)
-    }
-  }
-
-  /**
-   * Sends raw bytes to one shard after everything sent before, false if they were dropped
-   * @param shard the target
-   * @param topic the topic
-   * @param bytes the payload
-   */
-  public sendBytes(shard: number, topic: string, bytes: Uint8Array): boolean {
-    this.check(shard)
-
-    const head = this.wire.headFor(topic, bytes.length)
-    const size = head.length + bytes.length
-    if (size + 2 > this.context.maxMessageSize) {
-      throw new RangeError('Message is too large')
-    }
-
-    if (shard === this.id) {
-      const copy = bytes.slice()
-      queueMicrotask((): void => {
-        this.wire.dispatchLocalBytes(topic, copy)
-      })
-      return true
-    }
-
-    const peer = this.transport.connect(shard)
-    if (peer === null || this.transport.isBacked(peer, size)) {
-      this.tally.shed += 1
-      return false
-    }
-
-    this.tally.sent += 1
-    this.wire.append(peer, head, bytes, size)
-    this.transport.mark(peer)
-    return true
-  }
-
-  /**
    * Asks one shard something and waits for its reply
    * @param shard the target
    * @param topic the topic
@@ -818,44 +588,11 @@ export class ShardLink {
   }
 
   /**
-   * Keeps a player's state for another shard to claim and returns their token
-   * @param shard the new shard
-   * @param state anything structured clone can copy
-   */
-  public handoff(shard: number, state: unknown): string {
-    this.check(shard)
-    return this.handoffs.handoff(shard, state)
-  }
-
-  /**
-   * Takes a handed off player from their old shard, or null
-   * @param token from handoff
-   */
-  public claim<T>(token: string): Promise<T | null> {
-    return this.handoffs.claim<T>(token)
-  }
-
-  /**
-   * Takes back a player who never arrived, or null
-   * @param token from handoff
-   */
-  public recall<T>(token: string): Promise<T | null> {
-    return this.handoffs.recall<T>(token)
-  }
-
-  /**
-   * Waits for every handoff to leave
-   */
-  public drain(): Promise<void> {
-    return this.handoffs.drain()
-  }
-
-  /**
    * Handles a frame that came in from another shard
    * @param kind what the frame carries
    * @param body the frame without its kind
    */
-  public accept(kind: number, body: Uint8Array): void {
+  private accept(kind: number, body: Uint8Array): void {
     if (kind === LinkFramer.relayKind) {
       this.wire.unpack(body)
       return
@@ -888,14 +625,6 @@ export class ShardLink {
   }
 
   /**
-   * Handles a message that came in from another shard
-   * @param message what was decoded
-   */
-  public deliver(message: ShardMessage): void {
-    this.rpc.deliver(message)
-  }
-
-  /**
    * Stops listening, drops connections and fails every waiting request
    */
   public async close(): Promise<void> {
@@ -903,11 +632,17 @@ export class ShardLink {
 
     this.transport.flushNow()
     this.context.close()
-    for (const listener of [...this.closers]) listener()
-    this.closers.clear()
+    this.context.tell<'close'>('close', (listener: ShardClosed): void => {
+      listener()
+    })
+    for (const listeners of Object.values(this.context.listeners)) {
+      listeners.clear()
+    }
+
+    this.sessions.clear()
     this.cluster.stop()
     this.rpc.close()
-    this.handoffs.close()
+    this.departures.close()
     this.wire.clear()
     await this.transport.close()
     await this.server.close()

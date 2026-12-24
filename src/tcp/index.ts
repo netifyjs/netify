@@ -1,4 +1,3 @@
-export { Admission } from './admission/index.ts'
 export { Bootstrap } from './client/index.ts'
 export type {
   ClientOptions,

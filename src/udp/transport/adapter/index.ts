@@ -98,6 +98,13 @@ export class DatagramTransport implements Transport {
   }
 
   /**
+   * Settles once the ended socket is gone, or null if it is already
+   */
+  public get released(): Promise<void> | null {
+    return this.handle.socket.released ?? null
+  }
+
+  /**
    * Points failure reports at the channel
    * @param channel the channel on top
    */

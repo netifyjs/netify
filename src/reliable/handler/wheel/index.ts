@@ -1,4 +1,4 @@
-import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerEngine } from '../../peer/index.ts'
 
 /**
  * Peers the tick looks at, with quiet ones set aside
@@ -13,12 +13,12 @@ export class RestingWheel {
   /**
    * Peers every tick looks at
    */
-  public readonly awake: Set<ReliablePeer>
+  public readonly awake: Set<PeerEngine>
 
   /**
    * Quiet peers by the slot they wake in
    */
-  private readonly resting: Map<number, Set<ReliablePeer>>
+  private readonly resting: Map<number, Set<PeerEngine>>
 
   /**
    * Last slot whose peers were woken
@@ -29,63 +29,63 @@ export class RestingWheel {
    * Starts with nobody on it
    */
   public constructor() {
-    this.awake = new Set<ReliablePeer>()
-    this.resting = new Map<number, Set<ReliablePeer>>()
+    this.awake = new Set<PeerEngine>()
+    this.resting = new Map<number, Set<PeerEngine>>()
     this.wokenTo = 0
   }
 
   /**
    * Puts a new peer among the awake ones
-   * @param peer the peer
+   * @param engine the peer
    */
-  public add(peer: ReliablePeer): void {
-    this.awake.add(peer)
+  public add(engine: PeerEngine): void {
+    this.awake.add(engine)
   }
 
   /**
    * Takes a peer off the wheel
-   * @param peer the peer
+   * @param engine the peer
    */
-  public remove(peer: ReliablePeer): void {
-    this.rouse(peer)
-    this.awake.delete(peer)
+  public remove(engine: PeerEngine): void {
+    this.rouse(engine)
+    this.awake.delete(engine)
   }
 
   /**
    * Wakes a resting peer
-   * @param peer the peer
+   * @param engine the peer
    */
-  public rouse(peer: ReliablePeer): void {
-    const slot = peer.restingIn
+  public rouse(engine: PeerEngine): void {
+    const slot = engine.restingIn
     if (slot < 0) return
 
     const resting = this.resting.get(slot)
-    resting?.delete(peer)
+    resting?.delete(engine)
     if (resting?.size === 0) this.resting.delete(slot)
-    peer.restingIn = -1
-    this.awake.add(peer)
+    engine.restingIn = -1
+    this.awake.add(engine)
   }
 
   /**
    * Sets a peer aside if it's quiet for long enough
-   * @param peer the peer
+   * @param engine the peer
    * @param until next time it needs looking at in ms
    * @param now current time in ms
    */
-  public rest(peer: ReliablePeer, until: number, now: number): void {
+  public rest(engine: PeerEngine, until: number, now: number): void {
     const step = RestingWheel.step
     if (until - now < step * 2) return
 
     const slot = Math.floor(until / step)
     const resting = this.resting.get(slot)
     if (resting === undefined) {
-      this.resting.set(slot, new Set<ReliablePeer>([peer]))
+      this.resting.set(slot, new Set<PeerEngine>([engine]))
     } else {
-      resting.add(peer)
+      resting.add(engine)
     }
 
-    peer.restingIn = slot
-    this.awake.delete(peer)
+    engine.restingIn = slot
+    this.awake.delete(engine)
   }
 
   /**
@@ -104,9 +104,9 @@ export class RestingWheel {
       if (resting === undefined) continue
 
       this.resting.delete(due)
-      for (const peer of resting) {
-        peer.restingIn = -1
-        this.awake.add(peer)
+      for (const engine of resting) {
+        engine.restingIn = -1
+        this.awake.add(engine)
       }
     }
 

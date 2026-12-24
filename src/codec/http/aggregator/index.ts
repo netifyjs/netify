@@ -1,7 +1,7 @@
 import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
-import { DecoderError } from '../../error/index.ts'
+import { DecoderError } from '../../../error/index.ts'
 import type { HttpHeaders } from '../headers/index.ts'
 import { HeaderSyntax } from '../headers/syntax/index.ts'
 import { HttpContent } from '../message/content/index.ts'

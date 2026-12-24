@@ -68,10 +68,11 @@ export class SocketTransport implements Transport {
   }
 
   /**
-   * Peer port
+   * Peer port, or 0 once Bun forgot it
    */
   public get remotePort(): number {
-    return this.socket.remotePort
+    const port: unknown = this.socket.remotePort
+    return typeof port === 'number' ? port : 0
   }
 
   /**

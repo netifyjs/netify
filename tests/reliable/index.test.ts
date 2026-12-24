@@ -18,6 +18,8 @@ import {
   disconnectPacket,
   PeerConnected,
   PeerDisconnected,
+  type PeerEngine,
+  type PeerRegistry,
   readUint32,
   refusalMessage,
   refusePacket,
@@ -174,6 +176,15 @@ afterEach(async (): Promise<void> => {
       .map((channel: DatagramChannel): Promise<void> => channel.close()),
   )
 })
+
+/**
+ * What a handler runs its peers with
+ * @param handler the handler
+ */
+const enginesOf = (handler: ReliableHandler): PeerEngine[] => {
+  const { registry } = handler as unknown as { registry: PeerRegistry }
+  return [...registry.engines]
+}
 
 describe('ReliableHandler', (): void => {
   test('delivers in order through loss and keeps large messages whole', async (): Promise<void> => {
@@ -379,7 +390,7 @@ describe('ReliableHandler', (): void => {
     })
     const peer = await client.connected
     await until((): boolean => handler.peers.size === 1)
-    const broken = [...handler.peers][0]
+    const broken = enginesOf(handler)[0]
     if (broken === undefined) throw new Error('Peer is missing')
 
     broken.pack = (): void => {
@@ -914,9 +925,7 @@ describe('ReliableBootstrap', (): void => {
     await Promise.all([firstClient.connected, secondClient.connected])
     await until((): boolean => encryptedHandler.peers.size === 2)
 
-    const peers = [...encryptedHandler.peers]
-    const exhaustedPeer = peers[0]
-    const healthyPeer = peers[1]
+    const [exhaustedPeer, healthyPeer] = enginesOf(encryptedHandler)
     if (exhaustedPeer?.cipher === null || exhaustedPeer === undefined) {
       throw new Error('Peer cipher is missing')
     }
@@ -932,7 +941,7 @@ describe('ReliableBootstrap', (): void => {
 
     const disconnected = serverInbox.events.find(
       (event: unknown): event is PeerDisconnected =>
-        event instanceof PeerDisconnected && event.peer === exhaustedPeer,
+        event instanceof PeerDisconnected && event.peer === exhaustedPeer.peer,
     )
     expect<string | undefined>(disconnected?.reason).toBe('local')
     expect<string[]>(serverInbox.errors).toEqual([

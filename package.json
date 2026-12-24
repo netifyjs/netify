@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/netify",
   "description": "A Netty-inspired networking framework for Bun, for TCP, UDP, reliable UDP and WebSocket game servers",
-  "version": "1.5.1",
+  "version": "2.0.0",
   "type": "module",
   "exports": {
     ".": {
@@ -9,15 +9,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./errors": {
-      "bun": "./src/codec/error/index.ts",
-      "types": "./dist/codec/error/index.d.ts",
-      "default": "./dist/codec/error/index.js"
-    },
-    "./quantizer": {
-      "bun": "./src/buffer/quantizer/index.ts",
-      "types": "./dist/buffer/quantizer/index.d.ts",
-      "default": "./dist/buffer/quantizer/index.js"
+    "./*": {
+      "bun": "./src/entry/*/index.ts",
+      "types": "./dist/entry/*/index.d.ts",
+      "default": "./dist/entry/*/index.js"
     }
   },
   "files": [
@@ -35,7 +30,7 @@
     "check": "bun run typecheck && bun run lint && bun --bun prettier --check . && bun test"
   },
   "engines": {
-    "bun": ">=1.4.0",
+    "bun": ">=1.4.4",
     "node": ">=22.15.0"
   },
   "author": "Sxip",

@@ -23,11 +23,11 @@ describe('RemoteDirectory', (): void => {
     await Bun.sleep(50)
 
     const heard: string[] = []
-    first.onRelay((topic: string): void => {
+    first.bytes.onRelay((topic: string): void => {
       heard.push(topic)
     })
     for (let index = 0; index < 20; index++) {
-      first.sendBytes(1, 'noise', new Uint8Array(50_000))
+      first.bytes.send(1, 'noise', new Uint8Array(50_000))
     }
 
     const before = first.stats.shed
@@ -56,7 +56,7 @@ describe('RemoteDirectory', (): void => {
     await Bun.sleep(50)
 
     const heard: string[] = []
-    second.onRelay((topic: string): void => {
+    second.bytes.onRelay((topic: string): void => {
       heard.push(topic)
     })
     near.publish('forest', new Uint8Array([1]))

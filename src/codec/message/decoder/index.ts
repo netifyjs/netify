@@ -1,5 +1,5 @@
 import { InboundHandlerAdapter } from '../../../channel/handler/inbound/index.ts'
-import { DecoderError } from '../../error/index.ts'
+import { DecoderError } from '../../../error/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 
 /**

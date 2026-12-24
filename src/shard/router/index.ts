@@ -1,4 +1,8 @@
-export type { ShardRouteOptions, ShardRouterOptions } from './dispatch/index.ts'
+export type {
+  ShardRouteOptions,
+  ShardRouterOptions,
+  ShardRouterStats,
+} from './dispatch/index.ts'
 export type {
   ScatterHandler,
   ScatterResult,

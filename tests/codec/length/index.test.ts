@@ -6,10 +6,10 @@ import {
   type HandlerContext,
 } from '../../../src/channel/index.ts'
 import {
-  EncoderError,
   LengthFieldBasedFrameDecoder,
   LengthFieldPrepender,
 } from '../../../src/codec/index.ts'
+import { EncoderError } from '../../../src/error/index.ts'
 import { Harness } from '../../fixtures/harness/index.ts'
 
 /**

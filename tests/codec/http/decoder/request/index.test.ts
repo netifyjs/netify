@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
-  DecoderError,
   HttpContent,
   HttpDecoderError,
   HttpMethod,
@@ -10,6 +9,7 @@ import {
   HttpResponseStatus,
   LastHttpContent,
 } from '../../../../../src/codec/index.ts'
+import { DecoderError } from '../../../../../src/error/index.ts'
 import { Harness } from '../../../../fixtures/harness/index.ts'
 
 /**

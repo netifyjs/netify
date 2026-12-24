@@ -1,4 +1,5 @@
 import type { Logger } from '../../../logger/index.ts'
+import type { LinkListeners, ShardEventMap } from '../listeners/index.ts'
 import type { LinkTally } from '../tally/index.ts'
 
 /**
@@ -35,6 +36,11 @@ export class LinkContext {
    * Running totals
    */
   public readonly tally: LinkTally
+
+  /**
+   * Who hears about joins, losses and the close
+   */
+  public readonly listeners: LinkListeners
 
   /**
    * Set by close
@@ -74,6 +80,13 @@ export class LinkContext {
       recalled: 0,
       expired: 0,
     }
+    this.listeners = {
+      join: new Set<ShardEventMap['join']>(),
+      leave: new Set<ShardEventMap['leave']>(),
+      fence: new Set<ShardEventMap['fence']>(),
+      close: new Set<ShardEventMap['close']>(),
+      lost: new Set<ShardEventMap['lost']>(),
+    }
     this.closed = false
   }
 
@@ -82,6 +95,24 @@ export class LinkContext {
    */
   public get isClosed(): boolean {
     return this.closed
+  }
+
+  /**
+   * Tells everyone who listens for an event
+   * @param name the event
+   * @param call calls one listener
+   */
+  public tell<Name extends keyof ShardEventMap>(
+    name: Name,
+    call: (listener: ShardEventMap[Name]) => void,
+  ): void {
+    for (const listener of [...this.listeners[name]]) {
+      try {
+        call(listener)
+      } catch (err) {
+        this.logger.warn({ err, event: name }, 'Shard listener failed')
+      }
+    }
   }
 
   /**

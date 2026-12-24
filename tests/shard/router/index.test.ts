@@ -230,6 +230,8 @@ describe('ShardRouter', (): void => {
 
     const missingError = await caught(router0.ask<string>(0, 'missing', null))
     expect<string>(missingError.message).toBe('Topic has no handler')
+    expect(router0.stats).toMatchObject({ asked: 3, answered: 1, failures: 1 })
+    expect(router1.stats).toMatchObject({ asked: 0, answered: 1, failures: 0 })
   })
 
   test('delivers fire-and-forget send locally and remotely', async (): Promise<void> => {
@@ -287,6 +289,8 @@ describe('ShardRouter', (): void => {
     expect<boolean>(router0.send(1, 'notify', 'there')).toBe(true)
     await waitUntil((): boolean => remoteEvents.length === 1)
     expect<string[]>(remoteEvents).toEqual(['1:0:there'])
+    expect(router0.stats).toMatchObject({ sent: 2, received: 1, dropped: 0 })
+    expect(router1.stats).toMatchObject({ sent: 0, received: 1 })
   })
 
   test('scatters in parallel across shards and isolates per-shard failures', async (): Promise<void> => {
@@ -739,19 +743,20 @@ describe('ShardRouter', (): void => {
       (): boolean => slots0.stats.held > 0 && slots1.stats.held > 0,
     )
 
+    const candidates = Array.from(
+      { length: 4096 },
+      (_: unknown, index: number): number => index,
+    )
     let numericKey = -1
-    for (let candidate = 0; candidate < 4096; candidate++) {
-      if (
-        slots0.ownerOf(candidate) === 1 &&
-        slots1.owns(candidate) &&
-        slots1.ownerOf(String(candidate)) === 0
-      ) {
-        numericKey = candidate
-        break
-      }
-    }
-
-    expect<number>(numericKey).toBeGreaterThanOrEqual(0)
+    await waitUntil((): boolean => {
+      numericKey = candidates.findIndex(
+        (candidate: number): boolean =>
+          slots0.ownerOf(candidate) === 1 &&
+          slots1.owns(candidate) &&
+          slots1.ownerOf(String(candidate)) === 0,
+      )
+      return numericKey >= 0
+    })
 
     const router0 = ShardRouter.of({
       /**

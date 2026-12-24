@@ -117,6 +117,11 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   private readonly idleMonitor: NodeWebSocketIdleMonitor | null
 
   /**
+   * Whether it may not keep the process running
+   */
+  private isBackground: boolean
+
+  /**
    * @param server Node net or tls server
    * @param bound bound host and port holder
    * @param options server options
@@ -140,6 +145,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     this.rawSockets = rawSockets
     this.sockets = new Set<NodeWebSocketAdapter<T>>()
     this.reloadTls = reloadTls
+    this.isBackground = false
     this.idleMonitor =
       options.websocket.idleTimeout > 0
         ? new NodeWebSocketIdleMonitor(
@@ -237,6 +243,8 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
 
     const trackRaw = (raw: net.Socket): void => {
       rawSockets.add(raw)
+      if (instance.isBackground) raw.unref()
+
       raw.once('close', (): void => {
         rawSockets.delete(raw)
       })
@@ -277,6 +285,15 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     for (const raw of [...this.rawSockets]) {
       raw.destroy()
     }
+  }
+
+  /**
+   * Lets the process exit with sockets still connected
+   */
+  public unref(): void {
+    this.isBackground = true
+    this.server.unref()
+    for (const raw of this.rawSockets) raw.unref()
   }
 
   /**

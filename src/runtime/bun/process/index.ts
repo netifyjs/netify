@@ -1,4 +1,5 @@
 import type { RuntimeProcess } from '../../types/process/handle/index.ts'
+import { RuntimePreload } from '../../preload/index.ts'
 import type { RuntimeSpawnOptions } from '../../types/process/spawn/index.ts'
 import type { BunGlobal } from '../native/global/index.ts'
 import type { NativeBunSubprocess } from '../native/subprocess/index.ts'
@@ -29,11 +30,17 @@ export class BunProcessAdapter implements RuntimeProcess {
     bun: BunGlobal,
     options: RuntimeSpawnOptions,
   ): RuntimeProcess {
+    const preload = RuntimePreload.shared.path
     const raw = bun.spawn({
       /**
        * Executable and script command line
        */
-      cmd: [process.execPath, options.script, ...(options.argv ?? [])],
+      cmd: [
+        process.execPath,
+        ...(preload === null ? [] : ['--preload', preload]),
+        options.script,
+        ...(options.argv ?? []),
+      ],
       ...(options.env === undefined ? {} : { env: options.env }),
       /**
        * No child stdin

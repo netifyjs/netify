@@ -56,8 +56,9 @@ describe('Cluster', (): void => {
     }).start()
     clusters.push(cluster)
     const seen = new Set<string>()
+    const deadline = Date.now() + 10000
 
-    for (let attempt = 0; attempt < 200 && seen.size < 2; attempt++) {
+    while (seen.size < 2 && Date.now() < deadline) {
       const line = await greet(port)
       if (line === '') await Bun.sleep(20)
       else seen.add(line)
@@ -113,12 +114,18 @@ describe('Cluster', (): void => {
     }).start()
     clusters.push(cluster)
 
+    const started = (): number =>
+      existsSync(starts)
+        ? readFileSync(starts, 'utf8').trim().split('\n').length
+        : 0
+    const deadline = Date.now() + 6000
+
     await Bun.sleep(1500)
-    const restarts = cluster.stats.restarts
+    while (started() < 2 && Date.now() < deadline) await Bun.sleep(20)
+
     await cluster.stop()
-    const count = existsSync(starts)
-      ? readFileSync(starts, 'utf8').trim().split('\n').length
-      : 0
+    const restarts = cluster.stats.restarts
+    const count = started()
     rmSync(starts, { force: true })
     await stopping.stdout.getReader().read()
     stopping.kill('SIGTERM')

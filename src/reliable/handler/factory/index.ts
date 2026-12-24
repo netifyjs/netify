@@ -1,7 +1,7 @@
 import type { PacketAddress } from '../../../udp/packet/index.ts'
 import { PacketCipher } from '../../cipher/index.ts'
 import { dataHeaderSize, messageHeaderSize } from '../../packet/index.ts'
-import { ReliablePeer } from '../../peer/index.ts'
+import { PeerEngine } from '../../peer/index.ts'
 import type { Terms } from '../../terms/index.ts'
 import type { HandlerSettings } from '../settings/index.ts'
 
@@ -18,7 +18,7 @@ export class PeerFactory {
   /**
    * Wake callback passed to every peer
    */
-  private readonly wake: (peer: ReliablePeer) => void
+  private readonly wake: (engine: PeerEngine) => void
 
   /**
    * Sets up peer construction for one handler
@@ -27,7 +27,7 @@ export class PeerFactory {
    */
   public constructor(
     settings: HandlerSettings,
-    wake: (peer: ReliablePeer) => void,
+    wake: (engine: PeerEngine) => void,
   ) {
     this.settings = settings
     this.wake = wake
@@ -56,7 +56,7 @@ export class PeerFactory {
     salt: number,
     terms: Terms,
     cipher: PacketCipher | null,
-  ): ReliablePeer {
+  ): PeerEngine {
     const settings = this.settings
     const mtu =
       settings.encryption === null
@@ -64,7 +64,7 @@ export class PeerFactory {
         : terms.mtu - PacketCipher.overhead
     const payload = mtu - dataHeaderSize - messageHeaderSize
 
-    return new ReliablePeer(
+    return new PeerEngine(
       {
         /**
          * Remote peer address

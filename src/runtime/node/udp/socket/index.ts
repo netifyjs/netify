@@ -94,6 +94,11 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   private stuck: boolean
 
   /**
+   * Waits for the last sends of a closed socket, or null
+   */
+  private leaving: PromiseWithResolvers<undefined> | null
+
+  /**
    * Bytes handed to dgram since the last completed send
    */
   private handed: number
@@ -128,6 +133,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
     this.isClosed = false
     this.rawClosed = false
     this.stuck = false
+    this.leaving = null
     this.handed = 0
     this.unsettled = 0
     this.onSendResult = (error: Error | null): void => {
@@ -135,8 +141,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
       if (this.unsettled === 0) this.handed = 0
       if (this.isClosed) {
         if (this.unsettled === 0 && !this.rawClosed) {
-          this.rawClosed = true
-          this.raw.close()
+          this.release()
         }
 
         return
@@ -317,6 +322,16 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   }
 
   /**
+   * Settles once the last sends are out and the port is free, or null if it is
+   */
+  public get released(): Promise<void> | null {
+    if (this.rawClosed) return null
+
+    this.leaving ??= Promise.withResolvers<undefined>()
+    return this.leaving.promise
+  }
+
+  /**
    * Connected peer address, or null
    */
   public get remoteAddress(): RuntimeUdpRemoteAddress | null {
@@ -437,8 +452,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
 
     this.isClosed = true
     if (this.unsettled === 0 && !this.rawClosed) {
-      this.rawClosed = true
-      this.raw.close()
+      this.release()
     }
   }
 
@@ -510,6 +524,16 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
   private markClosed(): void {
     this.isClosed = true
     this.rawClosed = true
+    this.leaving?.resolve(undefined)
+  }
+
+  /**
+   * Closes the socket under this one
+   */
+  private release(): void {
+    this.rawClosed = true
+    this.raw.close()
+    this.leaving?.resolve(undefined)
   }
 
   /**

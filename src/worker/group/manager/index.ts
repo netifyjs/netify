@@ -1,6 +1,7 @@
 import { Cluster } from '../../../cluster/index.ts'
 import { RestartPolicy } from '../../../cluster/restart/index.ts'
 import { type Logger, ConsoleLogger } from '../../../logger/index.ts'
+import { News } from '../../../news/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type { RuntimeThread } from '../../../runtime/types/index.ts'
 import { WorkerScript } from '../../script/index.ts'
@@ -145,6 +146,7 @@ export class WorkerGroup {
     this.stoppable = new Set<RuntimeThread>()
     this.running = false
     this.restarts = 0
+    News.shared.group(this)
   }
 
   /**

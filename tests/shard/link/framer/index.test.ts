@@ -25,21 +25,21 @@ describe('LinkFramer', (): void => {
       .on('note', (data: unknown): void => {
         heard.push(String(data))
       })
-      .onBytes('bytes', (bytes: Uint8Array): void => {
-        heard.push(String(bytes[0]))
-      })
       .handle('double', (data: unknown): number => Number(data) * 2)
       .handle('broken', (): never => {
         throw new Error('Shop is shut')
       })
+    second.bytes.on('bytes', (bytes: Uint8Array): void => {
+      heard.push(String(bytes[0]))
+    })
     first.send(1, 'note', 1)
-    first.sendBytes(1, 'bytes', Uint8Array.of(2))
+    first.bytes.send(1, 'bytes', Uint8Array.of(2))
     first.send(1, 'note', 3)
     const doubled = first.request<number>(1, 'double', 4)
     const broken = first
       .request<number>(1, 'broken', null)
       .catch((error: unknown): string => String(error))
-    first.sendBytes(1, 'bytes', Uint8Array.of(4))
+    first.bytes.send(1, 'bytes', Uint8Array.of(4))
 
     expect<unknown[]>(await Promise.all([doubled, broken])).toEqual([
       8,
@@ -47,7 +47,7 @@ describe('LinkFramer', (): void => {
     ])
     await LocalShards.until((): boolean => heard.length === 4)
     expect<string[]>(heard).toEqual(['1', '2', '3', '4'])
-    expect<number | null>(first.versionOf(1)).toBe(6)
+    expect<number | null>(first.members.versionOf(1)).toBe(6)
   })
 
   test('sheds messages past the dial limit while it dials', async (): Promise<void> => {
@@ -57,7 +57,7 @@ describe('LinkFramer', (): void => {
 
     let queued = 0
     for (let index = 0; index < 5000; index++) {
-      if (index % 100 === 0) first.sendBytes(1, 'bytes', Uint8Array.of(1))
+      if (index % 100 === 0) first.bytes.send(1, 'bytes', Uint8Array.of(1))
       if (first.send(1, 'note', index)) queued += 1
     }
 
@@ -87,7 +87,7 @@ describe('LinkFramer', (): void => {
     await LocalShards.until((): boolean => legacy?.messages.length === 1)
 
     expect<number[]>([...welcome]).toEqual([5, 5])
-    expect<number | null>(link.versionOf(1)).toBe(5)
+    expect<number | null>(link.members.versionOf(1)).toBe(5)
     expect<ShardMessage[]>(legacy.messages).toEqual([
       { ...question, kind: 'reply', from: 0, to: 1, data: 42 },
     ])

@@ -1,6 +1,6 @@
 import { isIPv6 } from 'node:net'
 
-import { DecoderError } from '../../../error/index.ts'
+import { DecoderError } from '../../../../error/index.ts'
 import { HttpHeaders } from '../../headers/index.ts'
 import type { HttpMessage } from '../../message/head/index.ts'
 import { HttpRequest } from '../../message/request/index.ts'

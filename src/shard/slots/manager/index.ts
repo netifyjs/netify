@@ -1,5 +1,6 @@
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
+import { News } from '../../../news/index.ts'
 import type { ShardLink } from '../../link/index.ts'
 import { SlotTable } from '../table/index.ts'
 import type { SlotAnswer } from '../answer/index.ts'
@@ -186,7 +187,7 @@ export class ShardSlots {
    */
   private constructor(options: ShardSlotsOptions) {
     const logger = options.logger ?? new ConsoleLogger()
-    const settle = options.settle ?? (options.link.isDynamic ? 3000 : 0)
+    const settle = options.settle ?? (options.link.members.isDynamic ? 3000 : 0)
     const concurrency = options.concurrency ?? 4
     const interval = options.interval ?? 2000
 
@@ -232,7 +233,7 @@ export class ShardSlots {
       this.state.dropShard(shard)
       this.sync.dropShard(shard)
       this.rebalance.dropShard(shard)
-      this.survey.noteLeave(shard, this.link.grace)
+      this.survey.noteLeave(shard, this.link.members.grace)
       this.changed()
     }
     this.closed = (): void => {
@@ -259,6 +260,7 @@ export class ShardSlots {
       slots.tick()
     }, ShardSlots.tickEvery)
     slots.timer.unref()
+    News.shared.slots(slots)
     return slots
   }
 
@@ -377,11 +379,11 @@ export class ShardSlots {
       .off(this.state.topic('load'))
       .off(this.state.topic('override'))
       .off(this.state.topic('drain'))
-      .offJoin(this.joined)
-      .offLeave(this.left)
-      .offFence(this.fenced)
-      .offClose(this.closed)
-      .unwatch(this.lost)
+    this.link.events.off('join', this.joined)
+    this.link.events.off('leave', this.left)
+    this.link.events.off('fence', this.fenced)
+    this.link.events.off('close', this.closed)
+    this.link.events.off('lost', this.lost)
     this.emptied?.resolve(undefined)
     this.emptied = null
   }
@@ -392,7 +394,7 @@ export class ShardSlots {
    */
   private static refusal(options: ShardSlotsOptions): string | null {
     if (!options.link.isOpen) return 'Link is closed'
-    if (options.link.isFenced) return 'Link is fenced'
+    if (options.link.members.isFenced) return 'Link is fenced'
     if (options.name === '') return 'Name is empty'
 
     const concurrency = options.concurrency ?? 4
@@ -451,16 +453,16 @@ export class ShardSlots {
         this.state.steer(data)
       })
       .on(this.state.topic('drain'), (data: unknown): void => {
-        if (typeof data !== 'number' || !this.link.has(data)) return
+        if (typeof data !== 'number' || !this.link.members.has(data)) return
 
         this.state.draining.add(data)
         this.state.retarget()
       })
-      .onJoin(this.joined)
-      .onLeave(this.left)
-      .onFence(this.fenced)
-      .onClose(this.closed)
-      .watch(this.lost)
+    this.link.events.on('join', this.joined)
+    this.link.events.on('leave', this.left)
+    this.link.events.on('fence', this.fenced)
+    this.link.events.on('close', this.closed)
+    this.link.events.on('lost', this.lost)
   }
 
   /**
@@ -468,7 +470,7 @@ export class ShardSlots {
    * @param from the shard
    */
   private meet(from: number): void {
-    if (!this.link.has(from)) this.survey.noteChange()
+    if (!this.link.members.has(from)) this.survey.noteChange()
   }
 
   /**
@@ -507,7 +509,7 @@ export class ShardSlots {
     const emptied = this.emptied
     if (emptied === null) return
 
-    const nowhere = this.link.members.every((shard: number): boolean =>
+    const nowhere = this.link.members.ids.every((shard: number): boolean =>
       this.state.draining.has(shard),
     )
     if (this.state.count > 0 && !nowhere) return

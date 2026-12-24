@@ -1,8 +1,8 @@
 import { ByteBuf } from '../../buffer/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { DuplexHandlerAdapter } from '../../channel/handler/duplex/index.ts'
-import { DecoderError } from '../error/decoder/index.ts'
-import { EncoderError } from '../error/encoder/index.ts'
+import { DecoderError } from '../../error/decoder/index.ts'
+import { EncoderError } from '../../error/encoder/index.ts'
 
 /**
  * How to turn messages into bytes and back

@@ -3,6 +3,7 @@ import { isIPv6 } from 'node:net'
 import type { ChannelOptions } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
 import { ConsoleLogger } from '../../../logger/console/index.ts'
+import { News } from '../../../news/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeUdpBufferKind,
@@ -95,6 +96,18 @@ export class DatagramBootstrap {
    * @param options local address, defaults to any interface and port
    */
   public async bind(
+    options: DatagramBindOptions = {},
+  ): Promise<DatagramChannel> {
+    const channel = await this.bindSilently(options)
+    News.shared.listener(channel)
+    return channel
+  }
+
+  /**
+   * Unconnected socket that tools don't hear about
+   * @param options local address, defaults to any interface and port
+   */
+  public async bindSilently(
     options: DatagramBindOptions = {},
   ): Promise<DatagramChannel> {
     const initializer = this.require()

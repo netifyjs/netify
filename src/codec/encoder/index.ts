@@ -1,6 +1,6 @@
 import { OutboundHandlerAdapter } from '../../channel/handler/outbound/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
-import { EncoderError } from '../error/index.ts'
+import { EncoderError } from '../../error/index.ts'
 import type { ByteBuf } from '../../buffer/index.ts'
 
 /**

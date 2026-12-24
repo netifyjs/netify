@@ -272,7 +272,7 @@ export class SlotSurvey {
     if (members === null) return false
 
     const seen = new Set<number>(members)
-    return this.state.link.members.some(
+    return this.state.link.members.ids.some(
       (shard: number): boolean => !seen.has(shard),
     )
   }
@@ -296,7 +296,7 @@ export class SlotSurvey {
     const link = this.state.link
 
     return this.state.others().some((shard: number): boolean => {
-      const version = link.versionOf(shard)
+      const version = link.members.versionOf(shard)
       return version !== null && version < SlotSurvey.vouchesSince
     })
   }
@@ -327,7 +327,7 @@ export class SlotSurvey {
    * @param wanted the slots
    */
   private async ask(wanted: readonly number[]): Promise<number[] | null> {
-    const question = [...wanted, { members: this.state.link.members }]
+    const question = [...wanted, { members: this.state.link.members.ids }]
     const answers = await Promise.allSettled(
       this.state
         .others()

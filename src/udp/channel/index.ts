@@ -1,5 +1,13 @@
 import { ByteBuf, ByteBufPool } from '../../buffer/index.ts'
-import { Channel, type ChannelOptions } from '../../channel/index.ts'
+import {
+  Channel,
+  type ChannelHandler,
+  type ChannelOptions,
+} from '../../channel/index.ts'
+import { ChannelProbe } from '../../inspection/channel/index.ts'
+import { ListenerProbe } from '../../inspection/listener/index.ts'
+import type { ConnectionSplitter } from '../../inspection/splitter/index.ts'
+import type { ReliablePeer } from '../../reliable/peer/peer/index.ts'
 import { DatagramOutbound } from '../outbound/index.ts'
 import { DatagramPacket, type PacketAddress } from '../packet/index.ts'
 import type { DatagramTransport } from '../transport/index.ts'
@@ -152,6 +160,40 @@ export class DatagramChannel extends Channel {
       hostname: this.udpTransport.socket.hostname,
       port: this.udpTransport.socket.port,
     }
+  }
+
+  /**
+   * Looks at every peer up close, or at the socket if nobody splits it up
+   */
+  public probe(): ListenerProbe<Channel> | ListenerProbe<ReliablePeer> {
+    const { hostname, port } = this.localAddress
+    const address = ListenerProbe.join(hostname, port)
+    for (const name of this.pipeline.names()) {
+      const handler = this.pipeline.get(name)
+      if (DatagramChannel.splits(handler)) return handler.probe(this, address)
+    }
+
+    return new ListenerProbe<Channel>({
+      transport: 'udp',
+      address,
+      list: (): Iterable<Channel> => (this.isActive ? [this] : []),
+      build: (channel: Channel, isNew: boolean): ChannelProbe =>
+        new ChannelProbe(channel, 'udp', null, isNew),
+    })
+  }
+
+  /**
+   * Whether a handler has many connections on the channel
+   * @param handler the handler, or null
+   */
+  private static splits(
+    handler: ChannelHandler | null,
+  ): handler is ChannelHandler & ConnectionSplitter {
+    return (
+      handler !== null &&
+      'probe' in handler &&
+      typeof handler.probe === 'function'
+    )
   }
 
   /**

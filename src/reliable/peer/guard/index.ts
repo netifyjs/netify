@@ -1,6 +1,6 @@
 import type { PacketCipher } from '../../cipher/index.ts'
 import type { ReceiptKind } from '../kind/index.ts'
-import type { PeerOptions } from '../peer/index.ts'
+import type { PeerOptions } from '../engine/index.ts'
 import { Receipt } from '../receipt/index.ts'
 
 /**

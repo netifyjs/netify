@@ -4,7 +4,7 @@ import { DuplexHandlerAdapter } from '../../../../channel/handler/duplex/index.t
 import { RingQueue } from '../../../../buffer/queue/index.ts'
 import { Runtime } from '../../../../runtime/index.ts'
 import type { CompressionAlgorithm } from '../../../compression/index.ts'
-import { DecoderError, EncoderError } from '../../../error/index.ts'
+import { DecoderError, EncoderError } from '../../../../error/index.ts'
 import { FullHttpResponse } from '../../message/full/response/index.ts'
 import { HttpRequest } from '../../message/request/index.ts'
 import { HttpResponse } from '../../message/response/index.ts'

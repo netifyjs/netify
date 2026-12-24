@@ -351,7 +351,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
 
     this.wanted = true
     if (this.limits.flushDelay > 0) {
-      if (this.subscriptions.hasAny) this.trackDue()
+      if (this.subscriptions.hasAny) this.park()
 
       FlushScheduler.shared.later(this, this.limits.flushDelay)
       return
@@ -383,6 +383,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * Sends right away what a flush asked for
    */
   public send(): void {
+    if (this.limits.flushDelay > 0) this.subscriptions.release()
     if (!this.wanted) return
 
     this.wanted = false
@@ -399,7 +400,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   public drain(): void {
     if (
       this.failure !== null ||
-      (!this.blocked && !this.subscriptions.isParked)
+      (!this.blocked && (this.isWaiting || !this.subscriptions.isParked))
     ) {
       return
     }
@@ -407,6 +408,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.blocked = false
     this.push()
     this.keep()
+    if (this.size === 0 && this.isWaiting) this.wanted = false
   }
 
   /**
@@ -470,18 +472,25 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   }
 
   /**
+   * Topics it's on, or null
+   */
+  public get joined(): ReadonlySet<string> | null {
+    return this.subscriptions.joined
+  }
+
+  /**
    * Starts getting a topic
    * @param topic the topic
    */
   public subscribe(topic: string): boolean {
     if (this.failure !== null) return false
 
+    if (this.isWaiting) this.park()
     const result = this.subscriptions.subscribe(topic)
     if (
       this.wanted &&
-      (this.limits.flushDelay > 0 ||
-        !this.inside ||
-        WebSocketOutbound.active !== this)
+      this.limits.flushDelay === 0 &&
+      (!this.inside || WebSocketOutbound.active !== this)
     ) {
       if (this.inDue) {
         DueTopics.shared.add(topic, this)
@@ -795,6 +804,13 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     }
 
     this.refresh()
+  }
+
+  /**
+   * Whether its flush is waiting out the delay
+   */
+  private get isWaiting(): boolean {
+    return this.wanted && this.limits.flushDelay > 0
   }
 
   /**

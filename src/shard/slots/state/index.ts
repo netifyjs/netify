@@ -187,7 +187,7 @@ export class SlotState {
    * Members other than this shard
    */
   public others(): number[] {
-    return this.link.members.filter(
+    return this.link.members.ids.filter(
       (shard: number): boolean => shard !== this.link.id,
     )
   }
@@ -202,7 +202,7 @@ export class SlotState {
     const owner = this.table.owners[slot] ?? SlotTable.nobody
     if (owner === SlotTable.nobody || owner === this.link.id) return null
 
-    return this.link.has(owner) ? owner : null
+    return this.link.members.has(owner) ? owner : null
   }
 
   /**
@@ -262,7 +262,7 @@ export class SlotState {
    * Recomputes where slots ought to live
    */
   public retarget(): void {
-    this.table.retarget(this.link.members, this.overrides, this.draining)
+    this.table.retarget(this.link.members.ids, this.overrides, this.draining)
     this.unsettled = true
   }
 
@@ -445,7 +445,7 @@ export class SlotState {
 
     this.mergeOwners(snapshot, from)
     if (!snapshot.draining.includes(from)) this.draining.delete(from)
-    else if (this.link.has(from)) this.draining.add(from)
+    else if (this.link.members.has(from)) this.draining.add(from)
 
     this.mergeOverrides(snapshot, from, fresh)
     this.retarget()
@@ -470,7 +470,7 @@ export class SlotState {
       const slot: unknown = data[index]
       const to: unknown = data[index + 1]
       if (!SlotTable.isSlot(slot) || typeof to !== 'number') continue
-      if (to !== SlotTable.nobody && !this.link.has(to)) continue
+      if (to !== SlotTable.nobody && !this.link.members.has(to)) continue
 
       if (to === SlotTable.nobody) this.overrides.delete(slot)
       else this.overrides.set(slot, to)
@@ -483,7 +483,7 @@ export class SlotState {
    * The shard that runs the balancer
    */
   public coordinator(): number {
-    const members = this.link.members
+    const members = this.link.members.ids
     return (
       members.find((shard: number): boolean => !this.draining.has(shard)) ??
       this.link.id

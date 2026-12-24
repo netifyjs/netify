@@ -1,6 +1,7 @@
 import { ConsoleLogger } from '../../logger/index.ts'
 import { RestartPolicy } from '../restart/index.ts'
-import { WorkerSlots } from '../slots/index.ts'
+import { News } from '../../news/index.ts'
+import { type ClusterWorker, WorkerSlots } from '../slots/index.ts'
 
 /**
  * What to run and how many copies
@@ -175,6 +176,8 @@ export class Cluster {
         }
       },
     )
+
+    News.shared.cluster(this)
   }
 
   /**
@@ -282,6 +285,13 @@ export class Cluster {
    */
   public get stats(): ClusterStats {
     return { alive: this.slots.alive, restarts: this.restarts }
+  }
+
+  /**
+   * The worker in each slot
+   */
+  public get workers(): readonly ClusterWorker[] {
+    return this.slots.workers
   }
 
   /**

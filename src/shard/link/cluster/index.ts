@@ -88,24 +88,9 @@ export class LinkDiscovery {
   private fenced: boolean
 
   /**
-   * Told about each shard that joins
-   */
-  private readonly joiners: Set<ShardMembership>
-
-  /**
    * Messages for shards discovery hasn't listed yet
    */
   private readonly strangers: Map<number, Stranger>
-
-  /**
-   * Told about each shard that leaves
-   */
-  private readonly leavers: Set<ShardMembership>
-
-  /**
-   * Told if this shard loses its place
-   */
-  private readonly fences: Set<ShardFence>
 
   /**
    * @param context what every part of the link shares
@@ -137,10 +122,7 @@ export class LinkDiscovery {
     this.reading = false
     this.confirmed = false
     this.fenced = false
-    this.joiners = new Set<ShardMembership>()
     this.strangers = new Map<number, Stranger>()
-    this.leavers = new Set<ShardMembership>()
-    this.fences = new Set<ShardFence>()
   }
 
   /**
@@ -214,54 +196,6 @@ export class LinkDiscovery {
    */
   public addresses(): IterableIterator<ShardPeer> {
     return this.peers.values()
-  }
-
-  /**
-   * Calls back for each shard that joins
-   * @param listener told the new id
-   */
-  public onJoin(listener: ShardMembership): void {
-    this.joiners.add(listener)
-  }
-
-  /**
-   * Stops calling a join listener
-   * @param listener one given to onJoin
-   */
-  public offJoin(listener: ShardMembership): void {
-    this.joiners.delete(listener)
-  }
-
-  /**
-   * Calls back for each shard that leaves
-   * @param listener told the id that left
-   */
-  public onLeave(listener: ShardMembership): void {
-    this.leavers.add(listener)
-  }
-
-  /**
-   * Stops calling a leave listener
-   * @param listener one given to onLeave
-   */
-  public offLeave(listener: ShardMembership): void {
-    this.leavers.delete(listener)
-  }
-
-  /**
-   * Calls back if this shard loses its place and must stop serving
-   * @param listener told once
-   */
-  public onFence(listener: ShardFence): void {
-    this.fences.add(listener)
-  }
-
-  /**
-   * Stops calling a fence listener
-   * @param listener one given to onFence
-   */
-  public offFence(listener: ShardFence): void {
-    this.fences.delete(listener)
   }
 
   /**
@@ -432,12 +366,16 @@ export class LinkDiscovery {
     this.roster = LinkDiscovery.sorted(this.peers.keys(), this.context.id)
     for (const shard of left) this.onDisconnect(shard)
     for (const shard of left) {
-      for (const listener of [...this.leavers]) listener(shard)
+      this.context.tell<'leave'>('leave', (listener: ShardMembership): void => {
+        listener(shard)
+      })
     }
 
     for (const shard of joined) {
       this.welcome(shard)
-      for (const listener of [...this.joiners]) listener(shard)
+      this.context.tell<'join'>('join', (listener: ShardMembership): void => {
+        listener(shard)
+      })
     }
   }
 
@@ -464,7 +402,9 @@ export class LinkDiscovery {
     if (this.poller !== null) clearInterval(this.poller)
     this.poller = null
     this.context.logger.warn({ shard: this.context.id }, 'Shard lost its place')
-    for (const listener of [...this.fences]) listener()
+    this.context.tell<'fence'>('fence', (listener: ShardFence): void => {
+      listener()
+    })
   }
 
   /**

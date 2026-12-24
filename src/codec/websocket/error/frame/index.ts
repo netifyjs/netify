@@ -1,4 +1,4 @@
-import { DecoderError } from '../../../error/decoder/index.ts'
+import { DecoderError } from '../../../../error/decoder/index.ts'
 
 /**
  * Thrown for a peer frame that breaks the protocol

@@ -5,6 +5,11 @@ import { type ClientOptions, WebSocket } from 'ws'
  */
 type TestWebSocketOptions = {
   /**
+   * Extra headers on the upgrade
+   */
+  readonly headers?: Readonly<Record<string, string>>
+
+  /**
    * Who to trust
    */
   readonly tls?: {
@@ -38,6 +43,10 @@ export class TestWebSocket extends WebSocket {
     if (!plain && options.tls !== undefined) {
       trust.ca = options.tls.ca
       trust.servername = options.tls.serverName
+    }
+
+    if (!plain && options.headers !== undefined) {
+      trust.headers = { ...options.headers }
     }
 
     super(url, plain ? options : [], trust)

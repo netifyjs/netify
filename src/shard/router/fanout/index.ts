@@ -1,5 +1,6 @@
 import { NoHandlerError } from '../../link/error/absent/index.ts'
 import type { ShardLink } from '../../link/index.ts'
+import type { RouteTally } from '../tally/index.ts'
 import { RouteWire } from '../wire/index.ts'
 
 /**
@@ -80,6 +81,11 @@ export class ScatterFanout {
   private readonly wire: RouteWire
 
   /**
+   * Keeps count of what goes through
+   */
+  private readonly tally: RouteTally
+
+  /**
    * Default per-shard timeout in milliseconds, or null
    */
   private readonly defaultTimeout: number | null
@@ -92,15 +98,18 @@ export class ScatterFanout {
   /**
    * @param link inter-shard transport link
    * @param wire topic formatting and timeout helper
+   * @param tally keeps count of what goes through
    * @param defaultTimeout default per-shard timeout in milliseconds, or null
    */
   public constructor(
     link: ShardLink,
     wire: RouteWire,
+    tally: RouteTally,
     defaultTimeout: number | null,
   ) {
     this.link = link
     this.wire = wire
+    this.tally = tally
     this.defaultTimeout = defaultTimeout
     this.handlers = new Map<string, ScatterHandler>()
   }
@@ -142,8 +151,8 @@ export class ScatterFanout {
 
     const includeSelf = options?.includeSelf ?? true
     const targets = includeSelf
-      ? this.link.members
-      : this.link.members.filter(
+      ? this.link.members.ids
+      : this.link.members.ids.filter(
           (shard: number): boolean => shard !== this.link.id,
         )
 
@@ -202,6 +211,7 @@ export class ScatterFanout {
 
       return ScatterFanout.success<R>(shard, value)
     } catch (cause) {
+      this.tally.failures += 1
       return ScatterFanout.failure(
         shard,
         cause instanceof Error ? cause : new Error('Scatter failed', { cause }),

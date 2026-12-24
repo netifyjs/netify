@@ -381,7 +381,7 @@ export class Channel {
    * Settles once the channel is closed and channelInactive ran
    */
   public get closed(): Promise<void> {
-    if (this.finished) return Channel.resolvedClosed
+    if (this.finished && this.closing === null) return Channel.resolvedClosed
 
     this.closing ??= Promise.withResolvers<undefined>()
     return this.closing.promise
@@ -1115,9 +1115,24 @@ export class Channel {
       for (const waiter of waiters) waiter.reject(error)
     }
 
-    const closing = this.closing
-    this.closing = null
+    const { released } = this.transport
+    if (released !== null && released !== undefined) {
+      this.closing ??= Promise.withResolvers<undefined>()
+      void released.then((): void => {
+        this.releaseWaiters()
+      })
+    }
+
     if (wasActive) this.pipeline.fireChannelInactive()
+    if (released === null || released === undefined) this.releaseWaiters()
+  }
+
+  /**
+   * Tells whoever waited for the channel to close
+   */
+  private releaseWaiters(): void {
+    const { closing } = this
+    this.closing = null
     closing?.resolve(undefined)
   }
 }

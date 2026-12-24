@@ -3,7 +3,7 @@ import type { Channel } from '../../channel/index.ts'
 import type { HandlerContext } from '../../channel/context/index.ts'
 import { StreamOutbound } from '../../channel/outbound/index.ts'
 import { MessageToByteEncoder } from '../encoder/index.ts'
-import { EncoderError } from '../error/encoder/index.ts'
+import { EncoderError } from '../../error/encoder/index.ts'
 import type { LengthFieldLength } from '../length/width/index.ts'
 
 /**

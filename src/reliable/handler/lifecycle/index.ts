@@ -4,7 +4,7 @@ import {
   PeerConnected,
   PeerDisconnected,
 } from '../../message/index.ts'
-import type { ReliablePeer } from '../../peer/index.ts'
+import type { PeerEngine } from '../../peer/index.ts'
 import type { PeerRegistry } from '../../registry/index.ts'
 import type { RestingWheel } from '../wheel/index.ts'
 
@@ -34,48 +34,48 @@ export class PeerLifecycle {
 
   /**
    * Opens a peer whose handshake is done
-   * @param peer the new peer
+   * @param engine the new peer
    * @param now current time in ms
    */
-  public open(peer: ReliablePeer, now: number): void {
-    peer.state = 'connected'
-    peer.lastReceivedAt = now
-    this.registry.add(peer)
-    this.wheel.add(peer)
+  public open(engine: PeerEngine, now: number): void {
+    engine.state = 'connected'
+    engine.lastReceivedAt = now
+    this.registry.add(engine)
+    this.wheel.add(engine)
   }
 
   /**
    * Tells the pipeline about an open peer
    * @param context pipeline slot to tell
-   * @param peer the new peer
+   * @param engine the new peer
    */
-  public announce(context: HandlerContext, peer: ReliablePeer): void {
-    context.fireUserEventTriggered(new PeerConnected(peer))
+  public announce(context: HandlerContext, engine: PeerEngine): void {
+    context.fireUserEventTriggered(new PeerConnected(engine.peer))
   }
 
   /**
    * Lets a peer go without a word
-   * @param peer the peer
+   * @param engine the peer
    */
-  public forget(peer: ReliablePeer): void {
-    peer.state = 'closed'
-    this.registry.remove(peer)
-    this.wheel.remove(peer)
+  public forget(engine: PeerEngine): void {
+    engine.state = 'closed'
+    this.registry.remove(engine)
+    this.wheel.remove(engine)
   }
 
   /**
    * Lets a peer go and tells the pipeline
    * @param context pipeline slot to tell
-   * @param peer the peer
+   * @param engine the peer
    * @param reason why
    */
   public drop(
     context: HandlerContext,
-    peer: ReliablePeer,
+    engine: PeerEngine,
     reason: DisconnectReason,
   ): void {
-    this.forget(peer)
-    context.fireUserEventTriggered(new PeerDisconnected(peer, reason))
+    this.forget(engine)
+    context.fireUserEventTriggered(new PeerDisconnected(engine.peer, reason))
   }
 
   /**
@@ -83,15 +83,15 @@ export class PeerLifecycle {
    * @param context pipeline slot to tell
    */
   public clear(context: HandlerContext): void {
-    const connected = [...this.registry.peers].filter(
-      (peer: ReliablePeer): boolean => peer.state === 'connected',
+    const connected = [...this.registry.engines].filter(
+      (engine: PeerEngine): boolean => engine.state === 'connected',
     )
-    for (const peer of this.registry.peers) peer.state = 'closed'
+    for (const engine of this.registry.engines) engine.state = 'closed'
     this.registry.clear()
     this.wheel.clear()
 
-    for (const peer of connected) {
-      context.fireUserEventTriggered(new PeerDisconnected(peer, 'local'))
+    for (const engine of connected) {
+      context.fireUserEventTriggered(new PeerDisconnected(engine.peer, 'local'))
     }
   }
 }

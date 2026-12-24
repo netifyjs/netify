@@ -1,4 +1,4 @@
-import { EncoderError } from '../../../error/index.ts'
+import { EncoderError } from '../../../../error/index.ts'
 import { HttpRequest } from '../../message/request/index.ts'
 import { HttpObjectEncoder } from '../object/index.ts'
 
