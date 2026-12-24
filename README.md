@@ -9,11 +9,12 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@netifyjs/netify"><img alt="npm" src="https://img.shields.io/npm/v/@netifyjs/netify?color=000&labelColor=000" /></a>
-  <img alt="Bun 1.2 or newer" src="https://img.shields.io/badge/bun-%E2%89%A51.2-000?labelColor=000" />
+  <img alt="Bun 1.4.4 or newer" src="https://img.shields.io/badge/bun-%E2%89%A51.4.4-000?labelColor=000" />
+  <img alt="Node.js 22.15 or newer" src="https://img.shields.io/badge/node-%E2%89%A522.15-000?labelColor=000" />
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-000?labelColor=000" /></a>
 </p>
 
-Netify is a networking framework for Bun, modelled on Netty. You build servers and clients out of channels, pipelines, handlers and codecs, and the same handler runs over TCP, UDP, reliable UDP or WebSocket. It's built for game servers and anything else that keeps a lot of connections open.
+Netify is a networking framework for Bun and Node.js, modelled on Netty. You build servers and clients out of channels, pipelines, handlers and codecs, and the same handler runs over TCP, UDP, reliable UDP or WebSocket. It's built for game servers and anything else that keeps a lot of connections open.
 
 ## Install
 
@@ -21,7 +22,7 @@ Netify is a networking framework for Bun, modelled on Netty. You build servers a
 bun add @netifyjs/netify
 ```
 
-Needs Bun 1.2 or newer. No runtime dependencies.
+Needs Bun 1.4.4 or Node.js 22.15, or newer. No runtime dependencies.
 
 ## Example
 
