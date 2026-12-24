@@ -34,7 +34,10 @@ export class NodeThreadAdapter implements RuntimeThread {
   public constructor(options: RuntimeThreadOptions) {
     this.errorListeners = []
     this.pendingErrors = []
-    this.worker = new NodeWorker(options.script, {
+    const script = options.script.startsWith('data:')
+      ? new URL(options.script)
+      : options.script
+    this.worker = new NodeWorker(script, {
       ...(options.argv === undefined ? {} : { argv: [...options.argv] }),
       ...(options.env === undefined ? {} : { env: options.env }),
     })
@@ -69,6 +72,13 @@ export class NodeThreadAdapter implements RuntimeThread {
    */
   public async terminate(): Promise<void> {
     await this.worker.terminate()
+  }
+
+  /**
+   * Lets the process exit while the thread runs
+   */
+  public unref(): void {
+    this.worker.unref()
   }
 
   /**

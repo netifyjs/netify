@@ -13,6 +13,11 @@ export type RuntimeWebSocket<T = unknown> = {
   readonly remoteAddress: string
 
   /**
+   * Thread that holds it, if it isn't this one
+   */
+  readonly thread?: number
+
+  /**
    * Connection ready state
    */
   readonly readyState: number

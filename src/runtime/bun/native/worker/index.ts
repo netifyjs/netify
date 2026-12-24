@@ -26,6 +26,11 @@ export type NativeBunWorker = {
   terminate(): void
 
   /**
+   * Lets the process exit while the worker runs
+   */
+  unref(): void
+
+  /**
    * Registers a worker lifecycle listener
    * @param type event name
    * @param listener event callback

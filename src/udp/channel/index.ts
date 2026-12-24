@@ -6,6 +6,7 @@ import {
 } from '../../channel/index.ts'
 import { ChannelProbe } from '../../inspection/channel/index.ts'
 import { ListenerProbe } from '../../inspection/listener/index.ts'
+import type { ProbedThread } from '../../inspection/thread/index.ts'
 import type { ConnectionSplitter } from '../../inspection/splitter/index.ts'
 import type { ReliablePeer } from '../../reliable/peer/peer/index.ts'
 import { DatagramOutbound } from '../outbound/index.ts'
@@ -163,19 +164,29 @@ export class DatagramChannel extends Channel {
   }
 
   /**
+   * How the threads that hold its sockets are doing, none without any
+   */
+  public threads(): readonly ProbedThread[] {
+    return this.udpTransport.socket.threads?.() ?? []
+  }
+
+  /**
    * Looks at every peer up close, or at the socket if nobody splits it up
    */
   public probe(): ListenerProbe<Channel> | ListenerProbe<ReliablePeer> {
     const { hostname, port } = this.localAddress
     const address = ListenerProbe.join(hostname, port)
+    const threads = (): readonly ProbedThread[] => this.threads()
     for (const name of this.pipeline.names()) {
       const handler = this.pipeline.get(name)
-      if (DatagramChannel.splits(handler)) return handler.probe(this, address)
+      if (DatagramChannel.splits(handler))
+        return handler.probe(this, address, threads)
     }
 
     return new ListenerProbe<Channel>({
       transport: 'udp',
       address,
+      threads,
       list: (): Iterable<Channel> => (this.isActive ? [this] : []),
       build: (channel: Channel, isNew: boolean): ChannelProbe =>
         new ChannelProbe(channel, 'udp', null, isNew),

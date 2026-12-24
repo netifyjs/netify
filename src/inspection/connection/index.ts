@@ -73,6 +73,11 @@ export type ProbedConnection = {
    * Whether reads are held back
    */
   readonly isPaused: boolean
+
+  /**
+   * Connection thread that holds it, or null
+   */
+  readonly thread: number | null
 }
 
 /**
@@ -275,7 +280,7 @@ export abstract class ConnectionProbe<
    */
   protected abstract state(): Pick<
     ProbedConnection,
-    'address' | 'waiting' | 'rtt' | 'isPaused'
+    'address' | 'waiting' | 'rtt' | 'isPaused' | 'thread'
   >
 
   /**

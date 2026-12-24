@@ -6,3 +6,6 @@ node_modules/
 
 # Build output
 dist/
+
+# Connection thread script, written by the build
+src/threads/bundle/

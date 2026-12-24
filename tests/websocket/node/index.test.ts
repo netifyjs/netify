@@ -25,7 +25,7 @@ afterEach((): void => {
   }
 
   while (servers.length > 0) {
-    servers.pop()?.stop(true)
+    void servers.pop()?.stop(true)
   }
 })
 

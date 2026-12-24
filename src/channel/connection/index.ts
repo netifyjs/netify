@@ -499,6 +499,13 @@ export class Channel {
   }
 
   /**
+   * Connection thread that holds the socket, or null
+   */
+  public get thread(): number | null {
+    return this.transport.thread ?? null
+  }
+
+  /**
    * Array that reserved room points into
    */
   public get stagingBuffer(): Uint8Array {

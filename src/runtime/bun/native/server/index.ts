@@ -18,7 +18,7 @@ export type NativeBunServer<T> = {
    * Stops the server
    * @param closeActiveConnections drop open sockets as well
    */
-  stop(closeActiveConnections?: boolean): void
+  stop(closeActiveConnections?: boolean): Promise<void>
 
   /**
    * Lets the process exit while the server is still open

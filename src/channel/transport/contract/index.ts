@@ -13,6 +13,11 @@ export type Transport = {
   readonly remotePort: number
 
   /**
+   * Thread that holds the socket, if it isn't this one
+   */
+  readonly thread?: number | undefined
+
+  /**
    * Sends bytes and says how many went out, or -1 if the socket is gone
    * @param bytes what to send
    */

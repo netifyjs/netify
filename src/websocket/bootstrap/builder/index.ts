@@ -1,5 +1,5 @@
 import { ByteBuf } from '../../../buffer/index.ts'
-import type { ChannelOptions } from '../../../channel/index.ts'
+import { Channel, type ChannelOptions } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
 import { HttpHeaders } from '../../../codec/http/headers/index.ts'
 import { PingWebSocketFrame } from '../../../codec/websocket/frame/ping/index.ts'
@@ -9,6 +9,7 @@ import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import { News } from '../../../news/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
+  RuntimeServeWebSocketOptions,
   RuntimeTlsOptions,
   RuntimeWebSocket,
   RuntimeWebSocketServer,
@@ -16,6 +17,9 @@ import type {
 import { WebSocketChannel } from '../../channel/index.ts'
 import { UpgradeGate, type UpgradeHandler } from '../../gate/index.ts'
 import { WebSocketOutbound } from '../../outbound/writer/index.ts'
+import { TcpThreadListener } from '../../../tcp/threads/index.ts'
+import { ThreadPool } from '../../../threads/pool/index.ts'
+import { WebSocketThreadServer } from '../../threads/index.ts'
 import { WebSocketTopics } from '../../topics/index.ts'
 import type { WebSocketState } from '../../transport/index.ts'
 import { WebSocketServer } from '../server/index.ts'
@@ -53,6 +57,11 @@ export type WebSocketBootstrapOptions = {
    * Shares the port across processes
    */
   readonly reusePort?: boolean
+
+  /**
+   * Threads that hold the connections, none by default
+   */
+  readonly threads?: number
 
   /**
    * Open connections allowed at once, extras get a 503
@@ -210,6 +219,9 @@ export class WebSocketBootstrap {
     if (initializer === null) throw new Error('Handler is not set')
 
     const settings = this.serverSettings
+    const reason = ThreadPool.refusal(settings.threads)
+    if (reason !== null) throw new RangeError(reason)
+
     const childSettings = this.childSettings
     const logger = childSettings.logger ?? new ConsoleLogger()
     if (
@@ -256,6 +268,10 @@ export class WebSocketBootstrap {
     )
     let server: RuntimeWebSocketServer<WebSocketState>
     try {
+      if (settings.threads !== undefined && settings.reusePort !== true) {
+        await TcpThreadListener.claim(address.hostname, address.port)
+      }
+
       server = await this.serve(
         address,
         initializer,
@@ -321,7 +337,8 @@ export class WebSocketBootstrap {
       /**
        * Whether simultaneous binds are allowed
        */
-      reusePort: settings.reusePort ?? false,
+      reusePort:
+        settings.threads !== undefined || (settings.reusePort ?? false),
       /**
        * Stops pending upgrades on shutdown
        */
@@ -358,7 +375,7 @@ export class WebSocketBootstrap {
     const pooled = settings.pooled ?? true
     let owner: RuntimeWebSocketServer<WebSocketState> | null = null
 
-    owner = await Runtime.current.serveWebSocket<WebSocketState>({
+    const options: RuntimeServeWebSocketOptions<WebSocketState> = {
       /**
        * Interface to bind
        */
@@ -494,7 +511,26 @@ export class WebSocketBootstrap {
           socket.data.channel?.ended()
         },
       },
-    })
+    }
+    owner =
+      settings.threads === undefined
+        ? await Runtime.current.serveWebSocket<WebSocketState>(options)
+        : await WebSocketThreadServer.open(options, {
+            /**
+             * How many threads
+             */
+            threads: settings.threads,
+            /**
+             * Bytes held per socket before topics are parked
+             */
+            parkLimit: topics.limit,
+            /**
+             * Bytes that may wait for a socket
+             */
+            maxPendingBytes:
+              this.childSettings.maxPendingBytes ??
+              Channel.defaultMaxPendingBytes,
+          })
     return owner
   }
 

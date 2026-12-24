@@ -85,7 +85,7 @@ export class PeerProbe extends ConnectionProbe<ReliablePeer> {
    */
   protected override state(): Pick<
     ProbedConnection,
-    'address' | 'waiting' | 'rtt' | 'isPaused'
+    'address' | 'waiting' | 'rtt' | 'isPaused' | 'thread'
   > {
     const { hostname, port } = this.source.address
     const { queued, rtt } = this.source.snapshot()
@@ -95,6 +95,7 @@ export class PeerProbe extends ConnectionProbe<ReliablePeer> {
       waiting: queued,
       rtt,
       isPaused: this.channel.isReadPaused,
+      thread: null,
     }
   }
 

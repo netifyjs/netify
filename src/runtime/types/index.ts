@@ -12,6 +12,7 @@ export type {
   RuntimeConnectOptions,
   RuntimeListenOptions,
   RuntimeListener,
+  RuntimeRawConnection,
   RuntimeSocket,
   RuntimeSocketHandler,
 } from './socket/index.ts'

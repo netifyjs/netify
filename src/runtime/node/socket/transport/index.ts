@@ -150,7 +150,21 @@ export class NodeStreamTransport {
 
       if (onRawConnection !== undefined) {
         const remoteAddress = raw.remoteAddress ?? ''
-        const release = onRawConnection(remoteAddress)
+        const release = onRawConnection(remoteAddress, {
+          /**
+           * Cuts it off
+           */
+          cut: (): void => {
+            raw.destroy()
+          },
+          /**
+           * Passes the end of the connection on
+           * @param listener hears about it
+           */
+          onClose: (listener: () => void): void => {
+            raw.once('close', listener)
+          },
+        })
         if (release === false) {
           raw.destroy()
           return

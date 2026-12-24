@@ -23,6 +23,11 @@ export type DatagramBindOptions = {
   readonly sendBufferSize?: number
 
   /**
+   * Holds the sockets on this many other threads, handlers stay on this one
+   */
+  readonly threads?: number
+
+  /**
    * Reuses each received packet once channelRead returns, off by default
    */
   readonly pooled?: boolean

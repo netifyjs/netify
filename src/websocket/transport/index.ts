@@ -86,6 +86,13 @@ export class WebSocketTransport implements Transport {
   }
 
   /**
+   * Thread that holds the socket, if it isn't this one
+   */
+  public get thread(): number | undefined {
+    return this.socket.thread
+  }
+
+  /**
    * Outbound side built for it, or null
    */
   public get outbound(): WebSocketOutbound | null {

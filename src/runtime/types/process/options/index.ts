@@ -16,4 +16,9 @@ export type RuntimeThreadOptions = {
    * Environment variables passed into the thread
    */
   readonly env?: Readonly<Record<string, string>> | undefined
+
+  /**
+   * Skips the module other threads load first
+   */
+  readonly isBare?: boolean | undefined
 }

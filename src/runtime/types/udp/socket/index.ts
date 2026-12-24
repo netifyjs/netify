@@ -1,3 +1,4 @@
+import type { ProbedThread } from '../../../../inspection/thread/index.ts'
 import type { RuntimeUdpRemoteAddress } from '../address/index.ts'
 import type { RuntimeUdpBufferKind } from '../kind/index.ts'
 import type { RuntimeUdpBufferResize } from '../resize/index.ts'
@@ -20,6 +21,11 @@ export type RuntimeUdpSocket = {
    * Whether the socket has been closed
    */
   readonly closed: boolean
+
+  /**
+   * Datagrams it lost after taking them, if it keeps count
+   */
+  readonly lost?: number
 
   /**
    * Settles once a closed socket has let go of its port, or null if it has already
@@ -93,4 +99,9 @@ export type RuntimeUdpSocket = {
     kind: RuntimeUdpBufferKind,
     size: number,
   ): RuntimeUdpBufferResize | null
+
+  /**
+   * How the threads that hold its connections are doing, if it has any
+   */
+  threads?(): readonly ProbedThread[]
 }

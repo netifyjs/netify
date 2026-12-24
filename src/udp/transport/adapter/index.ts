@@ -27,7 +27,7 @@ export class DatagramTransport implements Transport {
   /**
    * Channel that hears about failed packets, or null
    */
-  private channel: Channel | null
+  private channel: Pick<Channel, 'failed'> | null
 
   /**
    * Packets thrown away so far
@@ -94,7 +94,7 @@ export class DatagramTransport implements Transport {
    * Packets dropped on the way in or out
    */
   public get dropped(): number {
-    return this.lost
+    return this.lost + (this.handle.socket.lost ?? 0)
   }
 
   /**
@@ -108,7 +108,7 @@ export class DatagramTransport implements Transport {
    * Points failure reports at the channel
    * @param channel the channel on top
    */
-  public bind(channel: Channel): void {
+  public bind(channel: Pick<Channel, 'failed'>): void {
     this.channel = channel
   }
 

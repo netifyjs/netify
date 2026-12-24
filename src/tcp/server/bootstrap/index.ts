@@ -1,7 +1,8 @@
-import type { Channel } from '../../../channel/index.ts'
+import { Channel } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
 import { ConsoleLogger } from '../../../logger/index.ts'
 import { News } from '../../../news/index.ts'
+import type { ProbedThread } from '../../../inspection/thread/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
 import type {
   RuntimeListenOptions,
@@ -15,12 +16,14 @@ import {
   type SocketData,
   type SocketOptions,
 } from '../../dispatcher/index.ts'
+import { ThreadPool } from '../../../threads/pool/index.ts'
 import { AdmissionGate } from '../../gate/index.ts'
 import {
   ServerChannel,
   type ServerChannelOptions,
 } from '../../listener/channel/index.ts'
 import { SecureDispatcher } from '../../secure/index.ts'
+import { TcpThreadListener } from '../../threads/index.ts'
 import { ListenerSlot } from '../slot/index.ts'
 import type { TcpBindOptions } from '../tcp/index.ts'
 import type { UnixBindOptions } from '../unix/index.ts'
@@ -43,6 +46,11 @@ export type ServerOptions = {
    * Lets several processes share the port, which is what Cluster relies on
    */
   readonly reusePort?: boolean
+
+  /**
+   * Holds the connections on this many other threads, handlers stay on this one
+   */
+  readonly threads?: number
 
   /**
    * Open connections allowed at once, extras get hung up on straight away
@@ -158,7 +166,7 @@ export class ServerBootstrap {
       return 'Handshake timeout is invalid'
     }
 
-    return null
+    return ThreadPool.refusal(options.threads)
   }
 
   /**
@@ -304,11 +312,15 @@ export class ServerBootstrap {
   }
 
   /**
-   * How the server names its connections
+   * What the inspector shows about the server
+   * @param listener holds its connections
    */
-  private naming(): Pick<ServerChannelOptions, 'nameOf'> {
+  private details(
+    listener: RuntimeListener,
+  ): Pick<ServerChannelOptions, 'nameOf' | 'threads'> {
     const { nameOf } = this.serverSettings
-    return nameOf === undefined ? {} : { nameOf }
+    const threads = (): readonly ProbedThread[] => listener.threads?.() ?? []
+    return nameOf === undefined ? { threads } : { nameOf, threads }
   }
 
   /**
@@ -320,6 +332,28 @@ export class ServerBootstrap {
     return (error: Error): void => {
       logger.warn({ err: error }, 'Listener failed')
     }
+  }
+
+  /**
+   * Opens a listener on this thread or on others
+   * @param options address and callbacks
+   */
+  private open(
+    options: RuntimeListenOptions<SocketData>,
+  ): Promise<RuntimeListener> {
+    const { threads } = this.serverSettings
+    if (threads === undefined) {
+      return Runtime.current.listen<SocketData>(options)
+    }
+
+    return TcpThreadListener.open(options, {
+      threads,
+      /**
+       * Bytes that may wait for a socket
+       */
+      maxPendingBytes:
+        this.childSettings.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
+    })
   }
 
   /**
@@ -339,7 +373,7 @@ export class ServerBootstrap {
     const onError = this.faults()
     const initialTls = this.serverSettings.tls
     if (initialTls === undefined) {
-      const listener = await Runtime.current.listen<SocketData>({
+      const listener = await this.open({
         /**
          * Socket file to create
          */
@@ -356,15 +390,13 @@ export class ServerBootstrap {
       return new ServerChannel(
         { unix: address.unix },
         children,
-        (): void => {
-          listener.stop(false)
-        },
-        this.naming(),
+        (): void | Promise<void> => listener.stop(false),
+        this.details(listener),
       )
     }
 
     const openUnix = (tls: RuntimeTlsOptions): Promise<RuntimeListener> =>
-      Runtime.current.listen<SocketData>({
+      this.open({
         /**
          * Socket file to create
          */
@@ -388,11 +420,9 @@ export class ServerBootstrap {
     return new ServerChannel(
       { unix: address.unix },
       children,
-      (): void => {
-        slot.stop()
-      },
+      (): void | Promise<void> => slot.stop(),
       {
-        ...this.naming(),
+        ...this.details(initialListener),
         /**
          * Swaps the Unix listener with new certificates
          * @param tls replacement certificates
@@ -446,15 +476,13 @@ export class ServerBootstrap {
         : { tls: this.tlsWithTimeout(initialTls) }),
       ...(onRawConnection === undefined ? {} : { onRawConnection }),
     }
-    const listener = await Runtime.current.listen<SocketData>(settings)
+    const listener = await this.open(settings)
     if (initialTls === undefined) {
       return new ServerChannel(
         { hostname: listener.hostname, port: listener.port },
         children,
-        (): void => {
-          listener.stop(false)
-        },
-        this.naming(),
+        (): void | Promise<void> => listener.stop(false),
+        this.details(listener),
       )
     }
 
@@ -488,17 +516,15 @@ export class ServerBootstrap {
         tls: this.tlsWithTimeout(tls),
         ...(onRawConnection === undefined ? {} : { onRawConnection }),
       }
-      return Runtime.current.listen<SocketData>(nextSettings)
+      return this.open(nextSettings)
     }
     const slot = new ListenerSlot(listener, initialTls, reusePort, openTcp)
     return new ServerChannel(
       { hostname: boundHostname, port: boundPort },
       children,
-      (): void => {
-        slot.stop()
-      },
+      (): void | Promise<void> => slot.stop(),
       {
-        ...this.naming(),
+        ...this.details(listener),
         /**
          * Swaps the TCP listener with new certificates
          * @param tls replacement certificates

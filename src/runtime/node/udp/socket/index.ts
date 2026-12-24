@@ -166,6 +166,7 @@ export class NodeUdpSocketAdapter implements RuntimeUdpSocket {
        * Address family
        */
       type,
+      ...(options.reusePort === true ? { reusePort: true } : {}),
       ...(options.receiveBufferSize === undefined
         ? {}
         : { recvBufferSize: options.receiveBufferSize }),

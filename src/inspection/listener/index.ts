@@ -3,11 +3,17 @@ import type {
   ConnectionSource,
   ConnectionTransport,
 } from '../connection/index.ts'
+import type { ProbedThread } from '../thread/index.ts'
 
 /**
  * What a listener has to look at
  */
 export type ListenerSource<S extends ConnectionSource> = {
+  /**
+   * How its connection threads are doing, if it has any
+   */
+  readonly threads?: (() => readonly ProbedThread[]) | undefined
+
   /**
    * How clients connect to it
    */
@@ -92,6 +98,13 @@ export class ListenerProbe<S extends ConnectionSource = ConnectionSource> {
 
     this.hasLooked = true
     return [...this.known.values()]
+  }
+
+  /**
+   * How the threads that hold its connections are doing
+   */
+  public threads(): readonly ProbedThread[] {
+    return this.source.threads?.() ?? []
   }
 
   /**

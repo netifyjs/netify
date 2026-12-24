@@ -1,4 +1,11 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  test,
+} from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -52,6 +59,17 @@ type Client = {
   readonly collector: Collector
 }
 
+/**
+ * Connection threads under test, or undefined for none
+ */
+let threads: number | undefined
+
+/**
+ * Settings that put a server on the threads under test
+ */
+const onThreads = (): { readonly threads?: number } =>
+  threads === undefined ? {} : { threads }
+
 const hostname = '127.0.0.1'
 const servers: ServerChannel[] = []
 const clients: Channel[] = []
@@ -82,7 +100,7 @@ const echoServer = (
 ): Promise<ServerChannel> =>
   bind(
     new ServerBootstrap()
-      .options(options)
+      .options({ ...onThreads(), ...options })
       .childHandler((channel: Channel): void => {
         channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
       }),
@@ -179,681 +197,710 @@ afterEach(async (): Promise<void> => {
   )
 })
 
-describe('Bootstrap', (): void => {
-  test('echoes bytes over TCP', async (): Promise<void> => {
-    const server = await echoServer()
-    const client = await connect({ hostname, port: server.port })
+describe.each<number>([0, 2])(
+  'Bootstrap on %i threads',
+  (count: number): void => {
+    beforeAll((): void => {
+      threads = count === 0 ? undefined : count
+    })
 
-    expect<string>(await roundTrip(client, 'hello')).toBe('hello')
-    expect<string>(client.channel.remoteAddress).toBe(hostname)
-    expect<number>(client.channel.remotePort).toBe(server.port)
-  })
+    afterAll((): void => {
+      threads = undefined
+    })
 
-  test('echoes bytes over TLS and Unix sockets', async (): Promise<void> => {
-    const certificate = await createCertificate()
-    const directory = await mkdtemp(join(tmpdir(), 'netify-'))
-    const unix = join(directory, 'server.sock')
+    test('echoes bytes over TCP', async (): Promise<void> => {
+      const server = await echoServer()
+      const client = await connect({ hostname, port: server.port })
 
-    try {
-      const secure = await echoServer({ tls: certificate })
-      const local = await echoServer({}, { unix })
-      const overTls = await connect(
-        { hostname, port: secure.port },
-        { tls: { ca: certificate.cert, serverName: 'localhost' } },
+      expect<string>(await roundTrip(client, 'hello')).toBe('hello')
+      expect<string>(client.channel.remoteAddress).toBe(hostname)
+      expect<number>(client.channel.remotePort).toBe(server.port)
+    })
+
+    test('echoes bytes over TLS and Unix sockets', async (): Promise<void> => {
+      const certificate = await createCertificate()
+      const directory = await mkdtemp(join(tmpdir(), 'netify-'))
+      const unix = join(directory, 'server.sock')
+
+      try {
+        const secure = await echoServer({ tls: certificate })
+        const local = await echoServer({}, { unix })
+        const overTls = await connect(
+          { hostname, port: secure.port },
+          { tls: { ca: certificate.cert, serverName: 'localhost' } },
+        )
+        const overUnix = await connect({ unix })
+
+        expect<string>(await roundTrip(overTls, 'secret')).toBe('secret')
+        expect<string>(await roundTrip(overUnix, 'local')).toBe('local')
+        expect<() => number>((): number => local.port).toThrow(
+          'Server has no port',
+        )
+      } finally {
+        await rm(directory, { recursive: true, force: true })
+      }
+    })
+
+    test('tracks children and closes them with the server', async (): Promise<void> => {
+      const accepted = new Collector()
+      const server = await bind(
+        new ServerBootstrap()
+          .options(onThreads())
+          .childHandler((channel: Channel): void => {
+            channel.pipeline.addLast<Collector>('collector', accepted)
+          }),
       )
-      const overUnix = await connect({ unix })
+      const first = await connect({ hostname, port: server.port })
+      const second = await connect({ hostname, port: server.port })
+      while (server.channels.length < 2) await Bun.sleep(1)
 
-      expect<string>(await roundTrip(overTls, 'secret')).toBe('secret')
-      expect<string>(await roundTrip(overUnix, 'local')).toBe('local')
-      expect<() => number>((): number => local.port).toThrow(
-        'Server has no port',
+      await first.channel.close()
+      await accepted.inactive
+      await Bun.sleep(0)
+      const tracked = server.channels.length
+      await server.close()
+      await second.collector.inactive
+
+      expect<number>(tracked).toBe(1)
+      expect<boolean>(server.isOpen).toBe(false)
+    })
+
+    test('delivers a large write under backpressure', async (): Promise<void> => {
+      const payload = pattern(8 * 1024 * 1024)
+      const chunk = 64 * 1024
+      const writable: boolean[] = []
+      const server = await bind(
+        new ServerBootstrap()
+          .childOptions({
+            /**
+             * Go unwritable past 1 MiB queued
+             */
+            highWaterMark: 1024 * 1024,
+            /**
+             * Writable again once it drains to 512 KiB
+             */
+            lowWaterMark: 512 * 1024,
+          })
+          .childHandler((channel: Channel): void => {
+            channel.pipeline.addLast<InboundHandler>('writer', {
+              /**
+               * Floods the client in chunks, waiting whenever it backs up
+               */
+              channelActive: async (): Promise<void> => {
+                for (let offset = 0; offset < payload.length; offset += chunk) {
+                  if (!channel.isWritable) await channel.writable()
+                  channel.writeAndFlush(
+                    payload.subarray(offset, offset + chunk),
+                  )
+                }
+              },
+              /**
+               * Notes each flip in writability
+               */
+              channelWritabilityChanged: (): void => {
+                writable.push(channel.isWritable)
+              },
+            })
+          }),
       )
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
+      const { collector } = await connect({ hostname, port: server.port })
 
-  test('tracks children and closes them with the server', async (): Promise<void> => {
-    const accepted = new Collector()
-    const server = await bind(
-      new ServerBootstrap().childHandler((channel: Channel): void => {
-        channel.pipeline.addLast<Collector>('collector', accepted)
-      }),
-    )
-    const first = await connect({ hostname, port: server.port })
-    const second = await connect({ hostname, port: server.port })
-    while (server.channels.length < 2) await Bun.sleep(1)
+      const received = await collector.waitFor(payload.length)
 
-    await first.channel.close()
-    await accepted.inactive
-    await Bun.sleep(0)
-    const tracked = server.channels.length
-    await server.close()
-    await second.collector.inactive
+      expect<number>(Buffer.compare(received, payload)).toBe(0)
+      expect<boolean[]>(writable.slice(0, 2)).toEqual([false, true])
+    })
 
-    expect<number>(tracked).toBe(1)
-    expect<boolean>(server.isOpen).toBe(false)
-  })
+    test('keeps order behind a slow handler', async (): Promise<void> => {
+      const payload = pattern(2 * 1024 * 1024)
+      const received = new Collector()
+      const server = await bind(
+        new ServerBootstrap()
+          .options(onThreads())
+          .childHandler((channel: Channel): void => {
+            channel.pipeline
+              .addLast<InboundHandler>('slow', {
+                /**
+                 * Holds reads back while it sits on each chunk
+                 * @param context where to pass it
+                 * @param message chunk that came in
+                 */
+                channelRead: async (
+                  context: HandlerContext,
+                  message: unknown,
+                ): Promise<void> => {
+                  context.channel.pauseReads()
+                  await Bun.sleep(1)
+                  context.fireChannelRead(message)
+                  context.channel.resumeReads()
+                },
+              })
+              .addLast<Collector>('collector', received)
+          }),
+      )
+      const { channel } = await connect({ hostname, port: server.port })
 
-  test('delivers a large write under backpressure', async (): Promise<void> => {
-    const payload = pattern(8 * 1024 * 1024)
-    const chunk = 64 * 1024
-    const writable: boolean[] = []
-    const server = await bind(
-      new ServerBootstrap()
-        .childOptions({
-          /**
-           * Go unwritable past 1 MiB queued
-           */
-          highWaterMark: 1024 * 1024,
-          /**
-           * Writable again once it drains to 512 KiB
-           */
-          lowWaterMark: 512 * 1024,
-        })
-        .childHandler((channel: Channel): void => {
-          channel.pipeline.addLast<InboundHandler>('writer', {
-            /**
-             * Floods the client in chunks, waiting whenever it backs up
-             */
-            channelActive: async (): Promise<void> => {
-              for (let offset = 0; offset < payload.length; offset += chunk) {
-                if (!channel.isWritable) await channel.writable()
-                channel.writeAndFlush(payload.subarray(offset, offset + chunk))
-              }
-            },
-            /**
-             * Notes each flip in writability
-             */
-            channelWritabilityChanged: (): void => {
-              writable.push(channel.isWritable)
-            },
-          })
-        }),
-    )
-    const { collector } = await connect({ hostname, port: server.port })
+      channel.writeAndFlush(payload)
+      const bytes = await received.waitFor(payload.length)
 
-    const received = await collector.waitFor(payload.length)
+      expect<number>(Buffer.compare(bytes, payload)).toBe(0)
+    })
 
-    expect<number>(Buffer.compare(received, payload)).toBe(0)
-    expect<boolean[]>(writable.slice(0, 2)).toEqual([false, true])
-  })
+    test('turns away extra connections and closes quiet ones', async (): Promise<void> => {
+      const server = await bind(
+        new ServerBootstrap()
+          .options({ ...onThreads(), maxConnectionsPerAddress: 1 })
+          .childOptions({ idleTimeout: 1000, logger: new MemoryLogger() })
+          .childHandler((): void => {
+            return
+          }),
+      )
+      const first = await connect({ hostname, port: server.port })
+      while (server.connections === 0) await Bun.sleep(1)
 
-  test('keeps order behind a slow handler', async (): Promise<void> => {
-    const payload = pattern(2 * 1024 * 1024)
-    const received = new Collector()
-    const server = await bind(
-      new ServerBootstrap().childHandler((channel: Channel): void => {
-        channel.pipeline
-          .addLast<InboundHandler>('slow', {
-            /**
-             * Holds reads back while it sits on each chunk
-             * @param context where to pass it
-             * @param message chunk that came in
-             */
-            channelRead: async (
-              context: HandlerContext,
-              message: unknown,
-            ): Promise<void> => {
-              context.channel.pauseReads()
-              await Bun.sleep(1)
-              context.fireChannelRead(message)
-              context.channel.resumeReads()
-            },
-          })
-          .addLast<Collector>('collector', received)
-      }),
-    )
-    const { channel } = await connect({ hostname, port: server.port })
+      await connect({ hostname, port: server.port }).then(
+        (client: Client): Promise<void> => client.channel.closed,
+        (): void => undefined,
+      )
+      const count = server.channels.length
+      const active = first.channel.isActive
+      await first.channel.closed
 
-    channel.writeAndFlush(payload)
-    const bytes = await received.waitFor(payload.length)
-
-    expect<number>(Buffer.compare(bytes, payload)).toBe(0)
-  })
-
-  test('turns away extra connections and closes quiet ones', async (): Promise<void> => {
-    const server = await bind(
-      new ServerBootstrap()
-        .options({ maxConnectionsPerAddress: 1 })
-        .childOptions({ idleTimeout: 1000, logger: new MemoryLogger() })
-        .childHandler((): void => {
-          return
-        }),
-    )
-    const first = await connect({ hostname, port: server.port })
-
-    await connect({ hostname, port: server.port }).then(
-      (client: Client): Promise<void> => client.channel.closed,
-      (): void => undefined,
-    )
-    const count = server.channels.length
-    const active = first.channel.isActive
-    await first.channel.closed
-
-    expect<number>(count).toBe(1)
-    expect<boolean>(active).toBe(true)
-    expect<boolean>(first.channel.isActive).toBe(false)
-    expect<string[]>(
-      [
-        '2001:db8:1:2:aaaa::1',
-        '2001:0db8:0001:0002:ffff:0:0:9',
-        '2001:db8:1:3::1',
-        '::ffff:10.0.0.1',
-        '::ffff:0a00:0001',
-        '0:0:0:0:0:ffff:10.0.0.1',
+      expect<number>(count).toBe(1)
+      expect<boolean>(active).toBe(true)
+      expect<boolean>(first.channel.isActive).toBe(false)
+      expect<string[]>(
+        [
+          '2001:db8:1:2:aaaa::1',
+          '2001:0db8:0001:0002:ffff:0:0:9',
+          '2001:db8:1:3::1',
+          '::ffff:10.0.0.1',
+          '::ffff:0a00:0001',
+          '0:0:0:0:0:ffff:10.0.0.1',
+          '10.0.0.1',
+        ].map((address: string): string => Admission.groupOf(address)),
+      ).toEqual([
+        '2001:db8:1:2::/64',
+        '2001:db8:1:2::/64',
+        '2001:db8:1:3::/64',
         '10.0.0.1',
-      ].map((address: string): string => Admission.groupOf(address)),
-    ).toEqual([
-      '2001:db8:1:2::/64',
-      '2001:db8:1:2::/64',
-      '2001:db8:1:3::/64',
-      '10.0.0.1',
-      '10.0.0.1',
-      '10.0.0.1',
-      '10.0.0.1',
-    ])
-  }, 5000)
+        '10.0.0.1',
+        '10.0.0.1',
+        '10.0.0.1',
+      ])
+    }, 5000)
 
-  test('hangs up on silent peers and stalled TLS handshakes', async (): Promise<void> => {
-    const certificate = await createCertificate()
-    const names: string[][] = []
-    const quiet = await bind(
-      new ServerBootstrap()
-        .childOptions({ firstReadTimeout: 100, logger: new MemoryLogger() })
-        .childHandler((channel: Channel): void => {
-          channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
-          void channel.closed.then((): void => {
-            names.push(channel.pipeline.names())
-          })
-        }),
-    )
-    const secure = await echoServer({ tls: certificate, handshakeTimeout: 100 })
-    const silent = await connect({ hostname, port: quiet.port })
-    const chatty = await connect({ hostname, port: quiet.port })
-    const stalled = Promise.withResolvers<undefined>()
-    await Bun.connect({
-      hostname,
-      port: secure.port,
-      socket: {
-        /**
-         * Never starts the handshake
-         */
-        data: (): void => undefined,
-        /**
-         * The server gave up on it
-         */
-        close: (): void => {
-          stalled.resolve(undefined)
+    test('hangs up on silent peers and stalled TLS handshakes', async (): Promise<void> => {
+      const certificate = await createCertificate()
+      const names: string[][] = []
+      const quiet = await bind(
+        new ServerBootstrap()
+          .childOptions({ firstReadTimeout: 100, logger: new MemoryLogger() })
+          .childHandler((channel: Channel): void => {
+            channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
+            void channel.closed.then((): void => {
+              names.push(channel.pipeline.names())
+            })
+          }),
+      )
+      const secure = await echoServer({
+        tls: certificate,
+        handshakeTimeout: 100,
+      })
+      const silent = await connect({ hostname, port: quiet.port })
+      const chatty = await connect({ hostname, port: quiet.port })
+      const stalled = Promise.withResolvers<undefined>()
+      await Bun.connect({
+        hostname,
+        port: secure.port,
+        socket: {
+          /**
+           * Never starts the handshake
+           */
+          data: (): void => undefined,
+          /**
+           * The server gave up on it
+           */
+          close: (): void => {
+            stalled.resolve(undefined)
+          },
         },
-      },
+      })
+
+      const echoed = await roundTrip(chatty, 'hi')
+      await Promise.all([silent.channel.closed, stalled.promise])
+      await Bun.sleep(150)
+      const open = chatty.channel.isActive
+      await chatty.channel.close()
+      while (names.length < 2) await Bun.sleep(1)
+
+      expect<string>(echoed).toBe('hi')
+      expect<boolean>(open).toBe(true)
+      expect<string[][]>(names).toEqual([
+        [FirstReadHandler.handlerName, 'echo'],
+        ['echo'],
+      ])
+    }, 5000)
+
+    test('logs a TLS handshake that failed', async (): Promise<void> => {
+      const logger = new MemoryLogger()
+      const server = await bind(
+        new ServerBootstrap()
+          .options({ ...onThreads(), tls: await createCertificate() })
+          .childOptions({ logger })
+          .childHandler((): void => undefined),
+      )
+      const socket = await Bun.connect({
+        hostname,
+        port: server.port,
+        socket: { data: (): void => undefined },
+      })
+      socket.write('not a client hello\r\n\r\n')
+      while (logger.entries.length === 0) await Bun.sleep(1)
+
+      expect<string | undefined>(logger.entries[0]?.message).toBe(
+        'Connection failed',
+      )
+    }, 5000)
+
+    test('filters sockets before channel allocation without leaking slots', async (): Promise<void> => {
+      let allow = false
+      let allocations = 0
+      const server = await bind(
+        new ServerBootstrap()
+          .options({
+            ...onThreads(),
+            /**
+             * Only one connection allowed
+             */
+            maxConnections: 1,
+            /**
+             * Controlled by the allow flag
+             */
+            admit: (): boolean => allow,
+          })
+          .childHandler((channel: Channel): void => {
+            allocations += 1
+            channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
+          }),
+      )
+
+      await connect({ hostname, port: server.port }).then(
+        (client: Client): Promise<void> => client.channel.closed,
+        (): void => undefined,
+      )
+      expect<number>(allocations).toBe(0)
+      expect<number>(server.connections).toBe(0)
+
+      allow = true
+      const admitted = await connect({ hostname, port: server.port })
+      expect<string>(await roundTrip(admitted, 'ok')).toBe('ok')
+      expect<number>(allocations).toBe(1)
     })
 
-    const echoed = await roundTrip(chatty, 'hi')
-    await Promise.all([silent.channel.closed, stalled.promise])
-    await Bun.sleep(150)
-    const open = chatty.channel.isActive
-    await chatty.channel.close()
-    while (names.length < 2) await Bun.sleep(1)
-
-    expect<string>(echoed).toBe('hi')
-    expect<boolean>(open).toBe(true)
-    expect<string[][]>(names).toEqual([
-      [FirstReadHandler.handlerName, 'echo'],
-      ['echo'],
-    ])
-  }, 5000)
-
-  test('logs a TLS handshake that failed', async (): Promise<void> => {
-    const logger = new MemoryLogger()
-    const server = await bind(
-      new ServerBootstrap()
-        .options({ tls: await createCertificate() })
-        .childOptions({ logger })
-        .childHandler((): void => undefined),
-    )
-    const socket = await Bun.connect({
-      hostname,
-      port: server.port,
-      socket: { data: (): void => undefined },
-    })
-    socket.write('not a client hello\r\n\r\n')
-    while (logger.entries.length === 0) await Bun.sleep(1)
-
-    expect<string | undefined>(logger.entries[0]?.message).toBe(
-      'Connection failed',
-    )
-  }, 5000)
-
-  test('filters sockets before channel allocation without leaking slots', async (): Promise<void> => {
-    let allow = false
-    let allocations = 0
-    const server = await bind(
-      new ServerBootstrap()
+    test('supports connectTimeout, AbortSignal and ServerChannel.drain', async (): Promise<void> => {
+      const preAborted = new AbortController()
+      preAborted.abort(new Error('cancelled'))
+      const bootstrap = new Bootstrap()
         .options({
           /**
-           * Only one connection allowed
+           * Quiet logger
            */
-          maxConnections: 1,
-          /**
-           * Controlled by the allow flag
-           */
-          admit: (): boolean => allow,
+          logger: new MemoryLogger(),
         })
-        .childHandler((channel: Channel): void => {
-          allocations += 1
-          channel.pipeline.addLast<EchoHandler>('echo', new EchoHandler())
-        }),
-    )
+        .handler((): void => {
+          return
+        })
 
-    await connect({ hostname, port: server.port }).then(
-      (client: Client): Promise<void> => client.channel.closed,
-      (): void => undefined,
-    )
-    expect<number>(allocations).toBe(0)
-    expect<number>(server.connections).toBe(0)
+      const abortedError = await caught(
+        bootstrap.connect(
+          { hostname, port: 1 },
+          {
+            /**
+             * Already aborted signal
+             */
+            signal: preAborted.signal,
+          },
+        ),
+      )
+      expect<string>(abortedError.message).toBe('Connect aborted')
 
-    allow = true
-    const admitted = await connect({ hostname, port: server.port })
-    expect<string>(await roundTrip(admitted, 'ok')).toBe('ok')
-    expect<number>(allocations).toBe(1)
-  })
+      const timedBootstrap = new Bootstrap()
+        .options({
+          /**
+           * Short connect timeout
+           */
+          connectTimeout: 50,
+          /**
+           * Quiet logger
+           */
+          logger: new MemoryLogger(),
+        })
+        .handler((): void => {
+          return
+        })
 
-  test('supports connectTimeout, AbortSignal and ServerChannel.drain', async (): Promise<void> => {
-    const preAborted = new AbortController()
-    preAborted.abort(new Error('cancelled'))
-    const bootstrap = new Bootstrap()
-      .options({
+      const unroutable = await timedBootstrap
+        .connect({ hostname: '192.0.2.1', port: 65000 })
+        .then(
+          (): string => 'connected',
+          (error: unknown): string =>
+            error instanceof Error ? error.message : String(error),
+        )
+      expect<boolean>(
+        unroutable === 'Connect timed out' ||
+          unroutable === 'Connection failed',
+      ).toBe(true)
+
+      const shutdownEvents: ShutdownEvent[] = []
+      const server = await bind(
+        new ServerBootstrap()
+          .options(onThreads())
+          .childHandler((channel: Channel): void => {
+            channel.pipeline.addLast<InboundHandler>('graceful', {
+              /**
+               * Records shutdown events and closes cleanly
+               * @param context pipeline slot
+               * @param event user event
+               */
+              userEventTriggered: (
+                context: HandlerContext,
+                event: unknown,
+              ): void => {
+                if (event instanceof ShutdownEvent) {
+                  shutdownEvents.push(event)
+                  setTimeout((): void => {
+                    void context.close()
+                  }, 20)
+                }
+              },
+            })
+          }),
+      )
+      const client = await connect({ hostname, port: server.port })
+      while (server.connections < 1) await Bun.sleep(1)
+
+      expect<boolean>(server.isOpen).toBe(true)
+      expect<boolean>(server.isDraining).toBe(false)
+
+      const draining = server.drain({
         /**
-         * Quiet logger
+         * Plenty of time for the 20 ms handler close
          */
-        logger: new MemoryLogger(),
-      })
-      .handler((): void => {
-        return
+        timeout: 1000,
       })
 
-    const abortedError = await caught(
-      bootstrap.connect(
-        { hostname, port: 1 },
+      expect<boolean>(server.isOpen).toBe(false)
+      expect<boolean>(server.isDraining).toBe(true)
+
+      await draining
+
+      expect<number>(shutdownEvents.length).toBe(1)
+      expect<boolean>(server.isOpen).toBe(false)
+      expect<boolean>(server.isDraining).toBe(false)
+      expect<number>(server.connections).toBe(0)
+      await client.collector.inactive
+
+      const sticky = await bind(
+        new ServerBootstrap().options(onThreads()).childHandler((): void => {
+          return
+        }),
+      )
+      const linger = await connect({ hostname, port: sticky.port })
+      while (sticky.connections < 1) await Bun.sleep(1)
+
+      const drainAbort = new AbortController()
+      setTimeout((): void => {
+        drainAbort.abort()
+      }, 25)
+      const startedAt = performance.now()
+      await sticky.drain({
+        /**
+         * Long timeout cut short by signal
+         */
+        timeout: 5000,
+        /**
+         * Cancels wait early
+         */
+        signal: drainAbort.signal,
+      })
+
+      expect<number>(performance.now() - startedAt).toBeLessThan(1000)
+      expect<number>(sticky.connections).toBe(0)
+      await linger.collector.inactive
+    }, 5000)
+
+    test('reloads TLS certificates without dropping active connections', async (): Promise<void> => {
+      const firstCert = await createCertificate()
+      const secondCert = await createCertificate()
+
+      for (const reusePort of [true, false]) {
+        const server = await echoServer({ tls: firstCert, reusePort })
+        const before = await peerFingerprint(server.port)
+        const existing = await connect(
+          { hostname, port: server.port },
+          { tls: { ca: firstCert.cert, serverName: 'localhost' } },
+        )
+        expect<string>(await roundTrip(existing, 'before')).toBe('before')
+
+        await server.reloadTls(secondCert)
+        const after = await peerFingerprint(server.port)
+        expect<string>(after).not.toBe(before)
+        expect<string>(await roundTrip(existing, 'still-open')).toBe(
+          'still-open',
+        )
+
+        const fresh = await connect(
+          { hostname, port: server.port },
+          { tls: { ca: secondCert.cert, serverName: 'localhost' } },
+        )
+        expect<string>(await roundTrip(fresh, 'after')).toBe('after')
+
+        const bad = await caught(
+          server.reloadTls({ key: 'invalid', cert: 'invalid' }),
+        )
+        expect<string>(bad.message).toBe('TLS reload failed')
+        expect<string>(await peerFingerprint(server.port)).toBe(after)
+      }
+
+      const plain = await echoServer()
+      expect<string>((await caught(plain.reloadTls(firstCert))).message).toBe(
+        'TLS is not enabled',
+      )
+
+      const closed = await echoServer({ tls: firstCert })
+      await closed.close()
+      expect<string>((await caught(closed.reloadTls(secondCert))).message).toBe(
+        'Server is closed',
+      )
+
+      const concurrent = await echoServer({ tls: firstCert, reusePort: false })
+      await Promise.all([
+        concurrent.reloadTls(secondCert),
+        concurrent.reloadTls(firstCert),
+      ])
+      expect<string>(await peerFingerprint(concurrent.port)).toBe(
+        await (async (): Promise<string> => {
+          const check = await echoServer({ tls: firstCert })
+          return peerFingerprint(check.port)
+        })(),
+      )
+
+      const interrupting = await bind(
+        new ServerBootstrap().options(onThreads()).childHandler((): void => {
+          return
+        }),
+      )
+      const held = await connect({ hostname, port: interrupting.port })
+      while (interrupting.connections < 1) await Bun.sleep(1)
+
+      const started = performance.now()
+      const draining = interrupting.drain({
+        /**
+         * Long timeout interrupted by close()
+         */
+        timeout: 15_000,
+      })
+      await Bun.sleep(20)
+      await interrupting.close()
+      await draining
+
+      expect<number>(performance.now() - started).toBeLessThan(1500)
+      expect<number>(interrupting.connections).toBe(0)
+      await held.collector.inactive
+    }, 10000)
+
+    test('validates server options, rolls back failed admission setup and gates TLS activation on handshake', async (): Promise<void> => {
+      const invalidOptions: ServerOptions[] = [
+        { maxConnections: 0 },
+        { maxConnections: -1 },
+        { maxConnections: Number.NaN },
+        { maxConnections: 1.5 },
+        { maxConnectionsPerAddress: 0 },
+        { maxConnectionsPerAddress: -2 },
+        { maxConnectionsPerAddress: Number.POSITIVE_INFINITY },
+        { handshakeTimeout: -1 },
+        { handshakeTimeout: Number.NaN },
+        { handshakeTimeout: 10.5 },
+      ]
+      for (const option of invalidOptions) {
+        expect<() => ServerBootstrap>((): ServerBootstrap =>
+          new ServerBootstrap().options(option),
+        ).toThrow(RangeError)
+      }
+
+      const certificate = await createCertificate()
+      const untimedTls = await echoServer({
+        tls: certificate,
+        handshakeTimeout: 0,
+      })
+      const untimedClient = await connect(
+        { hostname, port: untimedTls.port },
+        { tls: { ca: certificate.cert, serverName: 'localhost' } },
+      )
+      expect<string>(await roundTrip(untimedClient, 'zero-timeout')).toBe(
+        'zero-timeout',
+      )
+
+      const released: string[] = []
+      const failures: string[] = []
+      let terminated = false
+      const dispatcher = new Dispatcher(
+        (): void => {
+          return
+        },
+        {},
         {
           /**
-           * Already aborted signal
+           * Admits the socket
            */
-          signal: preAborted.signal,
-        },
-      ),
-    )
-    expect<string>(abortedError.message).toBe('Connect aborted')
-
-    const timedBootstrap = new Bootstrap()
-      .options({
-        /**
-         * Short connect timeout
-         */
-        connectTimeout: 50,
-        /**
-         * Quiet logger
-         */
-        logger: new MemoryLogger(),
-      })
-      .handler((): void => {
-        return
-      })
-
-    const unroutable = await timedBootstrap
-      .connect({ hostname: '192.0.2.1', port: 65000 })
-      .then(
-        (): string => 'connected',
-        (error: unknown): string =>
-          error instanceof Error ? error.message : String(error),
-      )
-    expect<boolean>(
-      unroutable === 'Connect timed out' || unroutable === 'Connection failed',
-    ).toBe(true)
-
-    const shutdownEvents: ShutdownEvent[] = []
-    const server = await bind(
-      new ServerBootstrap().childHandler((channel: Channel): void => {
-        channel.pipeline.addLast<InboundHandler>('graceful', {
+          admit: (): boolean => true,
           /**
-           * Records shutdown events and closes cleanly
-           * @param context pipeline slot
-           * @param event user event
+           * Records released addresses
+           * @param address remote IP
            */
-          userEventTriggered: (
-            context: HandlerContext,
-            event: unknown,
-          ): void => {
-            if (event instanceof ShutdownEvent) {
-              shutdownEvents.push(event)
-              setTimeout((): void => {
-                void context.close()
-              }, 20)
-            }
+          release: (address: string): void => {
+            released.push(address)
           },
-        })
-      }),
-    )
-    const client = await connect({ hostname, port: server.port })
-    while (server.connections < 1) await Bun.sleep(1)
-
-    expect<boolean>(server.isOpen).toBe(true)
-    expect<boolean>(server.isDraining).toBe(false)
-
-    const draining = server.drain({
-      /**
-       * Plenty of time for the 20 ms handler close
-       */
-      timeout: 1000,
-    })
-
-    expect<boolean>(server.isOpen).toBe(false)
-    expect<boolean>(server.isDraining).toBe(true)
-
-    await draining
-
-    expect<number>(shutdownEvents.length).toBe(1)
-    expect<boolean>(server.isOpen).toBe(false)
-    expect<boolean>(server.isDraining).toBe(false)
-    expect<number>(server.connections).toBe(0)
-    await client.collector.inactive
-
-    const sticky = await bind(
-      new ServerBootstrap().childHandler((): void => {
-        return
-      }),
-    )
-    const linger = await connect({ hostname, port: sticky.port })
-    while (sticky.connections < 1) await Bun.sleep(1)
-
-    const drainAbort = new AbortController()
-    setTimeout((): void => {
-      drainAbort.abort()
-    }, 25)
-    const startedAt = performance.now()
-    await sticky.drain({
-      /**
-       * Long timeout cut short by signal
-       */
-      timeout: 5000,
-      /**
-       * Cancels wait early
-       */
-      signal: drainAbort.signal,
-    })
-
-    expect<number>(performance.now() - startedAt).toBeLessThan(1000)
-    expect<number>(sticky.connections).toBe(0)
-    await linger.collector.inactive
-  }, 5000)
-
-  test('reloads TLS certificates without dropping active connections', async (): Promise<void> => {
-    const firstCert = await createCertificate()
-    const secondCert = await createCertificate()
-
-    for (const reusePort of [true, false]) {
-      const server = await echoServer({ tls: firstCert, reusePort })
-      const before = await peerFingerprint(server.port)
-      const existing = await connect(
-        { hostname, port: server.port },
-        { tls: { ca: firstCert.cert, serverName: 'localhost' } },
-      )
-      expect<string>(await roundTrip(existing, 'before')).toBe('before')
-
-      await server.reloadTls(secondCert)
-      const after = await peerFingerprint(server.port)
-      expect<string>(after).not.toBe(before)
-      expect<string>(await roundTrip(existing, 'still-open')).toBe('still-open')
-
-      const fresh = await connect(
-        { hostname, port: server.port },
-        { tls: { ca: secondCert.cert, serverName: 'localhost' } },
-      )
-      expect<string>(await roundTrip(fresh, 'after')).toBe('after')
-
-      const bad = await caught(
-        server.reloadTls({ key: 'invalid', cert: 'invalid' }),
-      )
-      expect<string>(bad.message).toBe('TLS reload failed')
-      expect<string>(await peerFingerprint(server.port)).toBe(after)
-    }
-
-    const plain = await echoServer()
-    expect<string>((await caught(plain.reloadTls(firstCert))).message).toBe(
-      'TLS is not enabled',
-    )
-
-    const closed = await echoServer({ tls: firstCert })
-    await closed.close()
-    expect<string>((await caught(closed.reloadTls(secondCert))).message).toBe(
-      'Server is closed',
-    )
-
-    const concurrent = await echoServer({ tls: firstCert, reusePort: false })
-    await Promise.all([
-      concurrent.reloadTls(secondCert),
-      concurrent.reloadTls(firstCert),
-    ])
-    expect<string>(await peerFingerprint(concurrent.port)).toBe(
-      await (async (): Promise<string> => {
-        const check = await echoServer({ tls: firstCert })
-        return peerFingerprint(check.port)
-      })(),
-    )
-
-    const interrupting = await bind(
-      new ServerBootstrap().childHandler((): void => {
-        return
-      }),
-    )
-    const held = await connect({ hostname, port: interrupting.port })
-    while (interrupting.connections < 1) await Bun.sleep(1)
-
-    const started = performance.now()
-    const draining = interrupting.drain({
-      /**
-       * Long timeout interrupted by close()
-       */
-      timeout: 15_000,
-    })
-    await Bun.sleep(20)
-    await interrupting.close()
-    await draining
-
-    expect<number>(performance.now() - started).toBeLessThan(1500)
-    expect<number>(interrupting.connections).toBe(0)
-    await held.collector.inactive
-  }, 10000)
-
-  test('validates server options, rolls back failed admission setup and gates TLS activation on handshake', async (): Promise<void> => {
-    const invalidOptions: ServerOptions[] = [
-      { maxConnections: 0 },
-      { maxConnections: -1 },
-      { maxConnections: Number.NaN },
-      { maxConnections: 1.5 },
-      { maxConnectionsPerAddress: 0 },
-      { maxConnectionsPerAddress: -2 },
-      { maxConnectionsPerAddress: Number.POSITIVE_INFINITY },
-      { handshakeTimeout: -1 },
-      { handshakeTimeout: Number.NaN },
-      { handshakeTimeout: 10.5 },
-    ]
-    for (const option of invalidOptions) {
-      expect<() => ServerBootstrap>((): ServerBootstrap =>
-        new ServerBootstrap().options(option),
-      ).toThrow(RangeError)
-    }
-
-    const certificate = await createCertificate()
-    const untimedTls = await echoServer({
-      tls: certificate,
-      handshakeTimeout: 0,
-    })
-    const untimedClient = await connect(
-      { hostname, port: untimedTls.port },
-      { tls: { ca: certificate.cert, serverName: 'localhost' } },
-    )
-    expect<string>(await roundTrip(untimedClient, 'zero-timeout')).toBe(
-      'zero-timeout',
-    )
-
-    const released: string[] = []
-    const failures: string[] = []
-    let terminated = false
-    const dispatcher = new Dispatcher(
-      (): void => {
-        return
-      },
-      {},
-      {
-        /**
-         * Admits the socket
-         */
-        admit: (): boolean => true,
-        /**
-         * Records released addresses
-         * @param address remote IP
-         */
-        release: (address: string): void => {
-          released.push(address)
-        },
-        /**
-         * Unused for failing setup
-         */
-        opened: (): void => {
-          return
-        },
-        /**
-         * Records setup failures
-         * @param error why setup failed
-         */
-        failed: (error: Error): void => {
-          failures.push(error.message)
-        },
-      },
-    )
-    const brokenSocket = {
-      remoteAddress: '10.0.0.5',
-      remotePort: 1234,
-      data: undefined as SocketData,
-      setNoDelay: (): void => {
-        throw new Error('NoDelay failed')
-      },
-      terminate: (): void => {
-        terminated = true
-      },
-    } as unknown as RuntimeSocket<SocketData>
-
-    dispatcher.handler().open?.(brokenSocket)
-    expect<string[]>(released).toEqual(['10.0.0.5'])
-    expect<boolean>(terminated).toBe(true)
-    expect<SocketData>(brokenSocket.data).toBeUndefined()
-    expect<string[]>(failures).toEqual(['NoDelay failed'])
-
-    let secureActivations = 0
-    const secureReleased: string[] = []
-    const secureFailures: string[] = []
-    let secureTerminated = false
-    const secureDispatcher = new SecureDispatcher(
-      (channel: Channel): void => {
-        channel.pipeline.addLast<InboundHandler>('probe', {
           /**
-           * Counts activations
+           * Unused for failing setup
            */
-          channelActive: (): void => {
-            secureActivations += 1
+          opened: (): void => {
+            return
           },
-        })
-      },
-      { firstReadTimeout: 50 },
-      {
-        /**
-         * Admits the TLS socket
-         */
-        admit: (): boolean => true,
-        /**
-         * Tracks slot release
-         * @param address remote IP
-         */
-        release: (address: string): void => {
-          secureReleased.push(address)
+          /**
+           * Records setup failures
+           * @param error why setup failed
+           */
+          failed: (error: Error): void => {
+            failures.push(error.message)
+          },
         },
-        /**
-         * Unused for rejected handshake
-         */
-        opened: (): void => {
-          return
+      )
+      const brokenSocket = {
+        remoteAddress: '10.0.0.5',
+        remotePort: 1234,
+        data: undefined as SocketData,
+        setNoDelay: (): void => {
+          throw new Error('NoDelay failed')
         },
-        /**
-         * Tracks handshake errors
-         * @param error authorization failure
-         */
-        failed: (error: Error): void => {
-          secureFailures.push(error.message)
+        terminate: (): void => {
+          terminated = true
         },
-      },
-      500,
-    )
-    const tlsSocket = {
-      remoteAddress: '10.0.0.6',
-      remotePort: 443,
-      data: undefined as SocketData,
-      setNoDelay: (): void => undefined,
-      end: (): void => undefined,
-      terminate: (): void => {
-        secureTerminated = true
-      },
-    } as unknown as RuntimeSocket<SocketData>
-    const secureHandler = secureDispatcher.handler()
-    secureHandler.open?.(tlsSocket)
-    expect<number>(secureActivations).toBe(0)
-    expect<boolean>(tlsSocket.data?.isActive ?? false).toBe(false)
+      } as unknown as RuntimeSocket<SocketData>
 
-    secureHandler.handshake?.(tlsSocket, false, new Error('Bad client cert'))
-    await Bun.sleep(0)
-    expect<number>(secureActivations).toBe(0)
-    expect<boolean>(secureTerminated).toBe(true)
-    expect<string[]>(secureReleased).toEqual(['10.0.0.6'])
-    expect<string[]>(secureFailures).toEqual(['Bad client cert'])
+      dispatcher.handler().open?.(brokenSocket)
+      expect<string[]>(released).toEqual(['10.0.0.5'])
+      expect<boolean>(terminated).toBe(true)
+      expect<SocketData>(brokenSocket.data).toBeUndefined()
+      expect<string[]>(failures).toEqual(['NoDelay failed'])
 
-    let liveActivations = 0
-    const gated = await bind(
-      new ServerBootstrap()
-        .options({ tls: certificate, handshakeTimeout: 120 })
-        .childOptions({ firstReadTimeout: 40, logger: new MemoryLogger() })
-        .childHandler((channel: Channel): void => {
-          channel.pipeline.addLast<InboundHandler>('gate', {
+      let secureActivations = 0
+      const secureReleased: string[] = []
+      const secureFailures: string[] = []
+      let secureTerminated = false
+      const secureDispatcher = new SecureDispatcher(
+        (channel: Channel): void => {
+          channel.pipeline.addLast<InboundHandler>('probe', {
             /**
-             * Counts activations after TLS completes
+             * Counts activations
              */
             channelActive: (): void => {
-              liveActivations += 1
+              secureActivations += 1
             },
           })
-        }),
-    )
-    const closed = Promise.withResolvers<undefined>()
-    await Bun.connect({
-      hostname,
-      port: gated.port,
-      socket: {
-        /**
-         * Never starts TLS
-         */
-        data: (): void => undefined,
-        /**
-         * Handshake clock terminated the socket
-         */
-        close: (): void => {
-          closed.resolve(undefined)
         },
-      },
-    })
-    await closed.promise
-    expect<number>(liveActivations).toBe(0)
-  })
+        { firstReadTimeout: 50 },
+        {
+          /**
+           * Admits the TLS socket
+           */
+          admit: (): boolean => true,
+          /**
+           * Tracks slot release
+           * @param address remote IP
+           */
+          release: (address: string): void => {
+            secureReleased.push(address)
+          },
+          /**
+           * Unused for rejected handshake
+           */
+          opened: (): void => {
+            return
+          },
+          /**
+           * Tracks handshake errors
+           * @param error authorization failure
+           */
+          failed: (error: Error): void => {
+            secureFailures.push(error.message)
+          },
+        },
+        500,
+      )
+      const tlsSocket = {
+        remoteAddress: '10.0.0.6',
+        remotePort: 443,
+        data: undefined as SocketData,
+        setNoDelay: (): void => undefined,
+        end: (): void => undefined,
+        terminate: (): void => {
+          secureTerminated = true
+        },
+      } as unknown as RuntimeSocket<SocketData>
+      const secureHandler = secureDispatcher.handler()
+      secureHandler.open?.(tlsSocket)
+      expect<number>(secureActivations).toBe(0)
+      expect<boolean>(tlsSocket.data?.isActive ?? false).toBe(false)
 
+      secureHandler.handshake?.(tlsSocket, false, new Error('Bad client cert'))
+      await Bun.sleep(0)
+      expect<number>(secureActivations).toBe(0)
+      expect<boolean>(secureTerminated).toBe(true)
+      expect<string[]>(secureReleased).toEqual(['10.0.0.6'])
+      expect<string[]>(secureFailures).toEqual(['Bad client cert'])
+
+      let liveActivations = 0
+      const gated = await bind(
+        new ServerBootstrap()
+          .options({ ...onThreads(), tls: certificate, handshakeTimeout: 120 })
+          .childOptions({ firstReadTimeout: 40, logger: new MemoryLogger() })
+          .childHandler((channel: Channel): void => {
+            channel.pipeline.addLast<InboundHandler>('gate', {
+              /**
+               * Counts activations after TLS completes
+               */
+              channelActive: (): void => {
+                liveActivations += 1
+              },
+            })
+          }),
+      )
+      const closed = Promise.withResolvers<undefined>()
+      await Bun.connect({
+        hostname,
+        port: gated.port,
+        socket: {
+          /**
+           * Never starts TLS
+           */
+          data: (): void => undefined,
+          /**
+           * Handshake clock terminated the socket
+           */
+          close: (): void => {
+            closed.resolve(undefined)
+          },
+        },
+      })
+      await closed.promise
+      expect<number>(liveActivations).toBe(0)
+    })
+  },
+)
+
+describe('ServerBootstrap', (): void => {
   test('logs faults a listener has after the bind', async (): Promise<void> => {
     const reports: ((error: Error) => void)[] = []
 

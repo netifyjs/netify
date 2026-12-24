@@ -65,7 +65,7 @@ export class ChannelProbe extends ConnectionProbe<Channel> {
    */
   protected override state(): Pick<
     ProbedConnection,
-    'address' | 'waiting' | 'rtt' | 'isPaused'
+    'address' | 'waiting' | 'rtt' | 'isPaused' | 'thread'
   > {
     const { source } = this
     const { remoteAddress, remotePort, pendingBytes, isReadPaused } = source
@@ -81,6 +81,7 @@ export class ChannelProbe extends ConnectionProbe<Channel> {
       waiting: pendingBytes,
       rtt: null,
       isPaused: isReadPaused,
+      thread: source.thread,
     }
   }
 

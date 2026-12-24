@@ -44,11 +44,11 @@ afterEach((): void => {
   }
 
   while (wsServers.length > 0) {
-    wsServers.pop()?.stop(true)
+    void wsServers.pop()?.stop(true)
   }
 
   while (listeners.length > 0) {
-    listeners.pop()?.stop(true)
+    void listeners.pop()?.stop(true)
   }
 
   while (udpSockets.length > 0) {
@@ -955,7 +955,7 @@ describe('Node runtime edge cases', (): void => {
       socket: {},
     })
     const unusedPort = closedListener.port
-    closedListener.stop(true)
+    void closedListener.stop(true)
 
     let refusedHandshakes = 0
     let refusedConnectErrors = 0

@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/netify",
   "description": "A Netty-inspired networking framework for Bun and Node.js, for TCP, UDP, reliable UDP and WebSocket game servers",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "type": "module",
   "exports": {
     ".": {
@@ -20,7 +20,9 @@
     "dist"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun --bun tsc -p tsconfig.build.json --declaration false --declarationMap false --removeComments && bun --bun tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "bundle": "bun scripts/bundle/index.ts",
+    "prepare": "bun run bundle",
+    "build": "rm -rf dist && bun run bundle && bun --bun tsc -p tsconfig.build.json --declaration false --declarationMap false --removeComments && bun --bun tsc -p tsconfig.build.json --emitDeclarationOnly",
     "prepublishOnly": "bun run build",
     "test": "bun test",
     "test:node": "node --expose-gc --no-report-on-signal --import ./tests/node/index.ts --test 'tests/**/*.test.ts'",

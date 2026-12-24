@@ -34,7 +34,7 @@ export class BunThreadAdapter implements RuntimeThread {
       throw new Error('Worker threads are not available')
     }
 
-    const preload = RuntimePreload.shared.path
+    const preload = options.isBare === true ? null : RuntimePreload.shared.path
     const workerOptions: Record<string, unknown> = {}
     if (preload !== null) workerOptions['preload'] = [preload]
     if (options.env !== undefined) workerOptions['env'] = options.env
@@ -68,6 +68,13 @@ export class BunThreadAdapter implements RuntimeThread {
    */
   public terminate(): void {
     this.raw.terminate()
+  }
+
+  /**
+   * Lets the process exit while the thread runs
+   */
+  public unref(): void {
+    this.raw.unref()
   }
 
   /**

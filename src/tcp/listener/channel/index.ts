@@ -2,6 +2,7 @@ import type { Channel } from '../../../channel/index.ts'
 import { ChannelProbe } from '../../../inspection/channel/index.ts'
 import type { ConnectionTransport } from '../../../inspection/connection/index.ts'
 import { ListenerProbe } from '../../../inspection/listener/index.ts'
+import type { ProbedThread } from '../../../inspection/thread/index.ts'
 import { ShutdownEvent } from '../../../channel/shutdown/index.ts'
 import type { RuntimeTlsOptions } from '../../../runtime/types/index.ts'
 import type { DrainOptions } from '../drain/index.ts'
@@ -32,6 +33,11 @@ export type ServerAddress =
  * Extra hooks for ServerChannel
  */
 export type ServerChannelOptions = {
+  /**
+   * How its connection threads are doing, if it has any
+   */
+  readonly threads?: (() => readonly ProbedThread[]) | undefined
+
   /**
    * Swaps TLS settings for future connections
    */
@@ -66,7 +72,7 @@ export class ServerChannel {
   /**
    * Stops accepting
    */
-  private readonly stop: () => void
+  private readonly stop: () => void | Promise<void>
 
   /**
    * Swaps TLS settings for future connections, or null
@@ -93,6 +99,11 @@ export class ServerChannel {
    * How clients connect to it
    */
   private readonly transport: 'tcp' | 'websocket'
+
+  /**
+   * How its connection threads are doing, if it has any
+   */
+  private readonly threads: (() => readonly ProbedThread[]) | undefined
 
   /**
    * Resolves closed
@@ -128,7 +139,7 @@ export class ServerChannel {
   public constructor(
     address: ServerAddress,
     children: ReadonlySet<Channel>,
-    stop: () => void,
+    stop: () => void | Promise<void>,
     options: ServerChannelOptions = {},
   ) {
     this.bound = address
@@ -137,6 +148,7 @@ export class ServerChannel {
     this.tlsReloader = options.reloadTls ?? null
     this.namer = options.nameOf ?? null
     this.transport = options.transport ?? 'tcp'
+    this.threads = options.threads
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
     this.stopped = false
@@ -211,6 +223,7 @@ export class ServerChannel {
         'unix' in bound
           ? bound.unix
           : ListenerProbe.join(bound.hostname, bound.port),
+      threads: this.threads,
       list: (): Iterable<Channel> => this.children,
       build: (channel: Channel, isNew: boolean): ChannelProbe =>
         this.examine(channel, transport, namer, isNew),
@@ -248,7 +261,7 @@ export class ServerChannel {
     this.stopped = true
     this.draining = true
     try {
-      this.stopAccepting()
+      const stopping = this.stopAccepting()
 
       const channels = [...this.children]
       const event = new ShutdownEvent(Date.now() + timeout)
@@ -292,6 +305,7 @@ export class ServerChannel {
       }
 
       await this.closeChildren()
+      await stopping
     } finally {
       this.draining = false
       this.closing.resolve(undefined)
@@ -335,7 +349,7 @@ export class ServerChannel {
 
       await this.performReloadTls(tls)
       if (this.hasStopped()) {
-        this.stopAccepting()
+        void this.stopAccepting()
         throw new Error('Server is closed')
       }
     } finally {
@@ -357,8 +371,9 @@ export class ServerChannel {
 
     this.stopped = true
     try {
-      this.stopAccepting()
+      const stopping = this.stopAccepting()
       await this.closeChildren()
+      await stopping
     } finally {
       this.draining = false
       this.closing.resolve(undefined)
@@ -383,8 +398,8 @@ export class ServerChannel {
   /**
    * Stops accepting new connections on the underlying listener
    */
-  protected stopAccepting(): void {
-    this.stop()
+  protected stopAccepting(): void | Promise<void> {
+    return this.stop()
   }
 
   /**

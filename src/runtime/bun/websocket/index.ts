@@ -25,6 +25,11 @@ export class BunWebSocketServerAdapter<T> implements RuntimeWebSocketServer<T> {
   private readonly fallbackPort: number
 
   /**
+   * Settles once a stopped server has nobody left, or null before
+   */
+  private leaving: Promise<void> | null
+
+  /**
    * @param raw native Bun server
    * @param fallbackHostname requested interface
    * @param fallbackPort requested port
@@ -37,6 +42,14 @@ export class BunWebSocketServerAdapter<T> implements RuntimeWebSocketServer<T> {
     this.raw = raw
     this.fallbackHostname = fallbackHostname
     this.fallbackPort = fallbackPort
+    this.leaving = null
+  }
+
+  /**
+   * Settles once a stopped server has nobody left, or null before
+   */
+  public get emptied(): Promise<void> | null {
+    return this.leaving
   }
 
   /**
@@ -184,7 +197,7 @@ export class BunWebSocketServerAdapter<T> implements RuntimeWebSocketServer<T> {
    * @param closeActiveConnections drop active connections as well
    */
   public stop(closeActiveConnections?: boolean): void {
-    this.raw.stop(closeActiveConnections)
+    this.leaving = this.raw.stop(closeActiveConnections)
   }
 
   /**

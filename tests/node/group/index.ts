@@ -48,17 +48,20 @@ export class TestGroup {
   /**
    * Declares a group of tests
    */
-  public readonly describe: TestCall & Pick<TestVariants, 'skipIf'>
+  public readonly describe: TestCall & TestVariants
 
   /**
    * Puts Bun's variants on both
    */
   public constructor() {
     this.test = Object.assign(this.tester(false), {
-      each: (rows: readonly unknown[]): TestCall => this.table(rows),
+      each: (rows: readonly unknown[]): TestCall =>
+        TestGroup.table(this.tester(false), rows),
       skipIf: (skipped: boolean): TestCall => this.tester(skipped),
     })
     this.describe = Object.assign(this.grouper(false), {
+      each: (rows: readonly unknown[]): TestCall =>
+        TestGroup.table(this.grouper(false), rows),
       skipIf: (skipped: boolean): TestCall => this.grouper(skipped),
     })
   }
@@ -100,14 +103,15 @@ export class TestGroup {
   }
 
   /**
-   * Declares a test for every row
+   * Declares a test or a group for every row
+   * @param declare declares one of them
    * @param rows arguments for each run
    */
-  private table(rows: readonly unknown[]): TestCall {
+  private static table(declare: TestCall, rows: readonly unknown[]): TestCall {
     return (name: string, body: TestBody, limit?: TestLimit): void => {
       for (const row of rows) {
         const values: readonly unknown[] = Array.isArray(row) ? row : [row]
-        this.test(`${name} ${String(values[0])}`, () => body(...values), limit)
+        declare(`${name} ${String(values[0])}`, () => body(...values), limit)
       }
     }
   }

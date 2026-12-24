@@ -60,9 +60,9 @@ export class ListenerSlot {
   /**
    * Stops accepting new connections on the active listener
    */
-  public stop(): void {
+  public stop(): void | Promise<void> {
     this.stopped = true
-    this.listener.stop(false)
+    return this.listener.stop(false)
   }
 
   /**
@@ -74,7 +74,7 @@ export class ListenerSlot {
 
     if (this.listener.reloadTls !== undefined) {
       try {
-        this.listener.reloadTls(tls)
+        await this.listener.reloadTls(tls)
         this.currentTls = tls
       } catch (cause) {
         throw new Error('TLS reload failed', { cause })
@@ -94,12 +94,12 @@ export class ListenerSlot {
       const previous = this.listener
       this.listener = next
       this.currentTls = tls
-      previous.stop(false)
+      void previous.stop(false)
       return
     }
 
     const previousTls = this.currentTls
-    this.listener.stop(false)
+    void this.listener.stop(false)
 
     try {
       this.listener = await this.open(tls)

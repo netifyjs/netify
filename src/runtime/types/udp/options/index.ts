@@ -15,6 +15,11 @@ export type RuntimeUdpOptions = {
   readonly port?: number | undefined
 
   /**
+   * Whether other sockets can bind the same port
+   */
+  readonly reusePort?: boolean | undefined
+
+  /**
    * Optional peer to connect the socket to
    */
   readonly connect?:

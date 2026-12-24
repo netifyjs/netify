@@ -76,6 +76,13 @@ export class SocketTransport implements Transport {
   }
 
   /**
+   * Thread that holds the socket, if it isn't this one
+   */
+  public get thread(): number | undefined {
+    return this.socket.thread
+  }
+
+  /**
    * Hands bytes to the socket
    * @param bytes what to send
    */

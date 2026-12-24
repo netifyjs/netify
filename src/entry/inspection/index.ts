@@ -5,4 +5,5 @@ export type {
   ProbedBytes,
   ProbedConnection,
   ProbedHandler,
+  ProbedThread,
 } from '../../inspection/index.ts'

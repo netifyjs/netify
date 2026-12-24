@@ -18,6 +18,11 @@ export type RuntimeSocket<T = unknown> = {
   readonly remotePort: number
 
   /**
+   * Thread that holds it, if it isn't this one
+   */
+  readonly thread?: number
+
+  /**
    * Writes bytes or a slice to the socket, or -1 if closed
    * @param bytes payload to send
    * @param offset starting byte index

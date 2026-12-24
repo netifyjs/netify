@@ -15,6 +15,11 @@ export type RuntimeThread = {
   terminate(): Promise<void> | void
 
   /**
+   * Lets the process exit while the thread runs
+   */
+  unref(): void
+
+  /**
    * Registers a listener for messages from the thread
    * @param listener receives each posted message
    */

@@ -1,3 +1,4 @@
+import type { ProbedThread } from '../../../../inspection/thread/index.ts'
 import type { RuntimeTlsOptions } from '../../tls/options/index.ts'
 import type { RuntimeWebSocketUpgradeOptions } from '../upgrade/index.ts'
 
@@ -16,10 +17,15 @@ export type RuntimeWebSocketServer<T = unknown> = {
   readonly port: number
 
   /**
+   * Settles once a stopped server has nobody left, or null before
+   */
+  readonly emptied?: Promise<void> | null
+
+  /**
    * Stops accepting requests
    * @param closeActiveConnections drop open sockets as well
    */
-  stop(closeActiveConnections?: boolean): void
+  stop(closeActiveConnections?: boolean): void | Promise<void>
 
   /**
    * Lets the process exit while the server is still open
@@ -56,5 +62,11 @@ export type RuntimeWebSocketServer<T = unknown> = {
    * Swaps TLS credentials in place
    * @param tls replacement certificates
    */
-  readonly reloadTls?: ((tls: RuntimeTlsOptions) => void) | undefined
+  readonly reloadTls?:
+    ((tls: RuntimeTlsOptions) => void | Promise<void>) | undefined
+
+  /**
+   * How the threads that hold its connections are doing, if it has any
+   */
+  threads?(): readonly ProbedThread[]
 }

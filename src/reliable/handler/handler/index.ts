@@ -8,6 +8,7 @@ import {
 } from '../../../udp/packet/index.ts'
 import { ListenerProbe } from '../../../inspection/listener/index.ts'
 import type { ConnectionSplitter } from '../../../inspection/splitter/index.ts'
+import type { ProbedThread } from '../../../inspection/thread/index.ts'
 import type { RuntimeTimeout } from '../../../runtime/types/index.ts'
 import { type KeyPair, KeyExchange } from '../../cipher/index.ts'
 import { readUint32 } from '../../handshake/index.ts'
@@ -335,8 +336,13 @@ export class ReliableHandler
    * Looks at every peer up close
    * @param channel the channel it's on
    * @param address where the channel listens
+   * @param threads how its connection threads are doing
    */
-  public probe(channel: Channel, address: string): ListenerProbe<ReliablePeer> {
+  public probe(
+    channel: Channel,
+    address: string,
+    threads?: () => readonly ProbedThread[],
+  ): ListenerProbe<ReliablePeer> {
     const { namer, registry } = this
     const handler =
       channel.pipeline
@@ -346,6 +352,7 @@ export class ReliableHandler
     return new ListenerProbe<ReliablePeer>({
       transport: 'udp',
       address,
+      threads,
       list: (): Iterable<ReliablePeer> =>
         [...registry.peers].filter(
           ({ state }: ReliablePeer): boolean => state === 'connected',

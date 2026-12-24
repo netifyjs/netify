@@ -33,6 +33,11 @@ export type PendingBunUdpDatagram = {
  */
 export class BunUdpSocketAdapter implements RuntimeUdpSocket {
   /**
+   * Bun's flag for sharing a port, node:dgram passes the same one
+   */
+  private static readonly reusePort: number = 4
+
+  /**
    * Underlying Bun UDP socket
    */
   private readonly raw: NativeBunUdpSocket
@@ -138,6 +143,9 @@ export class BunUdpSocketAdapter implements RuntimeUdpSocket {
        * Uint8Array payloads
        */
       binaryType: 'uint8array',
+      ...(options.reusePort === true
+        ? { flags: BunUdpSocketAdapter.reusePort }
+        : {}),
       ...(options.connect === undefined ? {} : { connect: options.connect }),
       /**
        * Datagram callbacks

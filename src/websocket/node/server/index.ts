@@ -122,6 +122,11 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   private isBackground: boolean
 
   /**
+   * Settles once a stopped server has nobody left, or null before
+   */
+  private leaving: Promise<void> | null
+
+  /**
    * @param server Node net or tls server
    * @param bound bound host and port holder
    * @param options server options
@@ -146,6 +151,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
     this.sockets = new Set<NodeWebSocketAdapter<T>>()
     this.reloadTls = reloadTls
     this.isBackground = false
+    this.leaving = null
     this.idleMonitor =
       options.websocket.idleTimeout > 0
         ? new NodeWebSocketIdleMonitor(
@@ -270,12 +276,23 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
   }
 
   /**
+   * Settles once a stopped server has nobody left, or null before
+   */
+  public get emptied(): Promise<void> | null {
+    return this.leaving
+  }
+
+  /**
    * Stops accepting requests
    * @param closeActiveConnections drop open sockets as well
    */
   public stop(closeActiveConnections?: boolean): void {
     this.idleMonitor?.stop()
-    this.server.close()
+    this.leaving ??= new Promise<void>((resolve: () => void): void => {
+      this.server.close((): void => {
+        resolve()
+      })
+    })
     if (closeActiveConnections !== true) return
 
     for (const socket of [...this.sockets]) {

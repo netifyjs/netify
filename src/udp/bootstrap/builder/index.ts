@@ -1,6 +1,6 @@
 import { isIPv6 } from 'node:net'
 
-import type { ChannelOptions } from '../../../channel/index.ts'
+import { Channel, type ChannelOptions } from '../../../channel/index.ts'
 import type { ChannelSetup } from '../../../channel/setup/index.ts'
 import { ConsoleLogger } from '../../../logger/console/index.ts'
 import { News } from '../../../news/index.ts'
@@ -10,7 +10,9 @@ import type {
   RuntimeUdpHandler,
   RuntimeUdpSocket,
 } from '../../../runtime/types/index.ts'
+import { ThreadPool } from '../../../threads/pool/index.ts'
 import { DatagramChannel } from '../../channel/index.ts'
+import { UdpThreadSocket } from '../../threads/index.ts'
 import { DatagramTransport } from '../../transport/adapter/index.ts'
 import type { UdpHandle } from '../../transport/handle/index.ts'
 import type { DatagramBindOptions } from '../bind/index.ts'
@@ -111,24 +113,14 @@ export class DatagramBootstrap {
     options: DatagramBindOptions = {},
   ): Promise<DatagramChannel> {
     const initializer = this.require()
+    const reason = ThreadPool.refusal(options.threads)
+    if (reason !== null) throw new RangeError(reason)
+
     const binding: Binding = { channel: null }
 
     let socket: RuntimeUdpSocket
     try {
-      socket = await Runtime.current.udpSocket({
-        /**
-         * Falls back to every interface
-         */
-        hostname: options.hostname ?? DatagramBootstrap.defaultHostname,
-        /**
-         * Zero means any free port
-         */
-        port: options.port ?? 0,
-        /**
-         * Runtime callbacks that forward to the channel
-         */
-        socket: DatagramBootstrap.handler(binding),
-      })
+      socket = await this.listen(options, DatagramBootstrap.handler(binding))
     } catch (cause) {
       throw new Error('Bind failed', { cause })
     }
@@ -141,6 +133,53 @@ export class DatagramBootstrap {
       initializer,
       options.pooled ?? false,
     )
+  }
+
+  /**
+   * Binds a socket on this thread or on others
+   * @param options where to bind
+   * @param socket callbacks for the socket
+   */
+  private listen(
+    options: DatagramBindOptions,
+    socket: RuntimeUdpHandler,
+  ): Promise<RuntimeUdpSocket> {
+    const {
+      hostname = DatagramBootstrap.defaultHostname,
+      port = 0,
+      threads,
+    } = options
+    if (threads === undefined) {
+      return Runtime.current.udpSocket({ hostname, port, socket })
+    }
+
+    const logger = this.settings.logger ?? new ConsoleLogger()
+    return UdpThreadSocket.open({
+      threads,
+      hostname,
+      port,
+      socket,
+      /**
+       * Kernel buffer on the way in
+       */
+      receiveBufferSize: options.receiveBufferSize ?? null,
+      /**
+       * Kernel buffer on the way out
+       */
+      sendBufferSize: options.sendBufferSize ?? null,
+      /**
+       * Bytes that may wait to be sent
+       */
+      maxPendingBytes:
+        this.settings.maxPendingBytes ?? Channel.defaultMaxPendingBytes,
+      /**
+       * Reports trouble on a thread
+       * @param err what went wrong
+       */
+      failed: (err: unknown): void => {
+        logger.warn({ err }, 'Datagram thread failed')
+      },
+    })
   }
 
   /**

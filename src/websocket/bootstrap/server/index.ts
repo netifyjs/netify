@@ -7,6 +7,7 @@ import type {
 import type { Channel } from '../../../channel/index.ts'
 import type { ChannelProbe } from '../../../inspection/channel/index.ts'
 import type { ConnectionTransport } from '../../../inspection/connection/index.ts'
+import type { ProbedThread } from '../../../inspection/thread/index.ts'
 import { WebSocketChannel } from '../../channel/index.ts'
 import { type WebSocketTopics } from '../../topics/index.ts'
 import type { WebSocketState } from '../../transport/index.ts'
@@ -132,7 +133,7 @@ export class WebSocketServer extends ServerChannel {
       },
       children,
       (): void => {
-        server.stop(false)
+        void server.stop(false)
       },
       {
         /**
@@ -147,6 +148,10 @@ export class WebSocketServer extends ServerChannel {
          * How clients connect to it
          */
         transport: 'websocket',
+        /**
+         * How its connection threads are doing
+         */
+        threads: (): readonly ProbedThread[] => server.threads?.() ?? [],
       },
     )
 
@@ -184,7 +189,7 @@ export class WebSocketServer extends ServerChannel {
   ): Promise<void> {
     if (this.server.reloadTls !== undefined) {
       try {
-        this.server.reloadTls(tls)
+        await this.server.reloadTls(tls)
         this.currentTls = tls
       } catch (cause) {
         throw new Error('TLS reload failed', { cause })
@@ -255,7 +260,7 @@ export class WebSocketServer extends ServerChannel {
    */
   private adopt(next: RuntimeWebSocketServer<WebSocketState>): void {
     if (!this.isOpen) {
-      next.stop(false)
+      void next.stop(false)
       throw new Error('Server is closed')
     }
 
@@ -315,12 +320,16 @@ export class WebSocketServer extends ServerChannel {
   /**
    * Stops accepting new connections on the active and retired servers
    */
-  protected override stopAccepting(): void {
+  protected override async stopAccepting(): Promise<void> {
     this.onStop?.()
-    WebSocketServer.stopQuietly(this.server)
-    for (const stale of this.retired) {
-      WebSocketServer.stopQuietly(stale)
+
+    const stopping: Promise<void>[] = []
+    for (const server of [this.server, ...this.retired]) {
+      const stopped = WebSocketServer.stopQuietly(server)
+      if (stopped !== undefined) stopping.push(stopped)
     }
+
+    await Promise.all(stopping)
   }
 
   /**
@@ -358,16 +367,16 @@ export class WebSocketServer extends ServerChannel {
   }
 
   /**
-   * Stops a server and swallows any rejected stop promise
+   * Stops a server and waits for it, whether or not that works
    * @param target server to stop
    */
   private static stopQuietly(
     target: RuntimeWebSocketServer<WebSocketState>,
-  ): void {
-    const stopping = WebSocketServer.stopServer(target)
-    if (stopping !== null) {
-      void stopping.catch((): undefined => undefined)
-    }
+  ): Promise<void> | undefined {
+    return WebSocketServer.stopServer(target)?.then(
+      (): undefined => undefined,
+      (): undefined => undefined,
+    )
   }
 
   /**

@@ -1,5 +1,6 @@
 import type { RuntimeTlsOptions } from '../../tls/options/index.ts'
 import type { RuntimeSocketHandler } from '../handler/index.ts'
+import type { RuntimeRawConnection } from '../raw/index.ts'
 
 /**
  * Options for opening a TCP or Unix stream listener
@@ -30,7 +31,11 @@ export type RuntimeListenOptions<T = unknown> =
        * Admits a raw connection before TLS handshaking
        */
       readonly onRawConnection?:
-        ((remoteAddress: string) => (() => void) | false) | undefined
+        | ((
+            remoteAddress: string,
+            raw: RuntimeRawConnection,
+          ) => (() => void) | false)
+        | undefined
 
       /**
        * Callbacks for every accepted socket
@@ -57,7 +62,11 @@ export type RuntimeListenOptions<T = unknown> =
        * Admits a raw connection before TLS handshaking
        */
       readonly onRawConnection?:
-        ((remoteAddress: string) => (() => void) | false) | undefined
+        | ((
+            remoteAddress: string,
+            raw: RuntimeRawConnection,
+          ) => (() => void) | false)
+        | undefined
 
       /**
        * Callbacks for every accepted socket
