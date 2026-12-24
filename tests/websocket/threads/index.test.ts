@@ -4,7 +4,10 @@ import {
   InboundHandlerAdapter,
   type HandlerContext,
 } from '../../../src/channel/index.ts'
-import { TextWebSocketFrame } from '../../../src/codec/index.ts'
+import {
+  BinaryWebSocketFrame,
+  TextWebSocketFrame,
+} from '../../../src/codec/index.ts'
 import { Runtime } from '../../../src/runtime/index.ts'
 import type {
   RuntimeThread,
@@ -66,13 +69,31 @@ class ChatHandler extends InboundHandlerAdapter {
 }
 
 /**
+ * Sends back the middle and the end of every message
+ * @class
+ */
+class CutHandler extends InboundHandlerAdapter {
+  /**
+   * Cuts a message up and sends two of the parts
+   * @param context who sent it
+   * @param message a binary frame
+   */
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof BinaryWebSocketFrame)) return
+
+    context.write(message.content.slice(2, 2))
+    context.writeAndFlush(message.content.slice(4, 2))
+  }
+}
+
+/**
  * Starts a server on two threads
  * @param handler shared by every player
  * @param logger hears about dead threads
  * @param port where to listen
  */
 const start = async (
-  handler: ChatHandler = new ChatHandler(),
+  handler: InboundHandlerAdapter = new ChatHandler(),
   logger: MemoryLogger = new MemoryLogger(),
   port = 0,
 ): Promise<WebSocketServer> => {
@@ -80,7 +101,7 @@ const start = async (
     .options({ threads: 2 })
     .childOptions({ logger, maxPendingBytes: 64 * 1024 * 1024 })
     .childHandler((channel: WebSocketChannel): void => {
-      channel.pipeline.addLast<ChatHandler>('chat', handler)
+      channel.pipeline.addLast<InboundHandlerAdapter>('chat', handler)
     })
     .bind({ hostname: '127.0.0.1', port })
 
@@ -166,6 +187,7 @@ describe('ThreadServer', (): void => {
       server.channels[0]?.writeAndFlush(`${String(index)} ${body}`)
     }
 
+    const writable = server.channels[0]?.isWritable
     for (let index = 0; index < 400; index++) socket.send(body)
     await until(
       (): boolean =>
@@ -175,6 +197,30 @@ describe('ThreadServer', (): void => {
     expect<number[]>(
       received.map((text: string): number => Number.parseInt(text, 10)),
     ).toEqual(received.map((_: string, index: number): number => index))
+    expect<boolean | undefined>(writable).toBe(false)
+    expect<boolean | undefined>(server.channels[0]?.isWritable).toBe(true)
+  })
+
+  test('sends part of a message back', async (): Promise<void> => {
+    const server = await start(new CutHandler())
+    const socket = new WebSocket(`ws://127.0.0.1:${String(server.port)}`)
+    const received: number[][] = []
+    socket.binaryType = 'arraybuffer'
+    socket.onmessage = (event: MessageEvent<ArrayBuffer>): void => {
+      received.push([...new Uint8Array(event.data)])
+    }
+    socket.onopen = (): void => {
+      socket.send(Uint8Array.of(1, 2, 3, 4, 5, 6))
+      socket.send(Uint8Array.of(7, 8, 9, 10, 11, 12))
+    }
+    await until((): boolean => received.length === 4)
+
+    expect<number[][]>(received).toEqual([
+      [3, 4],
+      [5, 6],
+      [9, 10],
+      [11, 12],
+    ])
   })
 
   test('closes the players of a dead thread and brings it back', async (): Promise<void> => {

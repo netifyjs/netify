@@ -156,13 +156,47 @@ export class WebSocketChannel extends Channel {
       return
     }
 
+    const frame = this.takeFrame()
+    ByteBuf.wrapInto(bytes, frame.content)
+    this.receivePooled(frame, bytes.length)
+  }
+
+  /**
+   * Hands over a binary message that's part of a bigger buffer
+   * @param batch positioned at the message
+   * @param size how long it is
+   */
+  public receiveSlice(batch: ByteBuf, size: number): void {
+    if (!this.pooled || this.isReadPaused || this.isReading) {
+      const content = batch.slice(batch.readerIndex, size)
+      this.receive(new BinaryWebSocketFrame(content), size)
+      return
+    }
+
+    const frame = this.takeFrame()
+    batch.sliceInto(batch.readerIndex, size, frame.content)
+    this.receivePooled(frame, size)
+  }
+
+  /**
+   * Takes the reused frame, or a new one while it's out
+   */
+  private takeFrame(): BinaryWebSocketFrame {
     const frame =
       this.spare ??
       new BinaryWebSocketFrame(ByteBuf.forPool(WebSocketChannel.discard))
-    this.spare = null
-    ByteBuf.wrapInto(bytes, frame.content)
 
-    this.receive(frame, bytes.length)
+    this.spare = null
+    return frame
+  }
+
+  /**
+   * Hands a reused frame to the pipeline and takes it back if nobody kept it
+   * @param frame the frame
+   * @param size bytes it counts for
+   */
+  private receivePooled(frame: BinaryWebSocketFrame, size: number): void {
+    this.receive(frame, size)
     if (!this.hasPaused() && frame.content.release() && !ByteBuf.debugFrames) {
       frame.content.clearBacking()
       this.spare = frame

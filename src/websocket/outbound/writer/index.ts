@@ -142,6 +142,16 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   private pendingLent: boolean
 
   /**
+   * Whether the socket groups sends by itself
+   */
+  private readonly batched: boolean
+
+  /**
+   * Where the single waiting message starts in its array, or -1 if it's all of it
+   */
+  private pendingStart: number
+
+  /**
    * Accounted bytes waiting in total, at least 1 per message
    */
   private size: number
@@ -220,6 +230,8 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.pending = null
     this.pendingSize = 0
     this.pendingLent = false
+    this.pendingStart = -1
+    this.batched = socket.isBatching === true
     this.size = 0
     this.accounted = 0
     this.written = 0
@@ -354,6 +366,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       if (this.subscriptions.hasAny) this.park()
 
       FlushScheduler.shared.later(this, this.limits.flushDelay)
+      return
+    }
+
+    if (this.batched) {
+      this.send()
       return
     }
 
@@ -574,8 +591,19 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * @param buffer what to send
    */
   private addBuffer(buffer: ByteBuf): void {
+    const isShared = buffer.sharesBacking
+    if (
+      this.socket.sendRange !== undefined &&
+      this.isClear &&
+      (this.inside || !isShared)
+    ) {
+      const start = buffer.arrayOffset + buffer.readerIndex
+      this.add(buffer.array, buffer.readableBytes, isShared, start)
+      return
+    }
+
     const bytes = buffer.toUint8Array()
-    if (!buffer.sharesBacking) {
+    if (!isShared) {
       this.add(bytes, bytes.length, false)
       return
     }
@@ -593,8 +621,14 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
    * @param message what to send
    * @param bytes exact byte length of the message
    * @param lent whether it goes back to its owner after the read
+   * @param start where it starts in its array, or -1 if it's all of it
    */
-  private add(message: QueuedMessage, bytes: number, lent: boolean): void {
+  private add(
+    message: QueuedMessage,
+    bytes: number,
+    lent: boolean,
+    start = -1,
+  ): void {
     if (this.failure !== null) return
 
     const weight = bytes === 0 ? 1 : bytes
@@ -603,13 +637,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       return
     }
 
-    if (
-      this.pending === null &&
-      (this.backlog === null || this.backlog.isEmpty)
-    ) {
+    if (this.isClear) {
       this.pending = message
       this.pendingSize = bytes
       this.pendingLent = lent
+      this.pendingStart = start
       this.size += weight
       if (this.writable && this.size > this.limits.highWaterMark) {
         this.refresh()
@@ -620,7 +652,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
 
     this.backlog ??= new MessageBacklog()
     if (this.pending !== null) {
-      this.backlog.push(this.pending, this.pendingSize, this.pendingLent)
+      this.backlog.push(
+        this.whole(this.pending),
+        this.pendingSize,
+        this.pendingLent,
+      )
       this.pending = null
       this.pendingSize = 0
       this.pendingLent = false
@@ -629,6 +665,42 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     this.backlog.push(message, bytes, lent)
     this.size += weight
     if (this.writable && this.size > this.limits.highWaterMark) this.refresh()
+  }
+
+  /**
+   * Whether nothing is waiting
+   */
+  private get isClear(): boolean {
+    return (
+      this.pending === null && (this.backlog === null || this.backlog.isEmpty)
+    )
+  }
+
+  /**
+   * Cuts the single waiting message out of its array
+   * @param message the waiting message
+   */
+  private whole(message: QueuedMessage): QueuedMessage {
+    const start = this.pendingStart
+    if (start < 0 || !(message instanceof Uint8Array)) return message
+
+    this.pendingStart = -1
+    return message.subarray(start, start + this.pendingSize)
+  }
+
+  /**
+   * Hands bytes to the socket and says how many it took
+   * @param message the waiting message
+   */
+  private sendBytes(message: Uint8Array): number {
+    const { socket, pendingStart } = this
+    if (pendingStart < 0) return socket.sendBinary(message)
+
+    return socket.sendRange === undefined
+      ? socket.sendBinary(
+          message.subarray(pendingStart, pendingStart + this.pendingSize),
+        )
+      : socket.sendRange(message, pendingStart, this.pendingSize)
   }
 
   /**
@@ -662,7 +734,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
           ? this.socket.sendTextSized !== undefined
             ? this.socket.sendTextSized(message, bytes)
             : this.socket.sendText(message)
-          : this.socket.sendBinary(message)
+          : this.sendBytes(message)
       if (
         sent > 0 ||
         (sent === 0 && bytes === 0 && this.socket.readyState === 1)
@@ -828,7 +900,9 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   private keep(): void {
     if (this.pendingLent) {
       if (this.pending instanceof Uint8Array) {
-        this.pending = this.pending.slice()
+        const start = Math.max(0, this.pendingStart)
+        this.pending = this.pending.slice(start, start + this.pendingSize)
+        this.pendingStart = -1
       }
 
       this.pendingLent = false

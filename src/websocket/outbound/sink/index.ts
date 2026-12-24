@@ -8,10 +8,23 @@ export type WebSocketSink = {
   readonly readyState: number
 
   /**
+   * Whether it groups sends by itself
+   */
+  readonly isBatching?: boolean
+
+  /**
    * Sends a binary message
    * @param bytes the message
    */
   sendBinary(bytes: Uint8Array): number
+
+  /**
+   * Sends part of an array as a binary message
+   * @param bytes where the message is
+   * @param start its first byte
+   * @param size how long it is
+   */
+  sendRange?(bytes: Uint8Array, start: number, size: number): number
 
   /**
    * Sends a text message

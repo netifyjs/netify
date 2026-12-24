@@ -68,12 +68,10 @@ export class TcpThreadSocket
     if (this.state !== ThreadPeer.open) return -1
     if (!this.takes()) return 0
 
-    const end = length === undefined ? bytes.length : offset + length
-    const part =
-      offset === 0 && end === bytes.length ? bytes : bytes.subarray(offset, end)
-    this.link.outbox.bytes(ThreadKind.binary, this.id, part)
-    this.count(part.length)
-    return part.length
+    const size = length ?? bytes.length - offset
+    this.link.outbox.range(ThreadKind.binary, this.id, bytes, offset, size)
+    this.count(size)
+    return size
   }
 
   /**

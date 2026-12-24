@@ -16,7 +16,7 @@ export class ThreadOutbox {
   /**
    * Batch size that's handed over straight away
    */
-  private static readonly batchLimit: number = 64 * 1024
+  private static readonly batchLimit: number = 16 * 1024
 
   /**
    * Room a batch starts with
@@ -159,6 +159,29 @@ export class ThreadOutbox {
   }
 
   /**
+   * Adds a record holding part of an array
+   * @param kind what the record is
+   * @param id whose it is
+   * @param source where the bytes are
+   * @param start first byte to take
+   * @param size how many to take
+   */
+  public range(
+    kind: number,
+    id: number,
+    source: Uint8Array,
+    start: number,
+    size: number,
+  ): void {
+    const batch = this.open(kind, id, size)
+    const end = batch.writerIndex
+
+    ByteBuf.copyBytes(source, start, batch.array, batch.arrayOffset + end, size)
+    batch.writerIndex = end + size
+    this.close()
+  }
+
+  /**
    * Adds a record with text and hands back its UTF-8 size
    * @param kind what it means
    * @param id socket or request it's about
@@ -269,11 +292,21 @@ export class ThreadOutbox {
    * @param size bytes that follow
    */
   private open(kind: number, id: number, size: number): ByteBuf {
-    return this.batch
-      .ensureWritable(ThreadOutbox.headerBytes + size)
-      .writeUint8(kind)
-      .writeUint32(id)
-      .writeUint32(size)
+    const batch = this.batch.ensureWritable(ThreadOutbox.headerBytes + size)
+    const { array } = batch
+    const start = batch.arrayOffset + batch.writerIndex
+
+    array[start] = kind
+    array[start + 1] = id >>> 24
+    array[start + 2] = id >>> 16
+    array[start + 3] = id >>> 8
+    array[start + 4] = id
+    array[start + 5] = size >>> 24
+    array[start + 6] = size >>> 16
+    array[start + 7] = size >>> 8
+    array[start + 8] = size
+    batch.writerIndex += ThreadOutbox.headerBytes
+    return batch
   }
 
   /**

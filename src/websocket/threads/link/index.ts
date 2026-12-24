@@ -213,7 +213,7 @@ export class WebSocketThreadLink extends ThreadLink<WebSocketThreadSocket> {
         socket.receiveText(batch.readString(size), size)
         return
       case ThreadKind.binary:
-        socket.receiveBinary(WebSocketThreadLink.view(batch, size))
+        socket.receiveBinary(batch, size)
         return
       case ThreadKind.open:
         if (this.isClosing) this.outbox.closing(id, 1001, '')

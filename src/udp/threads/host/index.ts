@@ -120,12 +120,12 @@ export class UdpThreadHost extends ThreadHost<UdpThreadSetup> {
         this.send(id, UdpThreadHost.view(batch, size))
         return
       case ThreadKind.spread: {
-        const recipients = Array.from({ length: id }, (): number =>
-          batch.readUint32(),
-        )
-        const bytes = UdpThreadHost.view(batch, size - id * 4)
+        const start = batch.arrayOffset + batch.readerIndex
+        const bytes = batch.array.subarray(start + id * 4, start + size)
+        for (let index = 0; index < id; index++) {
+          this.send(batch.readUint32(), bytes)
+        }
 
-        for (const recipient of recipients) this.send(recipient, bytes)
         return
       }
       case ThreadKind.address:

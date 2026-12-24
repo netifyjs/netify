@@ -665,7 +665,7 @@ describe.each<number>([0, 2])(
       channel.writeAndFlush(Uint8Array.of(21))
       await until((): boolean => received.length === 22)
 
-      expect<number>(held).toBe(20)
+      expect<number>(held).toBe(threads === undefined ? 20 : 0)
       expect<number[]>(firstBytes(received)).toEqual(range(22))
       expect<number>(channel.pendingBytes).toBe(0)
     })

@@ -1,3 +1,4 @@
+import type { ByteBuf } from '../../../buffer/index.ts'
 import type {
   RuntimeWebSocket,
   RuntimeWebSocketHandler,
@@ -15,6 +16,11 @@ export class WebSocketThreadSocket
   extends ThreadPeer
   implements RuntimeWebSocket<WebSocketState>
 {
+  /**
+   * Whether it groups sends by itself
+   */
+  public readonly isBatching: boolean
+
   /**
    * State attached during the upgrade
    */
@@ -49,6 +55,7 @@ export class WebSocketThreadSocket
   ) {
     super(link, id)
 
+    this.isBatching = true
     this.holder = link
     this.data = data
     this.handler = handler
@@ -79,6 +86,20 @@ export class WebSocketThreadSocket
     this.link.outbox.bytes(ThreadKind.binary, this.id, bytes)
     this.count(bytes.length)
     return bytes.length
+  }
+
+  /**
+   * Sends part of an array as a binary message, 0 if it was turned down
+   * @param bytes where the message is
+   * @param start its first byte
+   * @param size how long it is
+   */
+  public sendRange(bytes: Uint8Array, start: number, size: number): number {
+    if (!this.takes()) return 0
+
+    this.link.outbox.range(ThreadKind.binary, this.id, bytes, start, size)
+    this.count(size)
+    return size
   }
 
   /**
@@ -197,17 +218,19 @@ export class WebSocketThreadSocket
 
   /**
    * Hands a binary message to the channel
-   * @param bytes the message
+   * @param batch positioned at the message
+   * @param size how long it is
    */
-  public receiveBinary(bytes: Uint8Array): void {
+  public receiveBinary(batch: ByteBuf, size: number): void {
     if (this.isHeld) {
+      const message = batch.readSlice(size)
       this.hold((): void => {
-        this.handler.message(this, bytes)
+        this.data.channel?.receiveSlice(message, size)
       })
       return
     }
 
-    this.handler.message(this, bytes)
+    this.data.channel?.receiveSlice(batch, size)
   }
 
   /**

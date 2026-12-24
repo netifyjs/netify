@@ -132,11 +132,18 @@ export class ThreadInbox {
    * @param size bytes of content
    */
   private handle(batch: ByteBuf, size: number): void {
-    const kind = batch.readUint8()
-    const id = batch.readUint32()
-    const next = batch.readerIndex + 4 + size
+    const { array, readerIndex } = batch
+    const start = batch.arrayOffset + readerIndex
+    const kind = array[start] ?? 0
+    const id =
+      (((array[start + 1] ?? 0) << 24) |
+        ((array[start + 2] ?? 0) << 16) |
+        ((array[start + 3] ?? 0) << 8) |
+        (array[start + 4] ?? 0)) >>>
+      0
+    const next = readerIndex + ThreadOutbox.headerBytes + size
 
-    batch.readerIndex += 4
+    batch.readerIndex = readerIndex + ThreadOutbox.headerBytes
     try {
       this.receive(kind, id, size, batch)
     } catch (error) {
