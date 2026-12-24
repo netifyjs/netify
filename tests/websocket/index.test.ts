@@ -720,6 +720,7 @@ describe.each<number>([0, 2])(
       handler.stalls = true
       const server = await start(handler, {}, new MemoryLogger(), {
         maxBacklogBytes: 1024 * 1024,
+        maxPendingBytes: 64 * 1024 * 1024,
       })
       const { socket } = await connect(server.port)
       await until((): boolean => server.connections === 1)

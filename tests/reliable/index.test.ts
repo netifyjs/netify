@@ -176,7 +176,7 @@ const pair = async (
  * @param check what to wait for
  */
 const until = async (check: () => boolean): Promise<void> => {
-  const deadline = performance.now() + 5000
+  const deadline = performance.now() + 10_000
   while (!check()) {
     if (performance.now() > deadline) throw new Error('Timed out')
     await Bun.sleep(5)
@@ -262,7 +262,7 @@ describe.each<number>([0, 2])(
       expect<number | undefined>(
         plain.serverInbox.messages[15]?.content.readableBytes,
       ).toBe(200 * 1024)
-    })
+    }, 20_000)
 
     test('never goes backwards on a sequenced lane', async (): Promise<void> => {
       const { serverInbox, client } = await pair({

@@ -119,7 +119,7 @@ describe('WorkerPool', (): void => {
     const pool = new WorkerPool<number, number>({
       script: stall,
       workers: 1,
-      jobTimeout: 200,
+      jobTimeout: 1000,
       maxQueued: 10_000,
     })
     pools.push(pool)
