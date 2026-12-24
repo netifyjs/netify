@@ -238,10 +238,12 @@ describe.each<number>([0, 2])(
     })
 
     test('completes a burst of packets in one read and answers them all', async (): Promise<void> => {
+      const pause = new Int32Array(new SharedArrayBuffer(4))
+      let started = false
       let completes = 0
       const server = await bind({
         /**
-         * Queues the reply
+         * Holds up the first read and queues the reply
          * @param context where it goes
          * @param message a packet
          */
@@ -249,6 +251,9 @@ describe.each<number>([0, 2])(
           context: HandlerContext,
           message: DatagramPacket,
         ): void => {
+          if (!started) Atomics.wait(pause, 0, 0, 50)
+
+          started = true
           context.write(message.reply(message.content))
         },
         /**
