@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { RingQueue } from '../../../buffer/queue/index.ts'
 import type { QueuedMessage } from '../queued/index.ts'
 
@@ -109,7 +110,9 @@ export class MessageBacklog {
       if (message === undefined) break
 
       this.messages.push(
-        isLent && message instanceof Uint8Array ? message.slice() : message,
+        isLent && message instanceof Uint8Array
+          ? RuntimeBytesHelper.copyOf(message)
+          : message,
       )
       this.lent.push(false)
       this.sizes.push(bytes)

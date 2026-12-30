@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../bytes/index.ts'
 import type { RuntimeUdpRemoteAddress } from '../../types/udp/address/index.ts'
 import type { RuntimeUdpBufferKind } from '../../types/udp/kind/index.ts'
 import type { RuntimeUdpOptions } from '../../types/udp/options/index.ts'
@@ -98,7 +99,7 @@ export class BunUdpSocketAdapter implements RuntimeUdpSocket {
         }
 
         pending.datagrams.push({
-          bytes: bytes.slice(),
+          bytes: RuntimeBytesHelper.copyOf(bytes),
           port,
           address,
         })

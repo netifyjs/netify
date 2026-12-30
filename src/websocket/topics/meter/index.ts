@@ -14,7 +14,7 @@ export class TopicMeter {
   /**
    * Bytes in those totals a subscriber didn't get
    */
-  private readonly missed: Map<TopicSubscriber, number>
+  private readonly missed: WeakMap<TopicSubscriber, number>
 
   /**
    * Where the messages of a subscriber are written down
@@ -26,7 +26,7 @@ export class TopicMeter {
    */
   public constructor() {
     this.totals = new Map<string, number>()
-    this.missed = new Map<TopicSubscriber, number>()
+    this.missed = new WeakMap<TopicSubscriber, number>()
     this.journals = new Map<TopicSubscriber, ByteJournal>()
   }
 

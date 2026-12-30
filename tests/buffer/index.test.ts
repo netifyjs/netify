@@ -149,6 +149,17 @@ describe('ByteBuf', (): void => {
     expect<number[]>([...parent.array]).toEqual(Array<number>(24).fill(7))
   })
 
+  test('copies bytes that came in a Buffer', (): void => {
+    const source = Buffer.alloc(4096, 1)
+    const buffer = ByteBuf.wrap(source)
+    const copy = buffer.copy()
+    const read = buffer.readBytes(1024)
+    source.fill(2)
+
+    expect<number>(copy.getUint8(0)).toBe(1)
+    expect<number | undefined>(read[0]).toBe(1)
+  })
+
   test('goes back to its pool on the last release', (): void => {
     const pool = new ByteBufPool()
     const source = ByteBuf.wrap(Uint8Array.of(1, 2, 3))

@@ -2,6 +2,7 @@ import type {
   ConnectionProbe,
   ConnectionSource,
   ConnectionTransport,
+  ProbedConnection,
 } from '../connection/index.ts'
 import type { ProbedThread } from '../thread/index.ts'
 
@@ -28,6 +29,11 @@ export type ListenerSource<S extends ConnectionSource> = {
    * Connections that are open
    */
   readonly list: () => Iterable<S>
+
+  /**
+   * Tells its own connections from strangers
+   */
+  readonly has: (source: ConnectionSource) => source is S
 
   /**
    * Puts a connection under the glass
@@ -98,6 +104,29 @@ export class ListenerProbe<S extends ConnectionSource = ConnectionSource> {
 
     this.hasLooked = true
     return [...this.known.values()]
+  }
+
+  /**
+   * Counts its connections
+   */
+  public count(): number {
+    return [...this.source.list()].length
+  }
+
+  /**
+   * How one connection is doing, or null for a stranger
+   * @param source the connection
+   */
+  public describe(source: ConnectionSource): ProbedConnection | null {
+    if (!this.source.has(source)) return null
+
+    const known = this.known.get(source)
+    if (known !== undefined) return known.read(0)
+
+    const connection = this.source.build(source, false)
+    const read = connection.read(0)
+    connection.end()
+    return read
   }
 
   /**

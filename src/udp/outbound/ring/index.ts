@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type { PacketAddress } from '../../packet/index.ts'
 
 /**
@@ -140,7 +141,7 @@ export class PacketRing {
     for (let seen = 0; seen < count; seen++) {
       const bytes = packets[slot]
       if (lent[slot] === true && bytes !== undefined) {
-        packets[slot] = bytes.slice()
+        packets[slot] = RuntimeBytesHelper.copyOf(bytes)
         lent[slot] = false
         owned[slot] = true
       }

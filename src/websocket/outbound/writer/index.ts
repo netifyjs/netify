@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../../buffer/index.ts'
 import { type Flushable, FlushScheduler } from '../../../channel/flush/index.ts'
 import { QueueFullError } from '../../../channel/outbound/error/index.ts'
@@ -480,6 +481,19 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   }
 
   /**
+   * Queues a borrowed message and sends it with the next flush
+   * @param source array the message lives in
+   * @param start where it begins
+   * @param size how long it is
+   */
+  public postRange(source: Uint8Array, start: number, size: number): void {
+    if (this.isClear) this.add(source, size, true, start)
+    else this.add(source.subarray(start, start + size), size, true)
+
+    this.flush()
+  }
+
+  /**
    * Moves its topics off Bun for now
    */
   public park(): void {
@@ -567,12 +581,12 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
   private writeControl(message: unknown): void {
     if (message instanceof PingWebSocketFrame) {
       const control = ControlMessage.ping(
-        message.content.toUint8Array().slice(),
+        RuntimeBytesHelper.copyOf(message.content.toUint8Array()),
       )
       this.add(control, control.size, false)
     } else if (message instanceof PongWebSocketFrame) {
       const control = ControlMessage.pong(
-        message.content.toUint8Array().slice(),
+        RuntimeBytesHelper.copyOf(message.content.toUint8Array()),
       )
       this.add(control, control.size, false)
     } else if (message instanceof CloseWebSocketFrame) {
@@ -613,7 +627,7 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
       return
     }
 
-    this.add(bytes.slice(), bytes.length, false)
+    this.add(RuntimeBytesHelper.copyOf(bytes), bytes.length, false)
   }
 
   /**
@@ -901,7 +915,11 @@ export class WebSocketOutbound implements Outbound, Flushable, TopicSubscriber {
     if (this.pendingLent) {
       if (this.pending instanceof Uint8Array) {
         const start = Math.max(0, this.pendingStart)
-        this.pending = this.pending.slice(start, start + this.pendingSize)
+        this.pending = RuntimeBytesHelper.copyOf(
+          this.pending,
+          start,
+          start + this.pendingSize,
+        )
         this.pendingStart = -1
       }
 

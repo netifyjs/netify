@@ -35,6 +35,11 @@ export type WebSocketThreadSetup = ThreadSetup & {
   readonly sendPings: boolean
 
   /**
+   * Whether pings and pongs are passed on
+   */
+  readonly controlFrames: boolean
+
+  /**
    * Bytes held for a socket before its topics are parked
    */
   readonly parkLimit: number

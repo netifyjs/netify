@@ -1,3 +1,4 @@
+import { RingQueue } from '../../buffer/queue/index.ts'
 import { ThreadKind } from '../kind/index.ts'
 import type { ThreadLink } from '../link/index.ts'
 
@@ -34,9 +35,14 @@ export abstract class ThreadPeer {
   }
 
   /**
-   * Bytes it may send before the thread confirms the previous ones
+   * Most bytes it sends before asking the thread to confirm them
    */
-  public static readonly window: number = 1024 * 1024
+  private static readonly widest: number = 1024 * 1024
+
+  /**
+   * Fewest bytes it sends before that
+   */
+  private static readonly narrowest: number = 64 * 1024
 
   /**
    * Thread holding the real socket
@@ -59,9 +65,14 @@ export abstract class ThreadPeer {
   private stuck: number
 
   /**
-   * Bytes sent since the last check
+   * Bytes sent that the thread hasn't confirmed
    */
   private sent: number
+
+  /**
+   * Bytes the last check asked about
+   */
+  private asked: number
 
   /**
    * Whether the thread still has to answer a check
@@ -81,7 +92,12 @@ export abstract class ThreadPeer {
   /**
    * What arrived after the channel stopped reading, or null
    */
-  private held: (() => void)[] | null
+  private held: RingQueue<() => void> | null
+
+  /**
+   * Tells the channel it closed once it reads again, or null
+   */
+  private last: (() => void) | null
 
   /**
    * @param link thread holding the real socket
@@ -93,10 +109,23 @@ export abstract class ThreadPeer {
     this.state = ThreadPeer.opening
     this.stuck = 0
     this.sent = 0
+    this.asked = 0
     this.checking = false
     this.waiting = false
     this.paused = false
     this.held = null
+    this.last = null
+  }
+
+  /**
+   * Bytes a socket sends before asking the thread to confirm them
+   * @param maxPendingBytes what the channel may queue
+   */
+  public static windowOf(maxPendingBytes: number): number {
+    return Math.min(
+      ThreadPeer.widest,
+      Math.max(ThreadPeer.narrowest, maxPendingBytes),
+    )
   }
 
   /**
@@ -136,7 +165,7 @@ export abstract class ThreadPeer {
 
     this.tell(ThreadKind.terminate)
     this.state = ThreadPeer.closed
-    this.release()
+    this.abandon()
   }
 
   /**
@@ -153,7 +182,8 @@ export abstract class ThreadPeer {
    */
   public checked(): void {
     this.checking = false
-    if (this.sent >= ThreadPeer.window) this.check()
+    this.sent -= this.asked
+    if (this.sent >= this.link.window) this.check()
 
     this.drain()
   }
@@ -199,22 +229,40 @@ export abstract class ThreadPeer {
    * @param deliver hands it to the channel
    */
   protected hold(deliver: () => void): void {
-    this.held ??= []
+    this.held ??= new RingQueue<() => void>()
     this.held.push(deliver)
+  }
+
+  /**
+   * Drops what was held, the channel is done reading
+   */
+  protected abandon(): void {
+    this.held = null
+    this.finishLast()
   }
 
   /**
    * Hands over what was held for as long as the channel reads
    */
-  protected release(): void {
-    while (
-      this.held !== null &&
-      (!this.paused || this.state !== ThreadPeer.open)
-    ) {
+  private release(): void {
+    while (this.held !== null && !this.paused) {
       const deliver = this.held.shift()
       if (deliver === undefined) this.held = null
       else deliver()
     }
+
+    if (this.held === null) this.finishLast()
+  }
+
+  /**
+   * Tells the channel it closed if that had to wait
+   */
+  private finishLast(): void {
+    const { last } = this
+    if (last === null) return
+
+    this.last = null
+    this.finish(last)
   }
 
   /**
@@ -223,9 +271,7 @@ export abstract class ThreadPeer {
    */
   protected finish(report: () => void): void {
     if (this.held !== null && this.state === ThreadPeer.open) {
-      this.hold((): void => {
-        this.finish(report)
-      })
+      this.last = report
       return
     }
 
@@ -253,7 +299,7 @@ export abstract class ThreadPeer {
    */
   protected count(bytes: number): void {
     this.sent += bytes
-    if (this.sent >= ThreadPeer.window && !this.checking) this.check()
+    if (this.sent >= this.link.window && !this.checking) this.check()
   }
 
   /**
@@ -262,7 +308,7 @@ export abstract class ThreadPeer {
   private get hasRoom(): boolean {
     return (
       this.stuck === 0 &&
-      this.sent < ThreadPeer.window &&
+      this.sent < this.link.window * 2 &&
       !this.link.outbox.isFull
     )
   }
@@ -271,7 +317,7 @@ export abstract class ThreadPeer {
    * Asks the thread to confirm what was sent
    */
   private check(): void {
-    this.sent = 0
+    this.asked = this.sent
     this.checking = true
     this.link.outbox.signal(ThreadKind.check, this.id)
   }

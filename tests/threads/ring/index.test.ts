@@ -36,13 +36,20 @@ class Pipe {
   private readonly inbox: ThreadInbox
 
   /**
-   * @param capacity bytes the ring holds
+   * Records whose bytes are still borrowed
    */
-  public constructor(capacity: number) {
+  private readonly borrowed: Uint8Array[]
+
+  /**
+   * @param capacity bytes the ring holds
+   * @param isBorrowing whether records are read at the end of a turn
+   */
+  public constructor(capacity: number, isBorrowing = false) {
     const memory = ThreadRing.memory(capacity)
 
     this.received = []
     this.failures = []
+    this.borrowed = []
     this.rooms = 0
     this.outbox = new ThreadOutbox(
       new ThreadRing(memory),
@@ -55,6 +62,12 @@ class Pipe {
     this.inbox = new ThreadInbox(
       new ThreadRing(memory),
       (kind: number, _: number, size: number, batch: ByteBuf): void => {
+        if (isBorrowing) {
+          const start = batch.arrayOffset + batch.readerIndex
+          this.borrowed.push(batch.array.subarray(start, start + size))
+          return
+        }
+
         const text = batch.readString(size)
         if (kind === 0) throw new Error(text)
         this.received.push(text)
@@ -65,6 +78,13 @@ class Pipe {
       (): void => {
         this.outbox.push()
       },
+      isBorrowing
+        ? (): void => {
+            for (const bytes of this.borrowed.splice(0)) {
+              this.received.push(Buffer.from(bytes).toString())
+            }
+          }
+        : null,
     )
   }
 
@@ -94,6 +114,27 @@ describe('ThreadRing', (): void => {
     expect<number>(pipe.outbox.backlog).toBe(0)
   })
 
+  test('keeps borrowed bytes intact for a whole turn', (): void => {
+    const pipe = new Pipe(256 * 1024, true)
+    const sent = Array.from({ length: 300 }, (_: unknown, index: number) =>
+      String(index).padEnd(
+        index % 50 === 7 ? 700_000 : (index * 7919) % 30_000,
+        String(index % 10),
+      ),
+    )
+
+    for (const text of sent) pipe.outbox.text(1, 7, text)
+    pipe.settle()
+
+    expect<boolean>(
+      pipe.received.length === sent.length &&
+        sent.every(
+          (text: string, index: number): boolean =>
+            pipe.received[index] === text,
+        ),
+    ).toBe(true)
+  })
+
   test('says when it fills up and when there is room again', (): void => {
     const pipe = new Pipe(1024)
     const piece = 'x'.repeat(64 * 1024)
@@ -119,5 +160,17 @@ describe('ThreadRing', (): void => {
 
     expect<string[]>(pipe.received).toEqual(['one', 'two'])
     expect<unknown[]>(pipe.failures).toEqual([new Error('broken')])
+  })
+
+  test('forgets a record that was never finished', (): void => {
+    const pipe = new Pipe(256)
+    pipe.outbox.text(1, 1, 'one')
+    pipe.outbox.begin(1, 1).writeUint16(7)
+    pipe.outbox.text(1, 1, 'two')
+    pipe.outbox.begin(1, 1).writeUint16(7)
+    pipe.settle()
+
+    expect<string[]>(pipe.received).toEqual(['one', 'two'])
+    expect<number>(pipe.outbox.backlog).toBe(0)
   })
 })

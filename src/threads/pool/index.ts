@@ -7,6 +7,7 @@ import type {
   RuntimeTlsSource,
 } from '../../runtime/types/index.ts'
 import type { ThreadLink, ThreadLinkEvents } from '../link/index.ts'
+import { ThreadPeer } from '../peer/index.ts'
 import type { ThreadSetup } from '../setup/index.ts'
 import { ThreadSource } from '../source/index.ts'
 
@@ -202,7 +203,7 @@ export class ThreadPool<Setup extends ThreadSetup, Link extends ThreadLink> {
       await this.apply()
     } catch (error) {
       this.setup = previous
-      await this.apply()
+      await this.apply().catch(this.options.failed)
       throw error
     }
   }
@@ -302,6 +303,10 @@ export class ThreadPool<Setup extends ThreadSetup, Link extends ThreadLink> {
        * Its place in the pool
        */
       slot,
+      /**
+       * Bytes a socket sends before asking for a check
+       */
+      window: ThreadPeer.windowOf(this.setup.maxPendingBytes),
       /**
        * Passes a fault on
        * @param error what went wrong

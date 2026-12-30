@@ -1,3 +1,5 @@
+import type { Outbound } from '../../channel/outbound/index.ts'
+
 /**
  * Socket a connection thread can stop reading from
  */
@@ -29,6 +31,16 @@ export abstract class ThreadClient<Socket extends ThreadReadable> {
   public readonly socket: Socket
 
   /**
+   * What's waiting for the socket
+   */
+  public abstract readonly outbound: Outbound
+
+  /**
+   * Whether its queue borrows bytes of the running batch
+   */
+  public isBorrowing: boolean
+
+  /**
    * Whether the main thread paused it
    */
   private paused: boolean
@@ -45,6 +57,7 @@ export abstract class ThreadClient<Socket extends ThreadReadable> {
   protected constructor(id: number, socket: Socket) {
     this.id = id
     this.socket = socket
+    this.isBorrowing = false
     this.paused = false
     this.held = false
   }

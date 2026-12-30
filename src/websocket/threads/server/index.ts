@@ -264,6 +264,11 @@ export class WebSocketThreadServer implements RuntimeWebSocketServer<WebSocketSt
        */
       sendPings: websocket.sendPings,
       /**
+       * Whether anybody listens for pings and pongs
+       */
+      controlFrames:
+        websocket.ping !== undefined || websocket.pong !== undefined,
+      /**
        * Bytes held per socket before topics are parked
        */
       parkLimit: limits.parkLimit,
@@ -324,19 +329,21 @@ export class WebSocketThreadServer implements RuntimeWebSocketServer<WebSocketSt
     id: number,
     upgrade: WebSocketThreadUpgrade,
   ): Promise<void> {
-    const request = new Request(upgrade.url, {
-      headers: upgrade.headers as [string, string][],
-    })
-    this.pending.set(request, { link, id, address: upgrade.address })
-
+    let request: Request | null = null
     try {
+      request = new Request(upgrade.url, {
+        method: upgrade.method,
+        headers: upgrade.headers as [string, string][],
+      })
+      this.pending.set(request, { link, id, address: upgrade.address })
+
       const response = await this.options.fetch(request, this)
       if (response !== undefined) link.reject(id, response.status)
     } catch (error) {
       link.reject(id, 500)
       this.options.onError?.(error)
     } finally {
-      this.pending.delete(request)
+      if (request !== null) this.pending.delete(request)
     }
   }
 
@@ -360,6 +367,7 @@ export class WebSocketThreadServer implements RuntimeWebSocketServer<WebSocketSt
 
     for (const link of this.pool.links) {
       if (link === null || link.subscriberCount(topic) === 0) continue
+      if (link === from && link.isAlone(except, topic)) continue
 
       content ??= isText ? Buffer.from(message, 'utf8') : message
       link.publish(kind, link === from ? except : 0, topic, content)

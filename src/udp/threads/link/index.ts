@@ -169,6 +169,13 @@ export class UdpThreadLink extends ThreadLink {
   }
 
   /**
+   * Lets sends go on through the other threads
+   */
+  protected override left(): void {
+    this.datagrams.drained()
+  }
+
+  /**
    * Passes room on
    */
   protected override roomy(): void {

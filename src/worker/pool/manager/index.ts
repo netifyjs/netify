@@ -259,6 +259,13 @@ export class WorkerPool<I, O> {
   }
 
   /**
+   * False after close
+   */
+  public get isOpen(): boolean {
+    return !this.closed
+  }
+
+  /**
    * Jobs held right now, running or waiting
    */
   public get size(): number {

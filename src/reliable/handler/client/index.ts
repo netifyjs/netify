@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type { HandlerContext } from '../../../channel/context/index.ts'
 import type { PacketAddress } from '../../../udp/packet/index.ts'
 import type { PacketCipher } from '../../cipher/index.ts'
@@ -257,7 +258,7 @@ export class ClientHandshake implements Handshake {
     }
 
     this.cookieTime = readUint32(bytes, 9)
-    this.cookie = bytes.slice(13, 13 + cookieSize)
+    this.cookie = RuntimeBytesHelper.copyOf(bytes, 13, 13 + cookieSize)
     this.sendConnect(context, engine, now)
   }
 

@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { BufferText } from '../../../buffer/text/index.ts'
 import { Runtime } from '../../../runtime/index.ts'
@@ -307,7 +308,7 @@ export class RelayWire {
       this.tally.received += 1
       const route =
         this.routeList.length === 0 ? null : this.routeAt(body, at + 2, named)
-      const payload = body.slice(start, start + size)
+      const payload = RuntimeBytesHelper.copyOf(body, start, start + size)
       try {
         if (route !== null) route.listener(payload, from)
         else relayer?.(this.topicAt(body, at + 2, named), payload, from)
@@ -368,7 +369,7 @@ export class RelayWire {
     }
 
     const name = Runtime.current.bytes.utf8Slice(body, start, start + size)
-    const copy = body.slice(start, start + size)
+    const copy = RuntimeBytesHelper.copyOf(body, start, start + size)
     if (this.heardCache.size >= RelayWire.headLimit) this.heardCache.clear()
 
     this.heardCache.set(hash, { bytes: copy, name })

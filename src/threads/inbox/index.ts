@@ -18,14 +18,20 @@ export type ThreadReceiver = (
  */
 export class ThreadInbox {
   /**
-   * Most bytes copied out in one go
+   * Most bytes copied out in one go, longer records get memory of their own
    */
-  private static readonly chunkLimit: number = 256 * 1024
+  public static readonly chunkLimit: number = 256 * 1024
 
   /**
    * Most bytes handled before other work gets a turn
    */
   private static readonly turnLimit: number = 1024 * 1024
+
+  /**
+   * Room for a whole turn and what's left of the one before
+   */
+  private static readonly capacity: number =
+    ThreadInbox.turnLimit + ThreadInbox.chunkLimit * 2
 
   /**
    * Shared memory the other thread writes to
@@ -48,27 +54,43 @@ export class ThreadInbox {
   private readonly knock: () => void
 
   /**
-   * Start of a record with more to come, or null
+   * Hears that a turn's bytes are about to be reused, or null
    */
-  private rest: ByteBuf | null
+  private readonly reclaim: (() => void) | null
+
+  /**
+   * Bytes copied out of the shared memory
+   */
+  private batch: ByteBuf
+
+  /**
+   * Record too big for a batch that's still arriving, or null
+   */
+  private big: ByteBuf | null
 
   /**
    * @param ring shared memory the other thread writes to
    * @param receive handles each record
    * @param failed hears about records that couldn't be handled
    * @param knock wakes the other thread
+   * @param reclaim hears that a turn's bytes are about to be reused, or null
    */
   public constructor(
     ring: ThreadRing,
     receive: ThreadReceiver,
     failed: (error: unknown) => void,
     knock: () => void,
+    reclaim: (() => void) | null = null,
   ) {
     this.ring = ring
     this.receive = receive
     this.failed = failed
     this.knock = knock
-    this.rest = null
+    this.reclaim = reclaim
+    this.batch = ByteBuf.wrap(
+      new Uint8Array(reclaim === null ? 0 : ThreadInbox.capacity),
+    ).clear()
+    this.big = null
   }
 
   /**
@@ -90,40 +112,120 @@ export class ThreadInbox {
    * Handles what's waiting, false if there was nothing
    */
   public drain(): boolean {
+    if (this.reclaim !== null) this.rewind()
+
     let done = 0
     while (done < ThreadInbox.turnLimit) {
-      const chunk = this.ring.read(ThreadInbox.chunkLimit)
-      if (chunk === null) break
+      const count = this.big === null ? this.fill() : this.grow(this.big)
+      if (count === 0) break
 
-      done += chunk.length
+      done += count
       if (this.ring.feed()) this.knock()
-      this.read(chunk)
+      if (this.big === null) this.read()
+      else this.finish(this.big)
     }
 
+    if (done > 0) this.reclaim?.()
     return done > 0
   }
 
   /**
-   * Handles each whole record in a chunk
-   * @param chunk bytes from the shared memory
+   * Moves what's left of the last turn to the front
    */
-  private read(chunk: Uint8Array): void {
-    const { rest } = this
-    const batch = rest?.writeBytes(chunk) ?? ByteBuf.wrap(chunk)
-    const first = batch.readerIndex
-    this.rest = null
+  private rewind(): void {
+    const { batch } = this
+    const left = batch.readableBytes
+    if (left > 0) {
+      const from = batch.arrayOffset + batch.readerIndex
+      batch.array.copyWithin(0, from, from + left)
+    }
 
+    batch.clear()
+    batch.writerIndex = left
+  }
+
+  /**
+   * Copies a chunk out behind what's left of the last one
+   */
+  private fill(): number {
+    const count = Math.min(this.ring.size, ThreadInbox.chunkLimit)
+    if (count === 0) return 0
+
+    if (this.reclaim === null) this.renew(count)
+
+    const { batch } = this
+    this.ring.read(batch.array, batch.arrayOffset + batch.writerIndex, count)
+    batch.writerIndex += count
+    return count
+  }
+
+  /**
+   * Starts a fresh batch with what's left of the last one
+   * @param count bytes to leave room for
+   */
+  private renew(count: number): void {
+    const { batch } = this
+    const left = batch.readableBytes
+    const from = batch.arrayOffset + batch.readerIndex
+    const next = new Uint8Array(left + count)
+    if (left > 0) next.set(batch.array.subarray(from, from + left))
+
+    this.batch = ByteBuf.wrap(next).clear()
+    this.batch.writerIndex = left
+  }
+
+  /**
+   * Copies out more of a big record
+   * @param big what arrived so far
+   */
+  private grow(big: ByteBuf): number {
+    const count = this.ring.read(
+      big.array,
+      big.writerIndex,
+      Math.min(ThreadInbox.chunkLimit, big.writableBytes),
+    )
+
+    big.writerIndex += count
+    return count
+  }
+
+  /**
+   * Handles each whole record in the batch
+   */
+  private read(): void {
+    const { batch } = this
     while (batch.readableBytes >= ThreadOutbox.headerBytes) {
       const size = batch.getUint32(batch.readerIndex + 5)
-      if (batch.readableBytes < ThreadOutbox.headerBytes + size) break
+      const total = ThreadOutbox.headerBytes + size
+      if (batch.readableBytes < total) {
+        if (total > ThreadInbox.chunkLimit) this.start(total)
+        return
+      }
 
       this.handle(batch, size)
     }
+  }
 
-    if (batch.readableBytes === 0) return
+  /**
+   * Makes room for all of a big record
+   * @param total its size with the header
+   */
+  private start(total: number): void {
+    const { batch } = this
 
-    const isWhole = rest !== null && batch.readerIndex === first
-    this.rest = isWhole ? rest : ThreadInbox.keep(batch)
+    this.big = ByteBuf.allocate(total, total).writeBytes(batch)
+    batch.readerIndex = batch.writerIndex
+  }
+
+  /**
+   * Handles a big record once all of it is there
+   * @param big what arrived so far
+   */
+  private finish(big: ByteBuf): void {
+    if (big.writableBytes > 0) return
+
+    this.big = null
+    this.handle(big, big.readableBytes - ThreadOutbox.headerBytes)
   }
 
   /**
@@ -147,25 +249,23 @@ export class ThreadInbox {
     try {
       this.receive(kind, id, size, batch)
     } catch (error) {
-      this.failed(error)
+      this.report(error)
     }
 
     batch.readerIndex = next
   }
 
   /**
-   * Copies the start of a record into room for all of it
-   * @param batch positioned at its header
+   * Passes an error on, or throws it later if nobody can take it
+   * @param error what went wrong
    */
-  private static keep(batch: ByteBuf): ByteBuf {
-    const size =
-      batch.readableBytes < ThreadOutbox.headerBytes
-        ? 0
-        : batch.getUint32(batch.readerIndex + 5)
-
-    return ByteBuf.allocate(
-      Math.max(1024, ThreadOutbox.headerBytes + size),
-      ThreadOutbox.maxCapacity,
-    ).writeBytes(batch)
+  private report(error: unknown): void {
+    try {
+      this.failed(error)
+    } catch (failure) {
+      queueMicrotask((): void => {
+        throw failure
+      })
+    }
   }
 }

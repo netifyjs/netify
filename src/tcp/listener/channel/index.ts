@@ -1,6 +1,9 @@
 import type { Channel } from '../../../channel/index.ts'
 import { ChannelProbe } from '../../../inspection/channel/index.ts'
-import type { ConnectionTransport } from '../../../inspection/connection/index.ts'
+import type {
+  ConnectionSource,
+  ConnectionTransport,
+} from '../../../inspection/connection/index.ts'
 import { ListenerProbe } from '../../../inspection/listener/index.ts'
 import type { ProbedThread } from '../../../inspection/thread/index.ts'
 import { ShutdownEvent } from '../../../channel/shutdown/index.ts'
@@ -52,6 +55,11 @@ export type ServerChannelOptions = {
    * How clients connect to it, tcp by default
    */
   readonly transport?: 'tcp' | 'websocket'
+
+  /**
+   * Cuts off whoever is still connected after the server stopped
+   */
+  readonly cut?: () => void | Promise<void>
 }
 
 /**
@@ -63,6 +71,11 @@ export class ServerChannel {
    * Default drain timeout in milliseconds
    */
   public static readonly defaultDrainTimeout: number = 5000
+
+  /**
+   * Longest a client may take to hang up once it was told to, in ms
+   */
+  private static readonly goodbye: number = 1000
 
   /**
    * Settles once the server stopped and every connection closed
@@ -99,6 +112,11 @@ export class ServerChannel {
    * How clients connect to it
    */
   private readonly transport: 'tcp' | 'websocket'
+
+  /**
+   * Cuts off whoever is still connected after it stopped, or null
+   */
+  private readonly cutter: (() => void | Promise<void>) | null
 
   /**
    * How its connection threads are doing, if it has any
@@ -148,6 +166,7 @@ export class ServerChannel {
     this.tlsReloader = options.reloadTls ?? null
     this.namer = options.nameOf ?? null
     this.transport = options.transport ?? 'tcp'
+    this.cutter = options.cut ?? null
     this.threads = options.threads
     this.closing = Promise.withResolvers<undefined>()
     this.closed = this.closing.promise
@@ -225,6 +244,8 @@ export class ServerChannel {
           : ListenerProbe.join(bound.hostname, bound.port),
       threads: this.threads,
       list: (): Iterable<Channel> => this.children,
+      has: (source: ConnectionSource): source is Channel =>
+        this.children.has(source as Channel),
       build: (channel: Channel, isNew: boolean): ChannelProbe =>
         this.examine(channel, transport, namer, isNew),
     })
@@ -305,7 +326,7 @@ export class ServerChannel {
       }
 
       await this.closeChildren()
-      await stopping
+      await this.settle(stopping)
     } finally {
       this.draining = false
       this.closing.resolve(undefined)
@@ -373,7 +394,7 @@ export class ServerChannel {
     try {
       const stopping = this.stopAccepting()
       await this.closeChildren()
-      await stopping
+      await this.settle(stopping)
     } finally {
       this.draining = false
       this.closing.resolve(undefined)
@@ -400,6 +421,29 @@ export class ServerChannel {
    */
   protected stopAccepting(): void | Promise<void> {
     return this.stop()
+  }
+
+  /**
+   * Cuts off whoever is still connected after it stopped
+   */
+  protected cutOff(): void | Promise<void> {
+    return this.cutter?.()
+  }
+
+  /**
+   * Waits for the listener to go, cutting off clients that never hang up
+   * @param stopping settles once it's gone
+   */
+  private async settle(stopping: void | Promise<void>): Promise<void> {
+    const timer = setTimeout((): void => {
+      void this.cutOff()
+    }, ServerChannel.goodbye)
+
+    try {
+      await stopping
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**

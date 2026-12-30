@@ -36,15 +36,35 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
   private readonly line: ThreadLine
 
   /**
+   * Last id it gave out
+   */
+  private lastId: number
+
+  /**
+   * Settles once the last setup is in place
+   */
+  private ready: Promise<void>
+
+  /**
    * Clients held back while the main thread catches up
    */
   private readonly held: Set<ThreadClient<ThreadReadable>>
 
   /**
+   * Clients whose queues borrow bytes of the running batch
+   */
+  private readonly lent: ThreadClient<ThreadReadable>[]
+
+  /**
    * @param channel way to the main thread
    * @param start shared memory to use
+   * @param isBorrowing whether its clients give bytes back after each batch
    */
-  protected constructor(channel: RuntimeWorkerChannel, start: ThreadStart) {
+  protected constructor(
+    channel: RuntimeWorkerChannel,
+    start: ThreadStart,
+    isBorrowing: boolean,
+  ) {
     const knock = (): void => {
       channel.postMessage(0)
     }
@@ -53,7 +73,10 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
     const meter = new ThreadMeter()
 
     this.channel = channel
+    this.lastId = 0
+    this.ready = Promise.resolve()
     this.held = new Set<ThreadClient<ThreadReadable>>()
+    this.lent = []
     this.outbox = new ThreadOutbox(
       new ThreadRing(start.outgoing),
       knock,
@@ -77,6 +100,11 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
           this.fault(error)
         },
         knock,
+        isBorrowing
+          ? (): void => {
+              this.reclaim()
+            }
+          : null,
       ),
       this.outbox,
     )
@@ -92,9 +120,11 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
       return
     }
 
-    this.listen(message as Setup).catch((error: unknown): void => {
-      this.report('refused', error)
-    })
+    this.ready = this.ready
+      .then((): Promise<void> => this.listen(message as Setup))
+      .catch((error: unknown): void => {
+        this.report('refused', error)
+      })
   }
 
   /**
@@ -135,6 +165,18 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
   }
 
   /**
+   * Next free id, starting over once 32 bits run out
+   * @param taken ids in use
+   */
+  protected claim(taken: ReadonlyMap<number, unknown>): number {
+    do {
+      this.lastId = (this.lastId + 1) >>> 0
+    } while (this.lastId === 0 || taken.has(this.lastId))
+
+    return this.lastId
+  }
+
+  /**
    * Answers a check once a client's queue is out
    * @param id the client
    * @param outbound its queue
@@ -146,6 +188,33 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
       },
       (): void => undefined,
     )
+  }
+
+  /**
+   * Lets a client's queue borrow bytes until the batch is through
+   * @param client the client
+   */
+  protected lend(client: ThreadClient<ThreadReadable>): void {
+    if (client.isBorrowing) return
+
+    client.isBorrowing = true
+    client.outbound.reading(true)
+    this.lent.push(client)
+  }
+
+  /**
+   * Has every queue send or copy what it borrowed
+   */
+  private reclaim(): void {
+    const { lent } = this
+    if (lent.length === 0) return
+
+    for (const client of lent) {
+      client.isBorrowing = false
+      client.outbound.reading(false)
+    }
+
+    lent.length = 0
   }
 
   /**
@@ -180,7 +249,8 @@ export abstract class ThreadHost<Setup extends ThreadSetup = ThreadSetup> {
    * @param setup what the channel may queue
    */
   protected static limits(setup: ThreadSetup): OutboundLimits {
-    const room = setup.maxPendingBytes + ThreadPeer.window * 3
+    const room =
+      setup.maxPendingBytes + ThreadPeer.windowOf(setup.maxPendingBytes) * 3
 
     return {
       /**

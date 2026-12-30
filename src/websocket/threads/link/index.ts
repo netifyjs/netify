@@ -143,6 +143,18 @@ export class WebSocketThreadLink extends ThreadLink<WebSocketThreadSocket> {
   }
 
   /**
+   * Whether a socket is the only one here on a topic
+   * @param id the socket
+   * @param topic the topic
+   */
+  public isAlone(id: number, topic: string): boolean {
+    return (
+      this.subscriberCount(topic) === 1 &&
+      this.peers.get(id)?.isSubscribed(topic) === true
+    )
+  }
+
+  /**
    * Publishes for one of its sockets
    * @param id the socket
    * @param topic the topic
@@ -233,10 +245,10 @@ export class WebSocketThreadLink extends ThreadLink<WebSocketThreadSocket> {
         socket.checked()
         return
       case ThreadKind.ping:
-        this.handler.ping?.(socket, WebSocketThreadLink.view(batch, size))
+        socket.receivePing(WebSocketThreadLink.view(batch, size))
         return
       case ThreadKind.pong:
-        this.handler.pong?.(socket, WebSocketThreadLink.view(batch, size))
+        socket.receivePong(WebSocketThreadLink.view(batch, size))
         return
       case ThreadKind.overflow:
         socket.data.channel?.pipeline.fireExceptionCaught(new QueueFullError())

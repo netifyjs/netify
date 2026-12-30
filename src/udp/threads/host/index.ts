@@ -60,7 +60,7 @@ export class UdpThreadHost extends ThreadHost<UdpThreadSetup> {
    * @param start shared memory to use
    */
   public constructor(channel: RuntimeWorkerChannel, start: ThreadStart) {
-    super(channel, start)
+    super(channel, start, false)
 
     this.ports = []
     this.book = new AddressBook(this.outbox)
@@ -95,7 +95,7 @@ export class UdpThreadHost extends ThreadHost<UdpThreadSetup> {
     for (const port of this.ports) {
       if (port === null) continue
 
-      if (setup.broadcast) port.socket.setBroadcast(true)
+      port.socket.setBroadcast(setup.broadcast)
       if (setup.ttl !== null) port.socket.setTTL(setup.ttl)
     }
 

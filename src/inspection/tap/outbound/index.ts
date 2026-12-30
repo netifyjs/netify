@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type { Outbound } from '../../../channel/outbound/contract/index.ts'
 import type { ByteJournal } from '../../journal/index.ts'
 
@@ -9,7 +10,7 @@ export class OutboundTap implements Outbound {
   /**
    * Outbound side it sits in front of
    */
-  public readonly inner: Outbound
+  public inner: Outbound
 
   /**
    * Where it writes, or null once it's done
@@ -42,6 +43,26 @@ export class OutboundTap implements Outbound {
    */
   public end(): void {
     this.journal = null
+  }
+
+  /**
+   * Takes it out of a chain of taps and says what's left
+   * @param outermost first one in the chain
+   */
+  public unlink(outermost: Outbound): Outbound {
+    if (outermost === this) return this.inner
+
+    let tap = outermost
+    while (tap instanceof OutboundTap) {
+      if (tap.inner === this) {
+        tap.inner = this.inner
+        break
+      }
+
+      tap = tap.inner
+    }
+
+    return outermost
   }
 
   /**
@@ -95,7 +116,7 @@ export class OutboundTap implements Outbound {
     const bytes = source.subarray(start, start + length)
     this.journal?.add('out', bytes)
     if (this.inner.writeBorrowedRange === undefined) {
-      this.inner.write(bytes.slice())
+      this.inner.write(RuntimeBytesHelper.copyOf(bytes))
       return
     }
 

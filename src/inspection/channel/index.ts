@@ -108,9 +108,11 @@ export class ChannelProbe extends ConnectionProbe<Channel> {
       source.pipeline.remove(this.tapName)
     }
 
-    outbound?.end()
+    if (outbound === null) return
+
+    outbound.end()
     source.decorate<Outbound>((current: Outbound): Outbound =>
-      current === outbound ? outbound.inner : current,
+      outbound.unlink(current),
     )
   }
 

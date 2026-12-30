@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type { Flushable } from '../../../channel/flush/flushable/index.ts'
 import { HeldTopics } from '../held/index.ts'
 import { TopicMeter } from '../meter/index.ts'
@@ -285,7 +286,8 @@ export class WebSocketTopics implements Flushable {
       held.book(this)
     }
 
-    const message = typeof content === 'string' ? content : content.slice()
+    const message =
+      typeof content === 'string' ? content : RuntimeBytesHelper.copyOf(content)
     if (this.meter !== null) this.weigh(topic, message, except)
     if (this.parked.size > 0) this.post(topic, message, except)
 
@@ -312,7 +314,8 @@ export class WebSocketTopics implements Flushable {
     if (parked === undefined || parked.size === 0) return
     if (parked.size === 1 && except !== null && parked.has(except)) return
 
-    const message = typeof content === 'string' ? content : content.slice()
+    const message =
+      typeof content === 'string' ? content : RuntimeBytesHelper.copyOf(content)
     const bytes =
       typeof message === 'string'
         ? Buffer.byteLength(message, 'utf8')

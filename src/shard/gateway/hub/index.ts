@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ConsoleLogger, type Logger } from '../../../logger/index.ts'
 import { ByteBuf } from '../../../buffer/index.ts'
 import type { Channel } from '../../../channel/index.ts'
@@ -222,6 +223,13 @@ export class Gateway {
   }
 
   /**
+   * False after close
+   */
+  public get isOpen(): boolean {
+    return !this.closed
+  }
+
+  /**
    * Topics with local subscribers
    */
   public get topicCount(): number {
@@ -389,8 +397,6 @@ export class Gateway {
    * @param bytes whole frame
    */
   private static copyOf(bytes: Uint8Array | ByteBuf): Uint8Array {
-    if (bytes instanceof ByteBuf) return bytes.toUint8Array().slice()
-
-    return bytes.slice()
+    return RuntimeBytesHelper.copyOf(Gateway.viewOf(bytes))
   }
 }

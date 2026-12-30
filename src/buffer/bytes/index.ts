@@ -882,7 +882,9 @@ export class ByteBuf {
    */
   public readBytes(size: number): Uint8Array {
     const start = this.base + this.advanceReader(size)
-    if (size > ByteBuf.smallCopy) return this.storage.slice(start, start + size)
+    if (size > ByteBuf.smallCopy) {
+      return RuntimeBytesHelper.copyOf(this.storage, start, start + size)
+    }
 
     const bytes = new Uint8Array(size)
     ByteBuf.copyBytes(this.storage, start, bytes, 0, size)
@@ -1330,7 +1332,8 @@ export class ByteBuf {
    */
   public copy(): ByteBuf {
     return ByteBuf.wrap(
-      this.storage.slice(
+      RuntimeBytesHelper.copyOf(
+        this.storage,
         this.base + this.readerPosition,
         this.base + this.writerPosition,
       ),

@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type { Deliver } from '../deliver/index.ts'
 import { LaneRing } from '../ring/index.ts'
 
@@ -143,7 +144,7 @@ export class OrderedReceiver {
     this.held[slot] = {
       index,
       count,
-      payload: payload.slice(offset, offset + length),
+      payload: RuntimeBytesHelper.copyOf(payload, offset, offset + length),
     }
     this.heldBytes += length
     this.heldCount += 1

@@ -58,6 +58,8 @@ export class AddressBook {
    * @param port the port
    */
   public number(local: number, hostname: string, port: number): number {
+    if (port >>> 16 !== 0) throw new RangeError('Port is out of range')
+
     const slot = this.slots[local]?.get(hostname) ?? this.add(local, hostname)
     return slot * 65_536 + port
   }
@@ -82,7 +84,7 @@ export class AddressBook {
 
     this.outbox
       .begin(ThreadKind.address, slot)
-      .writeUint8(local)
+      .writeUint16(local)
       .writeString(hostname)
     this.outbox.commit()
     return slot

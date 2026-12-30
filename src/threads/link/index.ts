@@ -21,6 +21,11 @@ export type ThreadLinkEvents = {
   readonly slot: number
 
   /**
+   * Bytes a socket sends before asking the thread to confirm them
+   */
+  readonly window: number
+
+  /**
    * Hears about anything that went wrong on the thread
    */
   failed(error: unknown): void
@@ -52,6 +57,11 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
   public readonly outbox: ThreadOutbox
 
   /**
+   * Bytes a socket sends before asking the thread to confirm them
+   */
+  public readonly window: number
+
+  /**
    * Sockets waiting for room to send
    */
   public readonly waiting: Set<ThreadPeer>
@@ -72,9 +82,9 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
   private readonly events: ThreadLinkEvents
 
   /**
-   * Settles with the thread's next answer
+   * Waiting for the thread's answers, oldest first
    */
-  private listening: PromiseWithResolvers<ThreadAnswer>
+  private readonly listening: PromiseWithResolvers<ThreadAnswer>[]
 
   /**
    * Settles once the thread is gone
@@ -119,6 +129,7 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
 
     this.thread = thread
     this.events = events
+    this.window = events.window
     this.outbox = new ThreadOutbox(
       new ThreadRing(incoming),
       knock,
@@ -129,7 +140,7 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
     )
     this.waiting = new Set<ThreadPeer>()
     this.peers = new Map<number, Peer>()
-    this.listening = Promise.withResolvers<ThreadAnswer>()
+    this.listening = []
     this.ending = Promise.withResolvers<undefined>()
     this.stopped = false
     this.closing = false
@@ -215,10 +226,11 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
   ): Promise<{ readonly hostname: string; readonly port: number }> {
     if (this.gone) throw new Error('Thread exited')
 
-    this.listening = Promise.withResolvers<ThreadAnswer>()
+    const answered = Promise.withResolvers<ThreadAnswer>()
+    this.listening.push(answered)
     this.thread.postMessage(setup)
 
-    const answer = await this.listening.promise
+    const answer = await answered.promise
     if (answer.kind === 'listening') return answer
 
     throw ThreadError.shared.revive(answer)
@@ -313,7 +325,7 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
   private answered(answer: ThreadAnswer): void {
     if (answer.kind === 'fault')
       this.events.failed(ThreadError.shared.revive(answer))
-    else this.listening.resolve(answer)
+    else this.listening.shift()?.resolve(answer)
   }
 
   /**
@@ -337,7 +349,7 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
   protected end(): void {
     if (this.gone) return
 
-    this.release()
+    this.release(null)
     void this.thread.terminate()
   }
 
@@ -348,21 +360,25 @@ export abstract class ThreadLink<Peer extends ThreadPeer = ThreadPeer> {
   private die(error: unknown): void {
     if (this.gone) return
 
-    this.release()
+    this.release(error)
     void this.thread.terminate()
-    this.listening.resolve({
-      kind: 'refused',
-      ...ThreadError.shared.describe(error ?? new Error('Thread exited')),
-    })
     this.events.died(error)
   }
 
   /**
    * Closes whatever sockets are left
+   * @param error what killed the thread, or null
    */
-  private release(): void {
+  private release(error: unknown): void {
     this.gone = true
     this.part()
+
+    const refusal = ThreadError.shared.describe(
+      error ?? new Error('Thread exited'),
+    )
+    for (const waiting of this.listening.splice(0)) {
+      waiting.resolve({ kind: 'refused', ...refusal })
+    }
 
     const peers = [...this.peers.values()]
     this.peers.clear()

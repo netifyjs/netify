@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../buffer/index.ts'
 import { WebSocketFrame } from '../../codec/websocket/frame/frame/index.ts'
 import { DatagramPacket } from '../../udp/packet/index.ts'
@@ -75,7 +76,7 @@ export class ByteJournal {
       at: Date.now(),
       direction,
       size: bytes.length,
-      start: bytes.slice(0, ByteJournal.length),
+      start: RuntimeBytesHelper.copyOf(bytes, 0, ByteJournal.length),
     })
   }
 

@@ -82,7 +82,7 @@ export class TcpThreadSocket
 
     this.tell(ThreadKind.end)
     this.state = ThreadPeer.closing
-    this.release()
+    this.abandon()
   }
 
   /**
@@ -114,9 +114,11 @@ export class TcpThreadSocket
    * @param bytes what arrived
    */
   public receive(bytes: Uint8Array): void {
+    if (this.state !== ThreadPeer.open) return
     if (this.isHeld) {
+      const kept = bytes.slice()
       this.hold((): void => {
-        this.handler.data?.(this, bytes)
+        this.handler.data?.(this, kept)
       })
       return
     }

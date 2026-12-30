@@ -333,6 +333,15 @@ export class WebSocketServer extends ServerChannel {
   }
 
   /**
+   * Cuts off whoever is still connected to the active and retired servers
+   */
+  protected override cutOff(): void {
+    for (const server of [this.server, ...this.retired]) {
+      void server.stop(true)
+    }
+  }
+
+  /**
    * Stops accepting on an earlier server and forgets it once its sockets drain
    * @param previous server replaced by a reload
    */

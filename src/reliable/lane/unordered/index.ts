@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import type { Deliver } from '../deliver/index.ts'
 import { messageOverhead } from '../overhead/index.ts'
 import { LaneRing } from '../ring/index.ts'
@@ -161,7 +162,11 @@ export class UnorderedReceiver {
       if (!this.fits(group, index, count, length, cost)) return false
     }
 
-    group.pieces[index] = payload.slice(offset, offset + length)
+    group.pieces[index] = RuntimeBytesHelper.copyOf(
+      payload,
+      offset,
+      offset + length,
+    )
     group.received += 1
     group.bytes += length
     group.cost += cost

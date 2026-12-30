@@ -6,6 +6,7 @@ import {
   DatagramPacket,
   type PacketAddress,
 } from '../../../udp/packet/index.ts'
+import type { ConnectionSource } from '../../../inspection/connection/index.ts'
 import { ListenerProbe } from '../../../inspection/listener/index.ts'
 import type { ConnectionSplitter } from '../../../inspection/splitter/index.ts'
 import type { ProbedThread } from '../../../inspection/thread/index.ts'
@@ -357,6 +358,8 @@ export class ReliableHandler
         [...registry.peers].filter(
           ({ state }: ReliablePeer): boolean => state === 'connected',
         ),
+      has: (source: ConnectionSource): source is ReliablePeer =>
+        registry.peers.has(source as ReliablePeer),
       build: (peer: ReliablePeer, isNew: boolean): PeerProbe =>
         new PeerProbe(peer, { channel, handler, namer, isNew }),
     })

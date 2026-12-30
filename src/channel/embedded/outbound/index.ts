@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import type { Outbound } from '../../outbound/contract/index.ts'
 
@@ -101,7 +102,8 @@ export class EmbeddedOutbound implements Outbound {
     if (this.failure !== null) return
     if (message instanceof ByteBuf) {
       this.pending.push(
-        message.array.slice(
+        RuntimeBytesHelper.copyOf(
+          message.array,
           message.arrayOffset + message.readerIndex,
           message.arrayOffset + message.writerIndex,
         ),
@@ -113,7 +115,7 @@ export class EmbeddedOutbound implements Outbound {
       throw new TypeError('Message type is not supported')
     }
 
-    this.pending.push(message.slice())
+    this.pending.push(RuntimeBytesHelper.copyOf(message))
   }
 
   /**

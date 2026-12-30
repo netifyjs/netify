@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import type { Channel } from '../../connection/index.ts'
 import { SlowConsumerGuard, type SlowConsumerOptions } from '../slow/index.ts'
@@ -337,7 +338,7 @@ export class ChannelGroup implements Iterable<Channel> {
     if (!(bytes instanceof ByteBuf)) return bytes
 
     const view = bytes.toUint8Array()
-    return bytes.sharesBacking ? view.slice() : view
+    return bytes.sharesBacking ? RuntimeBytesHelper.copyOf(view) : view
   }
 
   /**

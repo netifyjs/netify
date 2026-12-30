@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../buffer/bytes/index.ts'
 import { ByteBufPool } from '../../buffer/pool/index.ts'
 import { ConsoleLogger, type Logger } from '../../logger/index.ts'
@@ -11,6 +12,8 @@ import { HeadHandler } from '../pipeline/head/index.ts'
 import { Pipeline } from '../pipeline/index.ts'
 import { RingQueue } from '../../buffer/queue/index.ts'
 import type { ChannelSetup } from '../setup/index.ts'
+import type { CloseCause } from '../../inspection/closed/index.ts'
+import { News } from '../../news/index.ts'
 import type { Transport } from '../transport/contract/index.ts'
 import type { OutboundFactory } from '../outbound/factory/index.ts'
 
@@ -530,6 +533,7 @@ export class Channel {
     if (this.shutting) return
 
     this.active = true
+    this.greet()
     this.pipeline.fireChannelActive()
   }
 
@@ -662,6 +666,8 @@ export class Channel {
    * Drops anything queued and ends the socket now
    */
   public abort(): Promise<void> {
+    if (this.isOpen) this.announce('server')
+
     this.hangUp()
     return this.closed
   }
@@ -699,7 +705,7 @@ export class Channel {
       return
     }
 
-    this.queueOutbound(source.slice(start, start + length))
+    this.queueOutbound(RuntimeBytesHelper.copyOf(source, start, start + length))
   }
 
   /**
@@ -828,10 +834,38 @@ export class Channel {
   }
 
   /**
-   * Notes that the socket closed
+   * Closes after the other end went away without a goodbye
    */
-  public ended(): void {
+  public lost(): void {
+    if (this.isOpen) this.announce('reset')
+
+    this.hangUp()
+  }
+
+  /**
+   * Notes that the socket closed
+   * @param code WebSocket close code, or null
+   */
+  public ended(code: number | null = null): void {
+    if (this.isOpen) this.announce('peer', code)
+
     this.finish()
+  }
+
+  /**
+   * Tells whoever watches that it's open
+   */
+  protected greet(): void {
+    News.shared.opened(this)
+  }
+
+  /**
+   * Tells whoever watches that it's ending
+   * @param cause who ended it, or what did
+   * @param code WebSocket close code, or null
+   */
+  protected announce(cause: CloseCause, code: number | null = null): void {
+    News.shared.closed(this, cause, code)
   }
 
   /**
@@ -1041,6 +1075,8 @@ export class Channel {
       if (this.finished) return
 
       this.pipeline.fireExceptionCaught(error)
+      if (this.isOpen) this.announce('failure')
+
       this.cutOff()
     })
   }
@@ -1051,6 +1087,7 @@ export class Channel {
   private shutdown(): void {
     if (this.shutting || this.finished) return
 
+    this.announce('server')
     this.shutting = true
     if (!this.transportPaused) {
       this.transportPaused = true

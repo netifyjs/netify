@@ -69,7 +69,7 @@ export class ThreadOutbox {
   private batch: ByteBuf
 
   /**
-   * Where the open record's content starts
+   * Where the open record's content starts, or 0
    */
   private start: number
 
@@ -224,6 +224,7 @@ export class ThreadOutbox {
     const { batch, start } = this
     batch.setUint32(start - 4, batch.writerIndex - start)
 
+    this.start = 0
     this.close()
   }
 
@@ -231,6 +232,8 @@ export class ThreadOutbox {
    * Hands over as much as fits
    */
   public push(): void {
+    if (this.start !== 0) this.undo()
+
     const { batch } = this
     if (batch.readableBytes === 0) return
 
@@ -286,12 +289,22 @@ export class ThreadOutbox {
   }
 
   /**
+   * Takes back a record that was never finished
+   */
+  private undo(): void {
+    this.batch.writerIndex = this.start - ThreadOutbox.headerBytes
+    this.start = 0
+  }
+
+  /**
    * Starts a record
    * @param kind what it means
    * @param id socket or request it's about
    * @param size bytes that follow
    */
   private open(kind: number, id: number, size: number): ByteBuf {
+    if (this.start !== 0) this.undo()
+
     const batch = this.batch.ensureWritable(ThreadOutbox.headerBytes + size)
     const { array } = batch
     const start = batch.arrayOffset + batch.writerIndex

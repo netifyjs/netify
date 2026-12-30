@@ -66,6 +66,13 @@ export class ListenerSlot {
   }
 
   /**
+   * Cuts off whoever is still connected
+   */
+  public cut(): void | Promise<void> {
+    return this.listener.stop(true)
+  }
+
+  /**
    * Replaces the listening socket with updated TLS settings
    * @param tls replacement certificates and TLS settings
    */

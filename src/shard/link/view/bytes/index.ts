@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../../runtime/bytes/index.ts'
 import type { ShardBytesListener } from '../../bytes/index.ts'
 import type { LinkContext } from '../../context/index.ts'
 import type { ShardRelay } from '../../relay/index.ts'
@@ -102,7 +103,7 @@ export class ShardBytes {
     }
 
     if (shard === this.context.id) {
-      const copy = bytes.slice()
+      const copy = RuntimeBytesHelper.copyOf(bytes)
       queueMicrotask((): void => {
         this.wire.dispatchLocalBytes(topic, copy)
       })

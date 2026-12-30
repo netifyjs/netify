@@ -4,9 +4,11 @@ import {
   QueueFullError,
   StreamOutbound,
 } from '../../../channel/outbound/index.ts'
+import type { ByteBuf } from '../../../buffer/index.ts'
 import type { RuntimeSocket } from '../../../runtime/types/index.ts'
 import { ThreadClient } from '../../../threads/client/index.ts'
 import { ThreadError } from '../../../threads/error/index.ts'
+import { ThreadInbox } from '../../../threads/inbox/index.ts'
 import { ThreadKind } from '../../../threads/kind/index.ts'
 import type { ThreadOutbox } from '../../../threads/outbox/index.ts'
 import { TcpThreadTransport } from '../transport/index.ts'
@@ -76,13 +78,21 @@ export class TcpThreadClient extends ThreadClient<
   }
 
   /**
-   * Sends bytes
-   * @param bytes nobody changes them afterwards
+   * Sends bytes, small ones are borrowed from the running batch
+   * @param batch positioned at the bytes
+   * @param size how many
    */
-  public send(bytes: Uint8Array): void {
+  public send(batch: ByteBuf, size: number): void {
     const { outbound } = this
-    if (outbound.writeShared === undefined) outbound.write(bytes)
-    else outbound.writeShared(bytes)
+    const start = batch.arrayOffset + batch.readerIndex
+
+    if (size > ThreadInbox.chunkLimit) {
+      outbound.write(batch.array.subarray(start, start + size))
+    } else if (outbound.writeBorrowedRange === undefined) {
+      outbound.write(batch.slice(batch.readerIndex, size))
+    } else {
+      outbound.writeBorrowedRange(batch.array, start, size)
+    }
 
     outbound.flush()
   }

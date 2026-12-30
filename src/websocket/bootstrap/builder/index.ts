@@ -465,36 +465,38 @@ export class WebSocketBootstrap {
             channel.receiveBinary(message)
           }
         },
-        /**
-         * Passes pings on as frames if asked to
-         * @param socket the socket
-         * @param data the ping payload
-         */
-        ping: (
-          socket: RuntimeWebSocket<WebSocketState>,
-          data: Uint8Array,
-        ): void => {
-          if (!controlFrames) return
-          socket.data.channel?.receive(
-            new PingWebSocketFrame(ByteBuf.wrap(data)),
-            data.length,
-          )
-        },
-        /**
-         * Passes pongs on as frames if asked to
-         * @param socket the socket
-         * @param data the pong payload
-         */
-        pong: (
-          socket: RuntimeWebSocket<WebSocketState>,
-          data: Uint8Array,
-        ): void => {
-          if (!controlFrames) return
-          socket.data.channel?.receive(
-            new PongWebSocketFrame(ByteBuf.wrap(data)),
-            data.length,
-          )
-        },
+        ...(controlFrames
+          ? {
+              /**
+               * Passes pings on as frames
+               * @param socket the socket
+               * @param data the ping payload
+               */
+              ping: (
+                socket: RuntimeWebSocket<WebSocketState>,
+                data: Uint8Array,
+              ): void => {
+                socket.data.channel?.receive(
+                  new PingWebSocketFrame(ByteBuf.wrap(data)),
+                  data.length,
+                )
+              },
+              /**
+               * Passes pongs on as frames
+               * @param socket the socket
+               * @param data the pong payload
+               */
+              pong: (
+                socket: RuntimeWebSocket<WebSocketState>,
+                data: Uint8Array,
+              ): void => {
+                socket.data.channel?.receive(
+                  new PongWebSocketFrame(ByteBuf.wrap(data)),
+                  data.length,
+                )
+              },
+            }
+          : {}),
         /**
          * Room to send again
          * @param socket the socket
@@ -505,10 +507,14 @@ export class WebSocketBootstrap {
         /**
          * Winds the channel down
          * @param socket the socket
+         * @param code RFC 6455 status
          */
-        close: (socket: RuntimeWebSocket<WebSocketState>): void => {
+        close: (
+          socket: RuntimeWebSocket<WebSocketState>,
+          code: number,
+        ): void => {
           gate.release(socket.data.address)
-          socket.data.channel?.ended()
+          socket.data.channel?.ended(code)
         },
       },
     }

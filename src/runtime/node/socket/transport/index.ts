@@ -26,6 +26,11 @@ type RawAdmission = {
    * Whether ownership moved to the secure socket
    */
   transferred: boolean
+
+  /**
+   * Hears that its socket opened, or null
+   */
+  opened: (() => void) | null
 }
 
 /**
@@ -134,6 +139,7 @@ export class NodeStreamTransport {
       const adapter = new NodeSocketAdapter<T>(raw)
       this.wireSocket<T>(raw, adapter, options.socket)
       options.socket.open?.(adapter)
+      admission?.opened?.()
       if (tlsOptions.requestCert === true) {
         const authorizationError = raw.authorized
           ? null
@@ -150,6 +156,7 @@ export class NodeStreamTransport {
 
       if (onRawConnection !== undefined) {
         const remoteAddress = raw.remoteAddress ?? ''
+        let opened: (() => void) | null = null
         const release = onRawConnection(remoteAddress, {
           /**
            * Cuts it off
@@ -163,6 +170,13 @@ export class NodeStreamTransport {
            */
           onClose: (listener: () => void): void => {
             raw.once('close', listener)
+          },
+          /**
+           * Passes the open socket on
+           * @param listener hears about it
+           */
+          onOpen: (listener: () => void): void => {
+            opened = listener
           },
         })
         if (release === false) {
@@ -179,6 +193,7 @@ export class NodeStreamTransport {
             release()
           },
           transferred: false,
+          opened,
         }
         const key = `${remoteAddress}:${String(raw.remotePort ?? 0)}`
         let queue = pendingRaw.get(key)

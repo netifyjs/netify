@@ -546,7 +546,11 @@ export class UdpThreadSocket implements RuntimeUdpSocket {
     const { routes } = this
     if (routes === null || routes.get(hostname) === local) return
 
-    if (routes.size >= UdpThreadSocket.routeLimit) routes.clear()
+    if (routes.size >= UdpThreadSocket.routeLimit) {
+      const [oldest = ''] = routes.keys()
+      routes.delete(oldest)
+    }
+
     routes.set(hostname, local)
   }
 
@@ -564,10 +568,13 @@ export class UdpThreadSocket implements RuntimeUdpSocket {
    */
   private linkFor(port: number): UdpThreadLink | null {
     const links = this.pool?.links ?? []
+    const link = links[port % links.length] ?? null
+    if (link?.isGone === false) return link
+
     return (
-      links[port % links.length] ??
-      links.find((link: UdpThreadLink | null): boolean => link !== null) ??
-      null
+      links.find(
+        (other: UdpThreadLink | null): boolean => other?.isGone === false,
+      ) ?? null
     )
   }
 

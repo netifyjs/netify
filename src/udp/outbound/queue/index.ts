@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { type Flushable, FlushScheduler } from '../../../channel/flush/index.ts'
 import type { Outbound } from '../../../channel/outbound/contract/index.ts'
@@ -397,7 +398,7 @@ export class DatagramOutbound implements Outbound, Flushable {
     if (this.count === this.packets.length) this.grow()
 
     const copied = borrowed && !lent
-    const payload = copied ? bytes.slice() : bytes
+    const payload = copied ? RuntimeBytesHelper.copyOf(bytes) : bytes
     const slot = (this.head + this.count) & this.mask
     this.packets[slot] = payload
     this.recipients[slot] = recipient

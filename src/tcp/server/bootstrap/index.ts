@@ -391,7 +391,13 @@ export class ServerBootstrap {
         { unix: address.unix },
         children,
         (): void | Promise<void> => listener.stop(false),
-        this.details(listener),
+        {
+          ...this.details(listener),
+          /**
+           * Cuts off whoever is still connected
+           */
+          cut: (): void | Promise<void> => listener.stop(true),
+        },
       )
     }
 
@@ -423,6 +429,10 @@ export class ServerBootstrap {
       (): void | Promise<void> => slot.stop(),
       {
         ...this.details(initialListener),
+        /**
+         * Cuts off whoever is still connected
+         */
+        cut: (): void | Promise<void> => slot.cut(),
         /**
          * Swaps the Unix listener with new certificates
          * @param tls replacement certificates
@@ -482,7 +492,13 @@ export class ServerBootstrap {
         { hostname: listener.hostname, port: listener.port },
         children,
         (): void | Promise<void> => listener.stop(false),
-        this.details(listener),
+        {
+          ...this.details(listener),
+          /**
+           * Cuts off whoever is still connected
+           */
+          cut: (): void | Promise<void> => listener.stop(true),
+        },
       )
     }
 
@@ -525,6 +541,10 @@ export class ServerBootstrap {
       (): void | Promise<void> => slot.stop(),
       {
         ...this.details(listener),
+        /**
+         * Cuts off whoever is still connected
+         */
+        cut: (): void | Promise<void> => slot.cut(),
         /**
          * Swaps the TCP listener with new certificates
          * @param tls replacement certificates

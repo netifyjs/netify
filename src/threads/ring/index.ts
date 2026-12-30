@@ -93,23 +93,26 @@ export class ThreadRing {
   }
 
   /**
-   * Copies out what's waiting, or null
+   * Copies out what's waiting and says how much that was
+   * @param target where the bytes go
+   * @param start where they begin there
    * @param limit most bytes to take
    */
-  public read(limit: number): Uint8Array | null {
+  public read(target: Uint8Array, start: number, limit: number): number {
     const { bytes, cursors } = this
     const count = Math.min(this.size, limit)
-    if (count === 0) return null
+    if (count === 0) return 0
 
     const taken = Atomics.load(cursors, ThreadRing.taken)
     const from = taken & (bytes.length - 1)
     const first = Math.min(count, bytes.length - from)
-    const chunk = new Uint8Array(count)
-    chunk.set(bytes.subarray(from, from + first), 0)
-    if (first < count) chunk.set(bytes.subarray(0, count - first), first)
+    target.set(bytes.subarray(from, from + first), start)
+    if (first < count) {
+      target.set(bytes.subarray(0, count - first), start + first)
+    }
 
     Atomics.store(cursors, ThreadRing.taken, (taken + count) | 0)
-    return chunk
+    return count
   }
 
   /**

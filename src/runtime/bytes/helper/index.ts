@@ -189,6 +189,22 @@ export class RuntimeBytesHelper implements RuntimeBytes {
   }
 
   /**
+   * Bytes of their own, a Buffer's slice() would share them
+   * @param bytes where to copy from
+   * @param start first byte
+   * @param end one past the last byte
+   */
+  public static copyOf(
+    bytes: Uint8Array,
+    start = 0,
+    end: number = bytes.length,
+  ): Uint8Array {
+    return bytes.constructor === Uint8Array
+      ? bytes.slice(start, end)
+      : new Uint8Array(bytes.subarray(start, end))
+  }
+
+  /**
    * Copies bytes between arrays, natively past a few bytes
    * @param source where to copy from
    * @param from start in source

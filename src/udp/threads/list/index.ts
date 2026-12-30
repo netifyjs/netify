@@ -43,11 +43,11 @@ export class AddressList {
       /**
        * Comes first
        */
-      local: batch.readUint8(),
+      local: batch.readUint16(),
       /**
        * Fills the rest
        */
-      hostname: batch.readString(size - 1),
+      hostname: batch.readString(size - 2),
     }
   }
 

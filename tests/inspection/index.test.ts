@@ -8,6 +8,7 @@ import {
   InboundHandlerAdapter,
   type Channel,
   type HandlerContext,
+  type Outbound,
 } from '../../src/channel/index.ts'
 import { ProxyProtocolHandler } from '../../src/codec/proxy/index.ts'
 import { TextWebSocketFrame } from '../../src/codec/websocket/index.ts'
@@ -73,6 +74,9 @@ const write = (bytes: readonly ProbedBytes[]): readonly string[] =>
       `${direction} ${Buffer.from(start).toString()}`,
   )
 
+const outboundOf = (channel: Channel | undefined): Outbound | undefined =>
+  channel?.decorate<Outbound>((current: Outbound): Outbound => current)
+
 const setup = (channel: Channel): void => {
   channel.pipeline.addLast<Echo>('echo', new Echo())
 }
@@ -127,19 +131,24 @@ test('shows who is on a TCP server and what they send', async () => {
   ])
 
   const [other] = server.probe().connections()
+  const untapped = outboundOf(server.channels[0])
   first?.tap()
   other?.tap()
   plain.write('one')
   await once(plain, 'data')
-  server.channels[0]?.send(Buffer.alloc(1000, 'x'))
+  const reused = Buffer.alloc(1000, 'x')
+  server.channels[0]?.send(reused)
+  reused.fill('y')
   expect(first?.bytes[0]).toMatchObject({ direction: 'out', size: 1000 })
+  expect(first?.bytes[0]?.start[0]).toBe(120)
   expect(first?.bytes[0]?.start.length).toBe(256)
   expect(write(first?.bytes.slice(1) ?? [])).toEqual(['out one', 'in one'])
   expect(first?.handlers().length).toBe(1)
   expect(other?.bytes.length).toBe(3)
-  other?.untap()
 
   probe.end()
+  other?.untap()
+  expect(outboundOf(server.channels[0])).toBe(untapped)
   expect(server.channels[0]?.pipeline.names()).toEqual(['echo'])
   await once(plain, 'data')
   plain.write('two')

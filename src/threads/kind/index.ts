@@ -154,4 +154,8 @@ export const ThreadKind = {
    * Asks the thread to finish its last answers, or says that they're out
    */
   leave: 38,
+  /**
+   * A raw connection's socket opened
+   */
+  taken: 39,
 } as const

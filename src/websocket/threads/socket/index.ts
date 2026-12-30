@@ -122,6 +122,7 @@ export class WebSocketThreadSocket
     if (!this.takes()) return 0
 
     this.link.outbox.bytes(ThreadKind.ping, this.id, bytes)
+    this.count(bytes.length)
     return bytes.length + 2
   }
 
@@ -133,6 +134,7 @@ export class WebSocketThreadSocket
     if (!this.takes()) return 0
 
     this.link.outbox.bytes(ThreadKind.pong, this.id, bytes)
+    this.count(bytes.length)
     return bytes.length + 2
   }
 
@@ -146,7 +148,7 @@ export class WebSocketThreadSocket
 
     this.state = 2
     this.link.outbox.closing(this.id, code, reason)
-    this.release()
+    this.abandon()
   }
 
   /**
@@ -223,7 +225,7 @@ export class WebSocketThreadSocket
    */
   public receiveBinary(batch: ByteBuf, size: number): void {
     if (this.isHeld) {
-      const message = batch.readSlice(size)
+      const message = batch.readSlice(size).copy()
       this.hold((): void => {
         this.data.channel?.receiveSlice(message, size)
       })
@@ -231,6 +233,38 @@ export class WebSocketThreadSocket
     }
 
     this.data.channel?.receiveSlice(batch, size)
+  }
+
+  /**
+   * Hands a ping to the channel
+   * @param bytes its payload
+   */
+  public receivePing(bytes: Uint8Array): void {
+    if (!this.isHeld) {
+      this.handler.ping?.(this, bytes)
+      return
+    }
+
+    const kept = bytes.slice()
+    this.hold((): void => {
+      this.handler.ping?.(this, kept)
+    })
+  }
+
+  /**
+   * Hands a pong to the channel
+   * @param bytes its payload
+   */
+  public receivePong(bytes: Uint8Array): void {
+    if (!this.isHeld) {
+      this.handler.pong?.(this, bytes)
+      return
+    }
+
+    const kept = bytes.slice()
+    this.hold((): void => {
+      this.handler.pong?.(this, kept)
+    })
   }
 
   /**

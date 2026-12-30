@@ -8,6 +8,11 @@ export type WebSocketThreadUpgrade = {
   readonly url: string
 
   /**
+   * HTTP method it used
+   */
+  readonly method: string
+
+  /**
    * Request headers in order
    */
   readonly headers: readonly (readonly [string, string])[]

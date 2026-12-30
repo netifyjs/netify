@@ -5,6 +5,7 @@ import {
   type ChannelOptions,
 } from '../../channel/index.ts'
 import { ChannelProbe } from '../../inspection/channel/index.ts'
+import type { ConnectionSource } from '../../inspection/connection/index.ts'
 import { ListenerProbe } from '../../inspection/listener/index.ts'
 import type { ProbedThread } from '../../inspection/thread/index.ts'
 import type { ConnectionSplitter } from '../../inspection/splitter/index.ts'
@@ -188,6 +189,7 @@ export class DatagramChannel extends Channel {
       address,
       threads,
       list: (): Iterable<Channel> => (this.isActive ? [this] : []),
+      has: (source: ConnectionSource): source is Channel => source === this,
       build: (channel: Channel, isNew: boolean): ChannelProbe =>
         new ChannelProbe(channel, 'udp', null, isNew),
     })

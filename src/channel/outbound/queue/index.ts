@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { ByteBuf } from '../../../buffer/bytes/index.ts'
 import { type Flushable, FlushScheduler } from '../../flush/index.ts'
 import type { Transport } from '../../transport/contract/index.ts'
@@ -601,7 +602,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
         ? source
         : source.subarray(start, start + length)
     this.enqueue(
-      borrowed ? view.slice() : view,
+      borrowed ? RuntimeBytesHelper.copyOf(view) : view,
       null,
       borrowed ? 'shared' : 'plain',
     )
@@ -929,7 +930,7 @@ export abstract class OutboundQueue implements Outbound, Flushable {
     for (let seen = 0; seen < this.count; seen++) {
       const bytes = this.entryBytes[slot]
       if (this.entryHolds[slot] === 'lent' && bytes !== undefined) {
-        this.entryBytes[slot] = bytes.slice()
+        this.entryBytes[slot] = RuntimeBytesHelper.copyOf(bytes)
         this.entryHolds[slot] = 'shared'
       }
 

@@ -127,6 +127,7 @@ export class TcpThreadLink extends ThreadLink<TcpThreadSocket> {
   protected override left(): void {
     for (const giveBack of this.places.values()) giveBack()
     this.places.clear()
+    this.watchers.clear()
   }
 
   /**
@@ -163,6 +164,9 @@ export class TcpThreadLink extends ThreadLink<TcpThreadSocket> {
         return
       case ThreadKind.freed:
         this.places.get(id)?.()
+        return
+      case ThreadKind.taken:
+        this.places.delete(id)
         return
       case ThreadKind.gone:
         this.watchers.get(id)?.()

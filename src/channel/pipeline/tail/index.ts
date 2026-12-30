@@ -1,6 +1,7 @@
 import { DecoderError } from '../../../error/index.ts'
 import type { Logger } from '../../../logger/index.ts'
 import type { HandlerContext } from '../../context/slot/index.ts'
+import { News } from '../../../news/index.ts'
 import type { InboundHandler } from '../../handler/contracts/inbound/index.ts'
 
 /**
@@ -53,9 +54,11 @@ export class TailHandler implements InboundHandler {
   public exceptionCaught(context: HandlerContext, error: unknown): void {
     if (TailHandler.reset(error)) {
       this.logger.debug({ channel: context.channel.id }, 'Connection was reset')
-      void context.channel.abort()
+      context.channel.lost()
       return
     }
+
+    News.shared.fault(context.channel, error)
 
     if (error instanceof DecoderError) {
       this.undecodable(context, error)

@@ -11,6 +11,7 @@ import type {
 import { WebSocketOutbound } from '../../outbound/writer/index.ts'
 import { type TopicPublisher, WebSocketTopics } from '../../topics/index.ts'
 import { ThreadHost } from '../../../threads/host/index.ts'
+import { ThreadInbox } from '../../../threads/inbox/index.ts'
 import { ThreadKind } from '../../../threads/kind/index.ts'
 import type { ThreadStart } from '../../../threads/start/index.ts'
 import {
@@ -73,23 +74,17 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
   private topics: WebSocketTopics | null
 
   /**
-   * Id for the next request
-   */
-  private next: number
-
-  /**
    * @param channel way to the main thread
    * @param start shared memory to use
    */
   public constructor(channel: RuntimeWorkerChannel, start: ThreadStart) {
-    super(channel, start)
+    super(channel, start, true)
 
     this.clients = new Map<number, WebSocketThreadClient>()
     this.requests = new Map<number, (verdict: Verdict) => void>()
     this.answers = new Set<Promise<Response | undefined>>()
     this.server = null
     this.topics = null
-    this.next = 1
   }
 
   /**
@@ -243,28 +238,32 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
 
           if (client !== null) this.restrain(client)
         },
-        /**
-         * Passes a ping on
-         * @param socket the socket
-         * @param data its payload
-         */
-        ping: (
-          socket: RuntimeWebSocket<WebSocketThreadState>,
-          data: Uint8Array,
-        ): void => {
-          this.outbox.bytes(ThreadKind.ping, socket.data.id, data)
-        },
-        /**
-         * Passes a pong on
-         * @param socket the socket
-         * @param data its payload
-         */
-        pong: (
-          socket: RuntimeWebSocket<WebSocketThreadState>,
-          data: Uint8Array,
-        ): void => {
-          this.outbox.bytes(ThreadKind.pong, socket.data.id, data)
-        },
+        ...(setup.controlFrames
+          ? {
+              /**
+               * Passes a ping on
+               * @param socket the socket
+               * @param data its payload
+               */
+              ping: (
+                socket: RuntimeWebSocket<WebSocketThreadState>,
+                data: Uint8Array,
+              ): void => {
+                this.passControl(ThreadKind.ping, socket.data, data)
+              },
+              /**
+               * Passes a pong on
+               * @param socket the socket
+               * @param data its payload
+               */
+              pong: (
+                socket: RuntimeWebSocket<WebSocketThreadState>,
+                data: Uint8Array,
+              ): void => {
+                this.passControl(ThreadKind.pong, socket.data, data)
+              },
+            }
+          : {}),
         /**
          * Sends what waited
          * @param socket the socket
@@ -290,6 +289,21 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
   }
 
   /**
+   * Passes a ping or pong on
+   * @param kind which one
+   * @param state what the socket carries
+   * @param data its payload
+   */
+  private passControl(
+    kind: number,
+    state: WebSocketThreadState,
+    data: Uint8Array,
+  ): void {
+    this.outbox.bytes(kind, state.id, data)
+    if (state.client !== null) this.restrain(state.client)
+  }
+
+  /**
    * Has the main thread decide on a request
    * @param request the request
    * @param server server to upgrade on
@@ -298,12 +312,18 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
     request: Request,
     server: RuntimeWebSocketServer<WebSocketThreadState>,
   ): Promise<Response | undefined> {
-    const id = this.next++
+    if (this.outbox.isFull) return new Response(null, { status: 503 })
+
+    const id = this.claim(this.clients)
     const upgrade: WebSocketThreadUpgrade = {
       /**
        * URL the client asked for
        */
       url: request.url,
+      /**
+       * HTTP method it used
+       */
+      method: request.method,
       /**
        * Request headers in order
        */
@@ -322,17 +342,23 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
       return new Response(null, { status: verdict.status })
     }
 
-    const upgraded = server.upgrade(request, {
-      /**
-       * Filled in once the socket opens
-       */
-      data: { id, owner: server, client: null },
-      ...(verdict.headers.length === 0 ? {} : { headers: verdict.headers }),
-    })
-    if (upgraded) return undefined
+    let status = 400
+    try {
+      const upgraded = server.upgrade(request, {
+        /**
+         * Filled in once the socket opens
+         */
+        data: { id, owner: server, client: null },
+        ...(verdict.headers.length === 0 ? {} : { headers: verdict.headers }),
+      })
+      if (upgraded) return undefined
+    } catch (error) {
+      status = 500
+      this.fault(error)
+    }
 
     this.outbox.closing(id, 1006, '')
-    return new Response(null, { status: 400 })
+    return new Response(null, { status })
   }
 
   /**
@@ -410,10 +436,11 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
     const { outbound } = client
     switch (kind) {
       case ThreadKind.text:
+        this.lend(client)
         outbound.post(batch.readString(size), size)
         return
       case ThreadKind.binary:
-        outbound.post(WebSocketThreadHost.view(batch, size), size)
+        this.post(client, batch, size)
         return
       case ThreadKind.subscribe:
         outbound.subscribe(batch.readString(size))
@@ -457,6 +484,30 @@ export class WebSocketThreadHost extends ThreadHost<WebSocketThreadSetup> {
     }
 
     outbound.flush()
+  }
+
+  /**
+   * Sends a binary message, small ones are borrowed from the running batch
+   * @param client who gets it
+   * @param batch positioned at the message
+   * @param size how long it is
+   */
+  private post(
+    client: WebSocketThreadClient,
+    batch: ByteBuf,
+    size: number,
+  ): void {
+    if (size > ThreadInbox.chunkLimit) {
+      client.outbound.post(WebSocketThreadHost.view(batch, size), size)
+      return
+    }
+
+    this.lend(client)
+    client.outbound.postRange(
+      batch.array,
+      batch.arrayOffset + batch.readerIndex,
+      size,
+    )
   }
 
   /**

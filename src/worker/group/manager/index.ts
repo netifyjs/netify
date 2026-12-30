@@ -188,6 +188,13 @@ export class WorkerGroup {
   }
 
   /**
+   * True between start and stop
+   */
+  public get isRunning(): boolean {
+    return this.running
+  }
+
+  /**
    * Counts since the group started
    */
   public get stats(): WorkerGroupStats {

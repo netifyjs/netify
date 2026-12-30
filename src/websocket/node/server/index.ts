@@ -2,7 +2,6 @@ import * as net from 'node:net'
 import * as tls from 'node:tls'
 import type { Buffer } from 'node:buffer'
 
-import { Channel } from '../../../channel/connection/index.ts'
 import type { Outbound } from '../../../channel/outbound/contract/index.ts'
 import type { OutboundEvents } from '../../../channel/outbound/events/index.ts'
 import type { OutboundLimits } from '../../../channel/outbound/limits/index.ts'
@@ -26,6 +25,7 @@ import { NodeTlsConverter } from '../../../runtime/node/tls/index.ts'
 import type { NodeTopicBatch } from '../batch/index.ts'
 import { NodeWebSocketIdleMonitor } from '../idle/index.ts'
 import type { PendingUpgrade } from '../pending/index.ts'
+import { NodeWireChannel } from '../channel/index.ts'
 import type { NodeWebSocketAdapter } from '../socket/index.ts'
 import { NodeWebSocketTopics } from '../topics/index.ts'
 import { NodeChannelTransport } from '../transport/index.ts'
@@ -504,7 +504,7 @@ export class NodeWebSocketServer<T> implements RuntimeWebSocketServer<T> {
 
     const transport = new NodeChannelTransport(raw)
     const holder: { outbound: Outbound | null } = { outbound: null }
-    const channel = new Channel(transport, {
+    const channel = new NodeWireChannel(transport, {
       /**
        * Captures the stream outbound for synchronous cork flushes
        * @param target socket transport

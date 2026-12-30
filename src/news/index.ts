@@ -1,5 +1,9 @@
 import { channel } from 'node:diagnostics_channel'
 
+import { ClosingNotice } from './closing/index.ts'
+
+import type { CloseCause } from '../inspection/closed/index.ts'
+import type { ConnectionSource } from '../inspection/connection/index.ts'
 import type { Cluster } from '../cluster/index.ts'
 import type { ServerChannel } from '../tcp/listener/index.ts'
 import type { DatagramChannel } from '../udp/channel/index.ts'
@@ -62,6 +66,33 @@ export class News {
   private readonly groups: ReturnType<typeof channel>
 
   /**
+   * Hears about connections that opened
+   */
+  private readonly openings: ReturnType<typeof channel>
+
+  /**
+   * Hears about connections that ended
+   */
+  private readonly closings: ReturnType<typeof channel>
+
+  /**
+   * Hears about errors nobody handled
+   */
+  private readonly faults: ReturnType<typeof channel>
+
+  /**
+   * Tells everyone a connection ended
+   * @param source the connection
+   * @param cause who ended it, or what did
+   * @param code WebSocket close code, or null
+   */
+  public readonly closed: (
+    source: ConnectionSource,
+    cause: CloseCause,
+    code?: number | null,
+  ) => void
+
+  /**
    * Opens the channels
    */
   private constructor() {
@@ -73,6 +104,14 @@ export class News {
     this.routers = channel('netifyjs:router')
     this.pools = channel('netifyjs:pool')
     this.groups = channel('netifyjs:group')
+    this.openings = channel('netifyjs:open')
+    this.closings = channel('netifyjs:close')
+    this.faults = channel('netifyjs:fault')
+    this.closed = (source, cause, code = null): void => {
+      if (!this.closings.hasSubscribers) return
+
+      this.closings.publish(new ClosingNotice(source, cause, code, this.closed))
+    }
   }
 
   /**
@@ -137,5 +176,22 @@ export class News {
    */
   public group(group: WorkerGroup): void {
     if (this.groups.hasSubscribers) this.groups.publish(group)
+  }
+
+  /**
+   * Tells everyone a connection opened
+   * @param source the connection
+   */
+  public opened(source: ConnectionSource): void {
+    if (this.openings.hasSubscribers) this.openings.publish(source)
+  }
+
+  /**
+   * Tells everyone about an error nobody handled
+   * @param source the connection it happened on
+   * @param error whatever was thrown
+   */
+  public fault(source: ConnectionSource, error: unknown): void {
+    if (this.faults.hasSubscribers) this.faults.publish({ source, error })
   }
 }

@@ -1,3 +1,4 @@
+import { RuntimeBytesHelper } from '../../../runtime/bytes/index.ts'
 import { timingSafeEqual } from 'node:crypto'
 
 import { Runtime } from '../../../runtime/index.ts'
@@ -127,7 +128,11 @@ export class LinkHandshake {
     )
     if (version === null) return null
 
-    return { dialled: frame.slice(3), version, format: newest >>> 4 }
+    return {
+      dialled: RuntimeBytesHelper.copyOf(frame, 3),
+      version,
+      format: newest >>> 4,
+    }
   }
 
   /**
@@ -219,7 +224,11 @@ export class LinkHandshake {
     const version = frame[1] ?? 0
     if (!LinkHandshake.speaks(version)) return null
 
-    const answered = frame.slice(2, 2 + LinkHandshake.nonceSize)
+    const answered = RuntimeBytesHelper.copyOf(
+      frame,
+      2,
+      2 + LinkHandshake.nonceSize,
+    )
     const proof = frame.subarray(2 + LinkHandshake.nonceSize)
     const expected = this.sign('listener', version, dialled, answered)
     if (!timingSafeEqual(proof, expected)) return null

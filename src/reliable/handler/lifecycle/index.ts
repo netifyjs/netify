@@ -6,6 +6,8 @@ import {
 } from '../../message/index.ts'
 import type { PeerEngine } from '../../peer/index.ts'
 import type { PeerRegistry } from '../../registry/index.ts'
+import type { CloseCause } from '../../../inspection/closed/index.ts'
+import { News } from '../../../news/index.ts'
 import type { RestingWheel } from '../wheel/index.ts'
 
 /**
@@ -13,6 +15,18 @@ import type { RestingWheel } from '../wheel/index.ts'
  * @class
  */
 export class PeerLifecycle {
+  /**
+   * What each reason counts as
+   */
+  private static readonly causes: Readonly<
+    Record<DisconnectReason, CloseCause>
+  > = {
+    closed: 'peer',
+    timeout: 'timeout',
+    resends: 'resends',
+    local: 'server',
+  }
+
   /**
    * Known peers by address
    */
@@ -41,6 +55,7 @@ export class PeerLifecycle {
     engine.state = 'connected'
     engine.lastReceivedAt = now
     this.registry.add(engine)
+    News.shared.opened(engine.peer)
     this.wheel.add(engine)
   }
 
@@ -74,6 +89,7 @@ export class PeerLifecycle {
     engine: PeerEngine,
     reason: DisconnectReason,
   ): void {
+    News.shared.closed(engine.peer, PeerLifecycle.causes[reason])
     this.forget(engine)
     context.fireUserEventTriggered(new PeerDisconnected(engine.peer, reason))
   }
@@ -86,6 +102,7 @@ export class PeerLifecycle {
     const connected = [...this.registry.engines].filter(
       (engine: PeerEngine): boolean => engine.state === 'connected',
     )
+    for (const engine of connected) News.shared.closed(engine.peer, 'server')
     for (const engine of this.registry.engines) engine.state = 'closed'
     this.registry.clear()
     this.wheel.clear()

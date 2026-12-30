@@ -43,22 +43,16 @@ export class TcpThreadHost extends ThreadHost<TcpThreadSetup> {
   private slot: ListenerSlot | null
 
   /**
-   * Id for the next socket
-   */
-  private next: number
-
-  /**
    * @param channel way to the main thread
    * @param start shared memory to use
    */
   public constructor(channel: RuntimeWorkerChannel, start: ThreadStart) {
-    super(channel, start)
+    super(channel, start, true)
 
     this.clients = new Map<number, TcpThreadClient>()
     this.raw = new Map<number, RuntimeRawConnection>()
     this.listener = null
     this.slot = null
-    this.next = 1
   }
 
   /**
@@ -125,7 +119,8 @@ export class TcpThreadHost extends ThreadHost<TcpThreadSetup> {
 
     switch (kind) {
       case ThreadKind.binary:
-        client.send(TcpThreadHost.view(batch, size))
+        this.lend(client)
+        client.send(batch, size)
         return
       case ThreadKind.end:
         client.end()
@@ -214,13 +209,16 @@ export class TcpThreadHost extends ThreadHost<TcpThreadSetup> {
    * @param raw the connection
    */
   private admit(address: string, raw: RuntimeRawConnection): () => void {
-    const id = this.next++
+    const id = this.claim(this.raw)
 
     this.raw.set(id, raw)
     this.outbox.text(ThreadKind.raw, id, address)
     raw.onClose((): void => {
       this.raw.delete(id)
       this.outbox.signal(ThreadKind.gone, id)
+    })
+    raw.onOpen?.((): void => {
+      this.outbox.signal(ThreadKind.taken, id)
     })
 
     return (): void => {
@@ -242,7 +240,7 @@ export class TcpThreadHost extends ThreadHost<TcpThreadSetup> {
        * @param socket the socket
        */
       open: (socket: RuntimeSocket<TcpThreadState>): void => {
-        const id = this.next++
+        const id = this.claim(this.clients)
         const client = new TcpThreadClient(id, socket, limits, outbox)
 
         socket.data = client
