@@ -45,7 +45,7 @@ describe('SlotSurvey', (): void => {
 
     const slot = slotFor([[here, late], late], [[here, late, fresh], fresh])
     first.mover.busy.add(slot)
-    first.mover.slots.set(slot, ['ana'])
+    first.mover.slots.set(slot, ['dan'])
     roster.listed = [here, late]
     const behind = new Roster(shards.peers, [here, late])
     const second = new Zones(await shards.join(late, behind))
@@ -71,7 +71,7 @@ describe('SlotSurvey', (): void => {
 
     expect<boolean>(twice).toBe(false)
     expect<boolean>(second.slots.serves(slot)).toBe(false)
-    expect<string[] | undefined>(third.mover.slots.get(slot)).toEqual(['ana'])
+    expect<string[] | undefined>(third.mover.slots.get(slot)).toEqual(['dan'])
   })
 
   test('keeps a slot it promised for the shard that asked first', async (): Promise<void> => {

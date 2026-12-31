@@ -430,7 +430,9 @@ describe('ShardSlots balancing', (): void => {
       )
     const twice = await until(
       nodes,
-      (): boolean => Math.abs(load(busy) - load(quiet)) < 40,
+      (): boolean =>
+        Math.abs(load(busy) - load(quiet)) < 40 &&
+        nodes.every((node: Node): boolean => node.mover.frozen.size === 0),
     )
 
     expect<number>(twice).toBe(0)
@@ -455,7 +457,7 @@ describe('ShardSlots balancing', (): void => {
     )
     if (slot === undefined) throw new Error('Slot is missing')
 
-    closed.mover.slots.set(slot, ['ana'])
+    closed.mover.slots.set(slot, ['dan'])
     await second.close()
     const { held } = closed.slots.stats
     const isServed = closed.slots.serves(slot)
@@ -465,7 +467,7 @@ describe('ShardSlots balancing', (): void => {
 
     expect<number>(held).toBe(0)
     expect<boolean>(isServed).toBe(false)
-    expect<string[] | undefined>(closed.mover.slots.get(slot)).toEqual(['ana'])
+    expect<string[] | undefined>(closed.mover.slots.get(slot)).toEqual(['dan'])
   })
 })
 

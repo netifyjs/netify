@@ -93,7 +93,7 @@ describe('WorkerPool', (): void => {
     pools.push(single)
 
     const died = await caught(single.run(0))
-    const invalid = await caught(single.run(Symbol('ana') as never))
+    const invalid = await caught(single.run(Symbol('dan') as never))
     const burst = [3, 4, 5, 6, 7].map((value: number): Promise<number> =>
       single.run(value),
     )

@@ -301,8 +301,8 @@ describe('HttpRequestDecoder', (): void => {
     const invalid = [
       'GET / HTTP/1.1\r\nHost:\r\n\r\n',
       'GET / HTTP/1.0\r\nHost:\r\n\r\n',
-      'GET / HTTP/1.1\r\nHost: foo bar\r\n\r\n',
-      'GET / HTTP/1.1\r\nHost: foo\tbar\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: game server\r\n\r\n',
+      'GET / HTTP/1.1\r\nHost: game\tserver\r\n\r\n',
       'GET / HTTP/1.1\r\nHost: evil/path\r\n\r\n',
       'GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n',
       'GET / HTTP/1.1\r\nHost: example.com?a=1\r\n\r\n',

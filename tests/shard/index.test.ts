@@ -293,7 +293,7 @@ describe('ShardLink', (): void => {
     const token = (await ask(0, 'handoff 1')) ?? ''
 
     expect<string | null>(await ask(1, `claim ${token}`)).toBe(
-      '{"name":"ana","level":7}',
+      '{"name":"dan","level":7}',
     )
     expect<string | null>(await ask(1, `claim ${token}`)).toBe('null')
   }, 15000)
@@ -308,8 +308,8 @@ describe('ShardLink', (): void => {
     const old = await ShardLink.open({ id: 0, peers })
     const fresh = await ShardLink.open({ id: 1, peers })
     const orphaned = await ShardLink.open({ id: 2, peers })
-    const player = { name: 'ana', level: 7 }
-    const sent = { name: 'ana', level: 7 }
+    const player = { name: 'dan', level: 7 }
+    const sent = { name: 'dan', level: 7 }
 
     const claimed = old.handoffs.start(1, player)
     const waiting = old.handoffs.start(1, player)
@@ -333,7 +333,7 @@ describe('ShardLink', (): void => {
     expect<string>((await caught(fresh.handoffs.claim(orphan))).message).toBe(
       'Shard is down',
     )
-    expect<() => string>(() => old.handoffs.start(1, Symbol('ana'))).toThrow(
+    expect<() => string>(() => old.handoffs.start(1, Symbol('dan'))).toThrow(
       'State is invalid',
     )
     await drained
@@ -350,16 +350,16 @@ describe('ShardLink', (): void => {
     const owner = await ShardLink.open({ id: 0, peers })
     const other = await ShardLink.open({ id: 1, peers })
 
-    owner.sessions.add('0.ana')
-    expect<boolean>(await other.sessions.isOn(0, '0.ana')).toBe(true)
-    expect<boolean>(await other.sessions.isOn(0, '0.bob')).toBe(false)
+    owner.sessions.add('0.dan')
+    expect<boolean>(await other.sessions.isOn(0, '0.dan')).toBe(true)
+    expect<boolean>(await other.sessions.isOn(0, '0.tom')).toBe(false)
 
-    expect<boolean>(owner.sessions.delete('0.ana')).toBe(true)
-    expect<boolean>(await other.sessions.isOn(0, '0.ana')).toBe(false)
+    expect<boolean>(owner.sessions.delete('0.dan')).toBe(true)
+    expect<boolean>(await other.sessions.isOn(0, '0.dan')).toBe(false)
 
     await owner.close()
     expect<string>(
-      (await caught(other.sessions.isOn(0, '0.ana'))).message,
+      (await caught(other.sessions.isOn(0, '0.dan'))).message,
     ).toBe('Shard is down')
     await other.close()
   })
@@ -372,7 +372,7 @@ describe('ShardLink', (): void => {
     ]
     const old = await ShardLink.open({ id: 0, peers, timeout: 1000 })
     const taker = await ShardLink.open({ id: 1, peers })
-    const player = { name: 'ana', level: 7 }
+    const player = { name: 'dan', level: 7 }
 
     const kept = old.handoffs.start(1, player)
     const lost = old.handoffs.start(1, player)
@@ -438,7 +438,7 @@ describe('ShardLink', (): void => {
     const forged = await caught(wrong.request<number>(0, 'add', 1))
     const blank = await caught(ShardLink.open({ secret: '' }))
     const bare = await caught(open.request<number>(0, 'add', 1))
-    const token = second.handoffs.start(0, { name: 'ana' })
+    const token = second.handoffs.start(0, { name: 'dan' })
     await first.handoffs.claim<object>(token)
     await second.handoffs.drain()
 

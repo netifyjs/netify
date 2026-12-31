@@ -38,7 +38,7 @@ const run = async (line: string): Promise<string> => {
       case 'heard':
         return heard
       case 'handoff':
-        return link.handoffs.start(Number(argument), { name: 'ana', level: 7 })
+        return link.handoffs.start(Number(argument), { name: 'dan', level: 7 })
       case 'claim':
         return JSON.stringify(await link.handoffs.claim<object>(argument))
       default:

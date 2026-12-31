@@ -471,7 +471,7 @@ describe.each<number>([0, 2])(
       const server = await start(handler, {
         upgrade: (request: Request): UpgradeVerdict =>
           request.url.includes('id=1')
-            ? { accept: true, data: { user: 'ada' } }
+            ? { accept: true, data: { user: 'ben' } }
             : { accept: false, status: 401 },
       })
       const base = `http://127.0.0.1:${String(server.port)}`
@@ -484,7 +484,7 @@ describe.each<number>([0, 2])(
 
       expect<number>(missing.status).toBe(404)
       expect<number>(refused).toBe(401)
-      expect<unknown[]>(handler.users).toEqual([{ user: 'ada' }])
+      expect<unknown[]>(handler.users).toEqual([{ user: 'ben' }])
 
       const limited = new RoomHandler()
       const logger = new MemoryLogger()

@@ -21,7 +21,7 @@ export type OffloadOptions<I, O> = {
   readonly pool: WorkerPool<I, O>
 
   /**
-   * Picks the messages worth sending off, the rest pass straight through
+   * Picks the messages to send off, the rest pass straight through
    * @param message whatever came in
    */
   readonly accepts: (message: unknown) => message is I

@@ -143,7 +143,7 @@ export class SlotBalancer {
   /**
    * Heaviest slot no heavier than a limit, or null
    * @param load the busy shard's slots
-   * @param limit most weight worth moving
+   * @param limit most weight to move
    */
   private static fitting(
     load: SlotLoad | undefined,

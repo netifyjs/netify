@@ -15,7 +15,7 @@ describe('LinkCipher', (): void => {
     const receiver = handshake.cipher(5, dialled, answered)
     const late = handshake.cipher(5, dialled, answered)
     const stranger = new LinkHandshake('desert').cipher(5, dialled, answered)
-    const text = new TextEncoder().encode('ana')
+    const text = new TextEncoder().encode('dan')
 
     const first = sender.seal(text)
     const second = sender.seal(text)
